@@ -21,20 +21,43 @@
   "build": {
     "appId": "com.miyakok1m.gamelauncher",
     "productName": "Game Launcher",
-    "directories": { "output": "dist" },
-    "files": ["main.js", "preload.js", "src/**/*", "renderer/**/*", "package.json"],
-    "asarUnpack": ["node_modules/sql.js/**"],
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "src/**/*",
+      "renderer/**/*",
+      "package.json"
+    ],
+    "asarUnpack": [
+      "node_modules/sql.js/**"
+    ],
     "win": {
       "target": [
-        { "target": "nsis", "arch": ["x64"] },
-        { "target": "portable", "arch": ["x64"] }
-      ],
-      "artifactName": "GameLauncher-${version}-${arch}-${target}.${ext}"
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
     },
     "nsis": {
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
-      "shortcutName": "Game Launcher"
+      "shortcutName": "Game Launcher",
+      "artifactName": "GameLauncher-Setup-${version}.${ext}"
+    },
+    "portable": {
+      "artifactName": "GameLauncher-Portable-${version}.${ext}"
     }
   }
 }
