@@ -8,5 +8,7 @@ contextBridge.exposeInMainWorld('api', {
   epicLogin: () => ipcRenderer.invoke('epic-login'),
   epicLogout: () => ipcRenderer.invoke('epic-logout'),
   run: (action) => ipcRenderer.invoke('run', action),
+  setFullScreen: (on) => ipcRenderer.invoke('set-fullscreen', on),
+  startInBigPicture: () => process.argv.includes('--bigpicture'),
   onProgress: (cb) => ipcRenderer.on('scan-progress', (_e, m) => cb(m)),
 });

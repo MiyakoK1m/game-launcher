@@ -206,6 +206,7 @@ function applyLibrary(lib) {
   state.scannedAt = lib.scannedAt;
   if (lib.detectedSteamId) $('#sSteamId').placeholder = lib.detectedSteamId;
   render();
+  if (typeof bp !== 'undefined' && bp.active) bpRender();
 }
 
 function applySettings(s) {
@@ -251,7 +252,7 @@ document.querySelectorAll('.modal').forEach((m) => {
 });
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') document.querySelectorAll('.modal').forEach((m) => m.classList.add('hidden'));
-  if (e.key === 'F5') scan();
+  if (e.key === 'F5') { e.preventDefault(); scan(); }
   if ((e.ctrlKey && e.key === 'f') || (e.key === '/' && document.activeElement.tagName !== 'INPUT')) { e.preventDefault(); $('#search').focus(); }
 });
 document.addEventListener('click', (e) => {

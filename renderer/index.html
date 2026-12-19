@@ -5,6 +5,7 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' https: data:; style-src 'self' 'unsafe-inline'; script-src 'self'" />
   <title>Game Launcher</title>
   <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="bigpicture.css" />
 </head>
 <body>
   <aside class="sidebar">
@@ -22,6 +23,7 @@
 
     <div class="sidebar-bottom">
       <button class="btn ghost" id="btnScan">⟳ Обновить</button>
+      <button class="btn ghost" id="btnBigPicture" title="Также: Start на геймпаде или F11">🎮 Режим Big Picture</button>
       <button class="btn ghost" id="btnSettings">⚙ Настройки</button>
       <div class="scan-info" id="scanInfo"></div>
     </div>
@@ -103,6 +105,39 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
+  <!-- Big Picture (gamepad) mode -->
+  <div id="bp" class="hidden">
+    <div id="bpBg" class="bp-bg"></div>
+    <header class="bp-top">
+      <div class="bp-logo">▶ Game Launcher</div>
+      <nav id="bpTabs" class="bp-tabs"></nav>
+      <div class="bp-status"><span id="bpPad"></span><span id="bpClock"></span><button id="bpExitBtn" class="bp-x" title="Обычный режим">✕</button></div>
+    </header>
+    <div id="bpInfo" class="bp-info"></div>
+    <section id="bpGrid" class="bp-grid"></section>
+    <footer id="bpHints" class="bp-hints"></footer>
+
+    <div class="bp-detail hidden">
+      <div class="bp-d-bg"></div>
+      <div class="bp-d-inner">
+        <div class="bp-d-cover"></div>
+        <div class="bp-d-body">
+          <h1 class="bp-d-title"></h1>
+          <div class="bp-d-meta"></div>
+          <div class="bp-d-actions"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="bp-menu hidden">
+      <div class="bp-menu-card">
+        <h2>Меню</h2>
+        <div class="bp-menu-list"></div>
+      </div>
+    </div>
+  </div>
+
   <script src="app.js"></script>
+  <script src="bigpicture.js"></script>
 </body>
 </html>

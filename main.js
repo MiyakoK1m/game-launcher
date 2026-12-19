@@ -56,7 +56,12 @@ function createWindow() {
     backgroundColor: '#0f1115',
     title: 'Game Launcher',
     autoHideMenuBar: true,
-    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false },
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      additionalArguments: process.argv.includes('--bigpicture') ? ['--bigpicture'] : [],
+    },
   });
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
 }
@@ -146,6 +151,8 @@ ipcMain.handle('run', async (_e, action) => {
   }
   return true;
 });
+
+ipcMain.handle('set-fullscreen', (_e, on) => { if (win) win.setFullScreen(!!on); return true; });
 
 app.whenReady().then(createWindow);
 app.on('window-all-closed', () => app.quit());
