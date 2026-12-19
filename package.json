@@ -12,11 +12,11 @@
     "dist": "electron-builder --win --publish never"
   },
   "dependencies": {
-    "sql.js": "^1.10.3"
+    "sql.js": "^1.17.0"
   },
   "devDependencies": {
-    "electron": "^33.2.0",
-    "electron-builder": "^25.1.8"
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0"
   },
   "build": {
     "appId": "com.miyakok1m.gamelauncher",
