@@ -15,6 +15,7 @@ const bp = {
   detailFocus: 0,
   detailActions: [],
   menuFocus: 0,
+  menuKey: null,
   game: null,
   held: {},
   padName: null,
@@ -160,7 +161,8 @@ function bpDetailFocus() {
 }
 
 const bpOn = () => localStorage.getItem('bpOnStart') === '1';
-const MENU = [
+const MENU_BASE = [
+  { key: 'update', label: 'Обновить до', update: true, fn: () => { installUpdate(); } }, // первым; виден только при готовом обновлении (см. menuItems)
   { label: 'Обновить библиотеку', fn: () => { bpCloseMenu(); toast('Сканирую…'); scan(); } },
   { label: 'Обычный режим', fn: () => bpExit() },
   { label: 'Big Picture при запуске', state: bpOn, fn: () => { localStorage.setItem('bpOnStart', localStorage.getItem('bpOnStart') === '1' ? '0' : '1'); bpMenuRender(); } },
@@ -172,10 +174,21 @@ const MENU = [
   } },
   { label: 'Закрыть лаунчер', fn: () => (window.api.quitApp ? window.api.quitApp() : window.close()) },
 ].filter((m) => !m.need || window.api[m.need]);
-function bpMenuRefresh() { if (bp.screen === 'menu') bpMenuRender(); }
+// Пункт «Обновить до X» появляется первым, когда обновление загружено. key — стабильный идентификатор пункта (метка меняется).
+const menuItems = () => MENU_BASE.filter((m) => !m.update || updateState.state === 'downloaded').map((m) => ({ ...m, key: m.key || m.label, label: m.update ? `Обновить до ${updateState.version || 'новой версии'}` : m.label }));
+// Меню изменилось снаружи (пришёл статус обновления): фокус остаётся на том же пункте по ключу, а не по номеру.
+function bpMenuRefresh() {
+  if (bp.screen !== 'menu') return;
+  const items = menuItems(), i = items.findIndex((m) => m.key === bp.menuKey);
+  bp.menuFocus = i >= 0 ? i : Math.max(0, Math.min(bp.menuFocus, items.length - 1));
+  bpMenuRender();
+}
 
 function bpMenuRender() {
-  $('#bp .bp-menu-list').innerHTML = MENU.map((m, i) => {
+  const items = menuItems();
+  if (bp.menuFocus >= items.length) bp.menuFocus = items.length - 1;
+  bp.menuKey = items[bp.menuFocus] && items[bp.menuFocus].key; // запоминаем пункт под фокусом
+  $('#bp .bp-menu-list').innerHTML = items.map((m, i) => {
     const on = m.state ? (m.state() ? ': вкл' : ': выкл') : '';
     return `<button class="bp-btn${i === bp.menuFocus ? ' focused' : ''}" data-m="${i}">${esc(m.label)}${on}</button>`;
   }).join('');
@@ -206,9 +219,11 @@ function bpColumns() {
 function bpInput(cmd) {
   if (!bp.active) return;
   if (bp.screen === 'menu') {
-    if (cmd === 'up') bp.menuFocus = (bp.menuFocus + MENU.length - 1) % MENU.length;
-    else if (cmd === 'down') bp.menuFocus = (bp.menuFocus + 1) % MENU.length;
-    else if (cmd === 'a') return MENU[bp.menuFocus].fn();
+    const items = menuItems();
+    if (bp.menuFocus >= items.length) bp.menuFocus = items.length - 1;
+    if (cmd === 'up') bp.menuFocus = (bp.menuFocus + items.length - 1) % items.length;
+    else if (cmd === 'down') bp.menuFocus = (bp.menuFocus + 1) % items.length;
+    else if (cmd === 'a') return items[bp.menuFocus].fn();
     else if (cmd === 'b' || cmd === 'start') return bpCloseMenu();
     return bpMenuRender();
   }

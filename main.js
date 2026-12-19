@@ -7,12 +7,14 @@ const { scanAll } = require('./src/library');
 const epic = require('./src/scanners/epic');
 const actions = require('./src/actions');
 const autostart = require('./src/autostart');
+const updaterLib = require('./src/updater');
 
 // Один экземпляр: второй запуск только показывает уже открытое окно.
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) app.quit(); // app.quit() асинхронен: модуль продолжает выполняться, поэтому окно и IPC ниже создаём только при gotLock
 const startHidden = autostart.parseArgv(process.argv).hidden;
 let quitting = false;
+let sessionEnding = false; // выключение/выход из сеанса Windows (session-end): обновление при выходе не устанавливаем
 
 const dataDir = () => app.getPath('userData');
 const file = (n) => path.join(dataDir(), n);
@@ -49,6 +51,7 @@ function loadSettings() {
     steamId: raw.steamId || '',
     epicAuth: epicAuth ? JSON.parse(epicAuth) : null,
     extraGameDirs: safeDirs(raw.extraGameDirs),
+    autoUpdate: raw.autoUpdate !== false, // по умолчанию автопроверка обновлений включена
   };
 }
 function saveSettings(s) {
@@ -57,6 +60,7 @@ function saveSettings(s) {
     steamId: s.steamId || '',
     epicAuth: enc(s.epicAuth ? JSON.stringify(s.epicAuth) : null),
     extraGameDirs: s.extraGameDirs || [], // не секрет — хранится открыто
+    autoUpdate: s.autoUpdate !== false,
   });
 }
 const publicSettings = (s) => ({
@@ -68,6 +72,8 @@ const publicSettings = (s) => ({
 
 let win;
 let tray = null;
+let updater = null;
+let trayShowsUpdate = false; // в меню трея сейчас есть пункт «Перезапустить и обновить»
 let pendingFullScreen = false; // полноэкранный режим отложен до показа окна (скрыто в трее / запуск --hidden)
 let muteLeaveFs = false;       // true во время нашего setFullScreen(false) при сворачивании в трей; ожидаемые 'leave-full-screen' от нашего же сворачивания в трей — renderer о них не уведомляем
 
@@ -88,6 +94,20 @@ function hideToTray() {
   win.hide();
 }
 
+// Меню трея пересобираем при смене статуса обновления: пункт «Перезапустить и обновить» только при готовом обновлении.
+function refreshTrayMenu() {
+  if (!tray || tray.isDestroyed()) return;
+  const st = updater ? updater.getStatus() : null;
+  trayShowsUpdate = !!(st && st.state === 'downloaded');
+  tray.setContextMenu(Menu.buildFromTemplate([
+    ...(st && st.state === 'downloaded' ? [{ label: `Перезапустить и обновить${st.version ? ` (${st.version})` : ''}`, click: () => { Promise.resolve().then(() => updater.install()).catch((e) => console.error(e)); } }, { type: 'separator' }] : []),
+    { label: 'Открыть', click: showWindow },
+    { label: 'Big Picture', click: () => { showWindow(); if (win && !win.isDestroyed()) win.webContents.send('enter-big-picture'); } },
+    { type: 'separator' },
+    { label: 'Выход', click: () => { quitting = true; app.quit(); } },
+  ]));
+}
+
 // true — трей создан и пригоден (иначе окно нельзя прятать: достать его будет нечем).
 function ensureTray() {
   try {
@@ -97,12 +117,7 @@ function ensureTray() {
     if (img.isEmpty()) return false;
     tray = new Tray(img);
     tray.setToolTip('Game Launcher');
-    tray.setContextMenu(Menu.buildFromTemplate([
-      { label: 'Открыть', click: showWindow },
-      { label: 'Big Picture', click: () => { showWindow(); if (win && !win.isDestroyed()) win.webContents.send('enter-big-picture'); } },
-      { type: 'separator' },
-      { label: 'Выход', click: () => { quitting = true; app.quit(); } },
-    ]));
+    refreshTrayMenu();
     tray.on('click', showWindow);
     return true;
   } catch (e) {
@@ -147,6 +162,35 @@ function notifyTrayOnce() {
   } catch (e) { console.error('Уведомление о трее не показано:', e); }
 }
 
+// --- Автообновление (только установленная версия; логика и безопасность — в src/updater.js) ---
+// autoUpdate читаем и пишем как отдельный флаг settings.json, без расшифровки секретов.
+const readAutoUpdate = () => (readJson('settings.json', {}) || {}).autoUpdate !== false; // по умолчанию автопроверка включена
+const updaterOff = () => updaterLib.unsupportedInfo('error', app.getVersion());
+
+function createAppUpdater() {
+  try { updater = buildUpdater(); } catch (e) { console.error('Автообновление недоступно:', e); updater = null; }
+}
+function buildUpdater() {
+  return updaterLib.createUpdater({
+    isPackaged: app.isPackaged,
+    portableFile: process.env.PORTABLE_EXECUTABLE_FILE,
+    platform: process.platform,
+    currentVersion: app.getVersion(),
+    getAutoUpdater: () => {
+      const { autoUpdater } = require('electron-updater'); // грузим только когда обновление поддерживается
+      autoUpdater.logger = { info() {}, debug() {}, warn: (m) => console.warn(m), error: (m) => console.error(m) };
+      return autoUpdater;
+    },
+    getAutoUpdate: readAutoUpdate,
+    onStatus: (st) => {
+      if (win && !win.isDestroyed()) win.webContents.send('update-status', st);
+      if ((st.state === 'downloaded') !== trayShowsUpdate) refreshTrayMenu(); // меню трея пересобираем только при входе/выходе из downloaded
+    },
+    // quitting выставляет только before-quit (и при установке на выходе тоже); откат при сбое касается установки по кнопке «Перезапустить и обновить».
+    log: (...a) => console.error(...a),
+  });
+}
+
 function createWindow() {
   win = new BrowserWindow({
     width: 1280,
@@ -168,13 +212,16 @@ function createWindow() {
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
   // --hidden: окно остаётся скрытым только если трей реально создан, иначе его нечем было бы открыть.
   const trayOk = startHidden ? ensureTray() : true;
-  win.once('ready-to-show', () => { if (!startHidden || !trayOk) win.show(); });
+  win.once('ready-to-show', () => {
+    if (!startHidden || !trayOk) win.show();
+    if (updater) updater.start({ initialDelayMs: startHidden && trayOk ? updaterLib.HIDDEN_START_DELAY_MS : updaterLib.START_DELAY_MS }); // при --hidden через 60 с, чтобы не мешать сканированию
+  });
   win.on('show', () => {
     if (win.isDestroyed()) return;
     win.webContents.send('window-shown');
     if (pendingFullScreen) { pendingFullScreen = false; win.setFullScreen(true); }
   });
-  win.on('session-end', () => { quitting = true; }); // выключение Windows не блокируем сворачиванием в трей
+  win.on('session-end', () => { quitting = true; sessionEnding = true; }); // выключение Windows не блокируем сворачиванием в трей
   win.on('close', (e) => {
     if (quitting) return;
     let active = false;
@@ -325,6 +372,16 @@ handle('open-help', async (_e, key) => {
 
 handle('get-autostart', () => readAutostart());
 handle('set-autostart', (_e, req) => writeAutostart(autostart.validateRequest(req)));
+handle('get-update-state', () => (updater ? updater.getInfo() : updaterOff()));
+handle('check-for-updates', () => (updater ? updater.checkNow({ manual: true }) : updaterOff()));
+handle('install-update', () => { if (!updater) throw new Error(updaterLib.UNSUPPORTED_TEXT.error); return updater.install(); });
+handle('set-auto-update', (_e, req) => {
+  const { enabled } = updaterLib.validateAutoUpdateRequest(req);
+  writeJson('settings.json', { ...(readJson('settings.json', {}) || {}), autoUpdate: enabled }); // только этот ключ, секреты не перешифровываем
+  if (!updater) return updaterOff();
+  updater.setAutoUpdate(enabled);
+  return updater.getInfo();
+});
 handle('quit-app', () => { quitting = true; app.quit(); return true; });
 
 handle('is-window-visible', () => !!win && !win.isDestroyed() && win.isVisible());
@@ -337,11 +394,28 @@ handle('set-fullscreen', (_e, on) => {
 });
 
 app.on('second-instance', (_e, argv) => {
+  if (updater && updater.isInstalling()) return; // идёт установка обновления: окно не поднимаем
   showWindow();
   if (autostart.parseArgv(argv).bigpicture && win && !win.isDestroyed()) win.webContents.send('enter-big-picture');
 });
-app.on('before-quit', () => { quitting = true; });
+// Установка скачанного обновления при выходе делаем сами (autoInstallOnAppQuit выключен): перехэш и проверка подписи в updater.installOnQuit().
+// before-quit вызывается и самим quitAndInstall (через app.quit): тогда updater.isInstalling() = true и выход не задерживаем.
+let quitInstallTried = false; // попытка установки при выходе делается один раз за запуск
+app.on('before-quit', (event) => {
+  quitting = true;
+  if (sessionEnding || quitInstallTried || !updater || !updater.canInstallOnQuit()) return;
+  quitInstallTried = true;
+  event.preventDefault(); // отложить выход до проверки файла (обычно доли секунды)
+  if (win && !win.isDestroyed()) win.hide(); // для пользователя выход происходит сразу
+  const deadline = new Promise((r) => setTimeout(() => r(false), 40000)); // общий дедлайн проверки (PowerShell — до 30 с)
+  Promise.race([updater.installOnQuit(), deadline])
+    .catch((e) => { console.error('Установка при выходе:', e); return false; })
+    .then((started) => {
+      if (!started) app.quit(); // без установки
+      else setTimeout(() => app.exit(0), 15000).unref(); // страховка: библиотека должна закрыть приложение сама
+    });
+});
 if (gotLock) {
-  app.whenReady().then(() => { library = readJson('library-cache.json', null); createWindow(); });
+  app.whenReady().then(() => { library = readJson('library-cache.json', null); createAppUpdater(); createWindow(); });
   app.on('window-all-closed', () => app.quit());
 }

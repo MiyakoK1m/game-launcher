@@ -22,6 +22,7 @@
     <nav id="platformFilters"></nav>
 
     <div class="sidebar-bottom">
+      <button class="btn primary hidden" id="btnUpdateBadge" title="Обновление загружено"></button>
       <button class="btn ghost" id="btnScan">⟳ Обновить</button>
       <button class="btn ghost" id="btnBigPicture" title="Также: Start на геймпаде или F11">🎮 Режим Big Picture</button>
       <button class="btn ghost" id="btnSettings">⚙ Настройки</button>
@@ -77,6 +78,19 @@
         <label class="check nested"><input type="checkbox" id="sAutostartHidden" disabled /> Запускать свёрнутым <span class="muted">(в трей, без окна)</span></label>
         <p class="hint" id="autostartHint">При включённом автозапуске закрытие окна сворачивает лаунчер в трей; выйти можно из меню значка в трее.</p>
         <p class="hint hidden" id="autostartPortable">Портативная версия: автозапуск привязан к текущему расположению файла. Если переместить .exe, переключатель нужно включить заново.</p>
+      </div>
+
+      <div class="set-block" id="updateBlock">
+        <h3>Обновления</h3>
+        <p class="hint">Текущая версия: <b id="uVersion">—</b></p>
+        <label class="check" id="uAutoRow"><input type="checkbox" id="sAutoUpdate" /> Проверять обновления автоматически</label>
+        <div class="row">
+          <span id="uStatus" class="muted">—</span>
+          <button class="btn" id="btnCheckUpdate">Проверить сейчас</button>
+          <button class="btn primary hidden" id="btnInstallUpdate">Перезапустить и обновить</button>
+        </div>
+        <p class="hint hidden" id="uUnsupported">Автообновление работает только в версии с установщиком (GameLauncher-Setup).</p>
+        <p class="hint" id="uPrivacy">При проверке лаунчер обращается к GitHub (github.com): передаётся только стандартный HTTP-запрос (IP-адрес, User-Agent). Отключается переключателем выше.</p>
       </div>
 
       <div class="set-block">

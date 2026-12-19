@@ -15,6 +15,14 @@ contextBridge.exposeInMainWorld('api', {
     if (!req || typeof req !== 'object') throw new Error('setAutostart: ожидается объект { enabled: boolean, hidden: boolean }');
     return ipcRenderer.invoke('set-autostart', req); // как есть — строго валидирует main
   },
+  getUpdateState: () => ipcRenderer.invoke('get-update-state'),
+  checkForUpdates: () => ipcRenderer.invoke('check-for-updates'),
+  installUpdate: () => ipcRenderer.invoke('install-update'),
+  setAutoUpdate: (req) => {
+    if (!req || typeof req !== 'object') throw new Error('setAutoUpdate: ожидается объект { enabled: boolean }');
+    return ipcRenderer.invoke('set-auto-update', req); // как есть — строго валидирует main
+  },
+  onUpdateStatus: (cb) => ipcRenderer.on('update-status', (_e, st) => cb(st)),
   isWindowVisible: () => ipcRenderer.invoke('is-window-visible'),
   onWindowShown: (cb) => ipcRenderer.on('window-shown', () => cb()),
   quitApp: () => ipcRenderer.invoke('quit-app'),

@@ -8,21 +8,29 @@
   "license": "MIT",
   "scripts": {
     "start": "electron .",
-    "test": "node test/run.js && node test/egstore.test.js",
+    "test": "node test/run.js && node test/egstore.test.js && node test/updater.edge.test.js && node test/update-info.test.js",
     "dist": "electron-builder --win --publish never"
   },
   "dependencies": {
+    "electron-updater": "6.8.11",
     "sql.js": "^1.17.0"
   },
   "devDependencies": {
     "electron": "^45.8.2",
-    "electron-builder": "^26.18.0"
+    "electron-builder": "26.18.0",
+    "js-yaml": "4.3.3"
   },
   "build": {
     "appId": "com.miyakok1m.gamelauncher",
     "productName": "Game Launcher",
     "directories": {
       "output": "dist"
+    },
+    "publish": {
+      "provider": "github",
+      "owner": "MiyakoK1m",
+      "repo": "game-launcher",
+      "releaseType": "release"
     },
     "files": [
       "main.js",
@@ -57,10 +65,18 @@
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
       "shortcutName": "Game Launcher",
-      "artifactName": "GameLauncher-Setup-${version}.${ext}"
+      "artifactName": "GameLauncher-Setup-${version}.${ext}",
+      "perMachine": false,
+      "allowElevation": false,
+      "include": "build/installer.nsh"
     },
     "portable": {
       "artifactName": "GameLauncher-Portable-${version}.${ext}"
+    }
+  },
+  "overrides": {
+    "electron-updater": {
+      "semver": "^7.8.6"
     }
   }
 }

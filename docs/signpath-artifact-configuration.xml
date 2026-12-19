@@ -2,7 +2,11 @@
 <!--
   Конфигурация артефакта SignPath для Game Launcher.
   Загружается в портал SignPath: Project -> Artifact configurations -> New.
-  Корень - zip-архив GitHub-артефакта GameLauncher-windows (два .exe в корне).
+  Корень - zip-архив GitHub-артефакта GameLauncher-windows-exe (ровно два .exe в корне).
+  В SignPath отправляется только этот артефакт: latest.yml и .blockmap (они лежат в другом артефакте,
+  GameLauncher-windows) не подписываются и сюда не попадают. После подписи их пересчитывает job update-info.
+  Не добавляйте latest.yml/.blockmap в артефакт для SignPath: файлы, не описанные в конфигурации, могут
+  быть отклонены порталом.
   Схема: http://signpath.io/artifact-configuration/v1
 
   ВАЖНО (формат не сверен): документация docs.signpath.io была недоступна при подготовке файла.

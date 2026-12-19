@@ -26,12 +26,13 @@ MOCK = r"""
 window.__pad={buttons:Array.from({length:17},()=>({pressed:false,value:0})),axes:[0,0,0,0],id:'Xbox Controller',mapping:'standard',connected:true};
 navigator.getGamepads=()=>[window.__pad];
 window.__focus=true; document.hasFocus=()=>window.__focus;
-window.__fs=[]; window.__ran=[]; window.__start=false; window.__helps=[]; window.__leaveFs=null; window.__auto={enabled:false,hidden:false,supported:true,portable:false}; window.__autoCalls=[]; window.__hiddenStart=false; window.__shownCb=null; window.__visible=true;
+window.__fs=[]; window.__ran=[]; window.__start=false; window.__helps=[]; window.__leaveFs=null; window.__auto={enabled:false,hidden:false,supported:true,portable:false}; window.__autoCalls=[]; window.__hiddenStart=false; window.__shownCb=null; window.__visible=true; window.__updCalls=[]; window.__updCb=null; window.__upd={state:'idle',version:null,supported:true,currentVersion:'0.1.0',autoUpdate:true};
 const games = __GAMES__;
 window.api = { getState: async()=>({library:{games,notes:[],scannedAt:Date.now()},settings:{steamApiKeySet:false,steamId:'',epicUser:null}}),
  scan: async()=>{window.__scans=(window.__scans||0)+1; return {games,notes:[],scannedAt:Date.now()}}, saveSettings:async s=>s, epicLogin:async()=>({}), epicLogout:async()=>({}),
  run: async(a)=>{window.__ran.push(a);return true}, openHelp: async(k)=>{window.__helps.push(k);return true}, onLeaveFullScreen:(cb)=>{window.__leaveFs=cb}, setFullScreen: async(v)=>{window.__fs.push(v);return true}, startInBigPicture:()=>window.__start, startHidden:()=>window.__hiddenStart, onWindowShown:(cb)=>{window.__shownCb=cb}, isWindowVisible: async()=>window.__visible,
- getAutostart: async()=>({...window.__auto}), setAutostart: async r=>{window.__autoCalls.push(r); window.__auto={...window.__auto,enabled:r.enabled,hidden:r.hidden}; return {...window.__auto}}, onProgress:()=>{} };
+ getAutostart: async()=>({...window.__auto}), setAutostart: async r=>{window.__autoCalls.push(r); window.__auto={...window.__auto,enabled:r.enabled,hidden:r.hidden}; return {...window.__auto}}, onProgress:()=>{},
+ getUpdateState: async()=>({...window.__upd}), checkForUpdates: async()=>({...window.__upd}), installUpdate: async()=>{window.__updCalls.push('install');return true}, setAutoUpdate: async r=>({...window.__upd,autoUpdate:r.enabled}), onUpdateStatus: cb=>{window.__updCb=cb} };
 """
 
 results = []  # (id, name, status, detail)
@@ -230,6 +231,34 @@ async def t_menu(b, errs):
     pre = "localStorage.setItem('bpOnStart','1'); window.__hiddenStart=true; window.__visible=true;"
     pg = await new_page(b, lib_default(), errs, pre); await pg.wait_for_timeout(300)
     check(await active(pg), 'окно уже видно — Big Picture должен открыться'); await pg.close()
+
+async def t_menu_update(b, errs):
+    pg = await new_page(b, lib_default(), errs); await pad(pg, START)
+    await pad(pg, START); check(await screen(pg) == 'menu', 'меню')
+    items = await ev(pg, "[...document.querySelectorAll('.bp-menu-list .bp-btn')].map(b=>b.textContent)")
+    check(not any('Обновить до' in i for i in items), f'пункта обновления быть не должно: {items}')
+    # обновление загрузилось, пока меню открыто: пункт появляется без перезахода
+    await ev(pg, "window.__updCb({state:'downloaded',version:'0.2.0',percent:100})"); await pg.wait_for_timeout(100)
+    items = await ev(pg, "[...document.querySelectorAll('.bp-menu-list .bp-btn')].map(b=>b.textContent)")
+    check(items[0] == 'Обновить до 0.2.0' and items[-1] == 'Закрыть лаунчер', f'{items}')
+    await pg.close()
+    pg = await new_page(b, lib_default(), errs); await pad(pg, START); await pad(pg, START)
+    await ev(pg, "window.__updCb({state:'downloaded',version:'0.2.0',percent:100})"); await pg.wait_for_timeout(100)
+    await ev(pg, "bp.menuFocus=0; bpMenuRender()")
+    check(await ev(pg, "document.querySelector('.bp-menu-list .focused').textContent") == 'Обновить до 0.2.0', 'фокус на пункте обновления')
+    await pad(pg, A); await pg.wait_for_timeout(100)
+    check(await ev(pg, "window.__updCalls") == ['install'], 'installUpdate должен вызываться по A')
+    await pg.close()
+    # пункт появился, пока фокус стоял на «Обычный режим»: фокус остаётся на нём (по метке), а не сползает на новый первый пункт
+    pg = await new_page(b, lib_default(), errs); await pad(pg, START); await pad(pg, START)
+    await pad(pg, DOWN)
+    foc = lambda: ev(pg, "document.querySelector('.bp-menu-list .focused').textContent")
+    before = await foc()
+    await ev(pg, "window.__updCb({state:'downloaded',version:'0.2.0',percent:100})"); await pg.wait_for_timeout(100)
+    check(await foc() == before, f'фокус должен остаться на «{before}», а не {await foc()}')
+    await ev(pg, "window.__updCb({state:'checking'})"); await pg.wait_for_timeout(100)
+    check(await foc() == before, 'фокус сохраняется и при исчезновении пункта')
+    await pg.close()
 
 async def t_exit(b, errs):
     pg = await new_page(b, lib_default(), errs); await pad(pg, START)
@@ -450,6 +479,7 @@ TESTS = [
  ('19', 'Клавиатура: blur при входе, Ctrl+F и «/», Ctrl/Alt, e.repeat', t_kbd_misc),
  ('20', 'После пересканирования вкладка и фокус восстанавливаются', t_rescan_restore),
  ('21', 'Кнопка «Запустить напрямую (exe)» только при URL-запуске и запасном exe', t_exe_fallback),
+ ('22', 'Меню: пункт «Обновить до X» при готовом обновлении', t_menu_update),
 ]
 
 async def main():

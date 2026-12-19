@@ -265,6 +265,73 @@ async function changeAutostart(enabled, hidden) {
 $('#sAutostart').onchange = (e) => changeAutostart(e.target.checked, e.target.checked && lastAutostartHidden());
 $('#sAutostartHidden').onchange = (e) => changeAutostart(true, e.target.checked);
 
+// Обновления: состояние приходит из main (get-update-state + событие update-status), URL и канал renderer задать не может.
+const updateState = { state: 'idle', version: null, percent: null, message: null, supported: true, reason: null, currentVersion: null, autoUpdate: true, loaded: false, busy: false };
+const UPDATE_UNSUPPORTED = { dev: 'Режим разработки', portable: 'Портативная версия', platform: 'Не Windows', error: 'Модуль обновления недоступен' };
+function updateText(u) {
+  switch (u.state) {
+    case 'checking': return 'Проверяю обновления…';
+    case 'available': return u.version ? `Доступна версия ${u.version}, загрузка…` : 'Доступна новая версия, загрузка…';
+    case 'downloading': return `Загрузка${u.version ? ` версии ${u.version}` : ''}: ${u.percent == null ? 0 : u.percent}%`;
+    case 'downloaded': return u.message || (u.version ? `Версия ${u.version} загружена, готова к установке` : 'Обновление загружено, готово к установке');
+    case 'not-available': return 'У вас последняя версия';
+    case 'error': return u.message || 'Не удалось проверить обновления';
+    case 'unsupported': return UPDATE_UNSUPPORTED[u.reason] || u.message || 'Автообновление недоступно';
+    default: return 'Ещё не проверялось';
+  }
+}
+function renderUpdate() {
+  const u = updateState, ready = u.state === 'downloaded', off = !u.supported;
+  $('#uVersion').textContent = u.currentVersion || '—';
+  $('#uStatus').textContent = updateText(u);
+  $('#sAutoUpdate').checked = !!u.autoUpdate;
+  $('#sAutoUpdate').disabled = off || u.busy;
+  $('#uAutoRow').classList.toggle('hidden', off);
+  $('#uPrivacy').classList.toggle('hidden', off);
+  $('#uUnsupported').classList.toggle('hidden', !off);
+  $('#btnCheckUpdate').classList.toggle('hidden', off || ready);
+  $('#btnCheckUpdate').disabled = u.busy || ['checking', 'available', 'downloading'].includes(u.state);
+  $('#btnInstallUpdate').classList.toggle('hidden', !ready);
+  $('#btnUpdateBadge').classList.toggle('hidden', !ready);
+  $('#btnUpdateBadge').textContent = ready ? `⬆ Обновление${u.version ? ` ${u.version}` : ''} готово — перезапустить` : '';
+  if (typeof bpMenuRefresh === 'function') bpMenuRefresh();
+}
+function applyUpdateStatus(st) {
+  if (!st) return;
+  const was = updateState.state;
+  Object.assign(updateState, { state: st.state, version: st.version ?? null, percent: st.percent ?? null, message: st.message ?? null });
+  if (st.reason) updateState.reason = st.reason;
+  if (st.state === 'downloaded' && st.message) toast(st.message, true); // установка не запустилась: кнопка остаётся доступной
+  else if (st.state === 'downloaded' && was !== 'downloaded') toast(`Обновление${st.version ? ` ${st.version}` : ''} готово — перезапустите лаунчер`);
+  else if (st.state === 'error' && st.manual) toast(updateText(updateState), true); // ошибки фоновой проверки не навязываем — только строка статуса
+  else if (st.state === 'not-available' && st.manual) toast('У вас последняя версия');
+  renderUpdate();
+}
+async function loadUpdate() {
+  if (!window.api.getUpdateState) return;
+  try { Object.assign(updateState, await window.api.getUpdateState(), { loaded: true }); } catch { /* ignore */ }
+  renderUpdate();
+}
+async function installUpdate() {
+  try { await window.api.installUpdate(); } catch (e) { toast(ipcMsg(e), true); }
+}
+$('#sAutoUpdate').onchange = async (e) => {
+  if (updateState.busy) return;
+  const enabled = e.target.checked; // читаем до renderUpdate(), который перерисует переключатель
+  updateState.busy = true; renderUpdate();
+  try { Object.assign(updateState, await window.api.setAutoUpdate({ enabled })); } catch (err) { toast(ipcMsg(err), true); }
+  updateState.busy = false; renderUpdate();
+};
+$('#btnCheckUpdate').onclick = async () => {
+  if (updateState.busy) return;
+  updateState.busy = true; updateState.state = 'checking'; renderUpdate();
+  try { Object.assign(updateState, await window.api.checkForUpdates()); } catch (err) { updateState.state = 'error'; updateState.message = ipcMsg(err); toast(ipcMsg(err), true); }
+  updateState.busy = false; renderUpdate();
+};
+$('#btnInstallUpdate').onclick = installUpdate;
+$('#btnUpdateBadge').onclick = installUpdate;
+if (window.api.onUpdateStatus) window.api.onUpdateStatus(applyUpdateStatus);
+
 // Events
 $('#statusFilters').onclick = (e) => {
   const b = e.target.closest('[data-status]');
@@ -311,7 +378,7 @@ document.addEventListener('click', (e) => {
 });
 
 $('#btnScan').onclick = scan;
-$('#btnSettings').onclick = () => { $('#settings').classList.remove('hidden'); loadAutostart(); };
+$('#btnSettings').onclick = () => { $('#settings').classList.remove('hidden'); loadAutostart(); loadUpdate(); };
 $('#btnSaveSettings').onclick = async () => {
   const patch = { steamId: $('#sSteamId').value, extraGameDirs: $('#sGameDirs').value.split(/\r?\n/) };
   if ($('#sApiKey').value.trim()) patch.steamApiKey = $('#sApiKey').value;
@@ -340,6 +407,7 @@ window.api.onProgress((m) => { $('#progressText').textContent = m; });
   const { library, settings } = await window.api.getState();
   applySettings(settings);
   loadAutostart();
+  loadUpdate();
   applyLibrary(library);
   render();
   scan(); // refresh in the background on every start

@@ -11,6 +11,8 @@ const { merge } = require('../src/library');
 const actions = require('../src/actions');
 const epic = require('../src/scanners/epic');
 const autostart = require('../src/autostart');
+const upd = require('../src/updater');
+const { EventEmitter } = require('events');
 
 // Временные папки теста удаляются при выходе.
 const tmpDirs = [];
@@ -352,6 +354,365 @@ const test = async (name, fn) => {
     assert.deepStrictEqual(autostart.validateRequest({ enabled: false, hidden: true }), { enabled: false, hidden: true });
     assert.deepStrictEqual(autostart.validateRequest({ enabled: true, hidden: true, evil: '--x' }), { enabled: true, hidden: true }); // лишние поля отбрасываются
     for (const bad of [0, 1, '', true, () => {}, { enabled: undefined, hidden: true }, { enabled: new Boolean(true), hidden: false }, { enabled: NaN, hidden: false }, { hidden: false }]) assert.throws(() => autostart.validateRequest(bad));
+  });
+
+  // --- Автообновление (src/updater.js): чистая логика с фейковым autoUpdater ---
+  const mkFake = () => {
+    const au = new EventEmitter();
+    au.checks = 0; au.installs = []; au.checkImpl = async () => ({ updateInfo: {} });
+    au.checkForUpdates = () => { au.checks++; return au.checkImpl(); };
+    au.quitAndInstall = (...a) => au.installs.push(a);
+    return au;
+  };
+  const mkTimers = () => {
+    const t = { list: [], next: 1 };
+    t.setTimeout = (fn, ms) => { const id = { id: t.next++, fn, ms, cleared: false }; t.list.push(id); return id; };
+    t.clearTimeout = (id) => { if (id) id.cleared = true; };
+    t.pending = () => t.list.filter((x) => !x.cleared && !x.fired);
+    t.fire = async () => { const x = t.pending()[0]; x.fired = true; await x.fn(); };
+    return t;
+  };
+  const mkUpd = (over = {}) => {
+    const au = mkFake(), timers = mkTimers(), sent = [];
+    const ctx = { au, timers, sent, flags: { auto: true, before: 0 } };
+    ctx.u = upd.createUpdater({ isPackaged: true, platform: 'win32', currentVersion: '0.1.0', getAutoUpdater: () => au, getAutoUpdate: () => ctx.flags.auto, onStatus: (s) => sent.push(s), onBeforeInstall: () => { ctx.flags.before++; }, timers, ...over });
+    return ctx;
+  };
+
+  await test('Updater: поддержка только для упакованной установленной версии на Windows', () => {
+    assert.deepStrictEqual(upd.decideSupport({ isPackaged: true, portableFile: undefined, platform: 'win32' }), { supported: true, reason: null });
+    assert.deepStrictEqual(upd.decideSupport({ isPackaged: false, platform: 'win32' }), { supported: false, reason: 'dev' });
+    assert.deepStrictEqual(upd.decideSupport({ isPackaged: true, portableFile: 'D:\\GL.exe', platform: 'win32' }), { supported: false, reason: 'portable' });
+    assert.strictEqual(upd.decideSupport({ isPackaged: true, portableFile: '  ', platform: 'win32' }).supported, true);
+    assert.strictEqual(upd.decideSupport({ isPackaged: true, portableFile: 5, platform: 'win32' }).supported, true);
+    assert.deepStrictEqual(upd.decideSupport({ isPackaged: true, platform: 'linux' }), { supported: false, reason: 'platform' });
+    assert.strictEqual(upd.decideSupport().supported, false);
+  });
+
+  await test('Updater: маппинг событий autoUpdater в статусы', () => {
+    assert.deepStrictEqual(upd.mapEvent('checking-for-update'), { state: 'checking' });
+    assert.deepStrictEqual(upd.mapEvent('update-available', { version: '1.2.3' }), { state: 'available', version: '1.2.3' });
+    assert.deepStrictEqual(upd.mapEvent('update-not-available', {}), { state: 'not-available' });
+    assert.deepStrictEqual(upd.mapEvent('download-progress', { percent: 42.6 }), { state: 'downloading', percent: 43 });
+    assert.strictEqual(upd.mapEvent('download-progress', { percent: 400 }).percent, 100);
+    assert.strictEqual(upd.mapEvent('download-progress', { percent: 'x' }).percent, 0);
+    assert.deepStrictEqual(upd.mapEvent('update-downloaded', { version: '1.2.3' }), { state: 'downloaded', version: '1.2.3', percent: 100 });
+    assert.strictEqual(upd.mapEvent('update-available', { version: { evil: 1 } }).version, null);
+    assert.strictEqual(upd.mapEvent('something-else'), null);
+    const net = upd.mapEvent('error', new Error('net::ERR_INTERNET_DISCONNECTED\n  at stack'));
+    assert.strictEqual(net.state, 'error'); assert.ok(/GitHub/.test(net.message) && !/stack/.test(net.message));
+    const other = upd.mapEvent('error', new Error('boom\n  at secret/path.js:1'));
+    assert.ok(other.message.includes('boom') && !other.message.includes('secret'), other.message);
+    assert.ok(upd.mapEvent('error', null).message.length > 0);
+    assert.ok(upd.mapEvent('error', new Error('x'.repeat(500))).message.length < 200);
+  });
+
+  await test('Updater: валидация set-auto-update', () => {
+    assert.deepStrictEqual(upd.validateAutoUpdateRequest({ enabled: false }), { enabled: false });
+    assert.deepStrictEqual(upd.validateAutoUpdateRequest({ enabled: true, url: 'http://evil', feed: 'x' }), { enabled: true });
+    for (const bad of [null, undefined, 1, 'true', true, [], () => {}, {}, { enabled: 1 }, { enabled: 'true' }, { enabled: null }, { enabled: new Boolean(true) }]) assert.throws(() => upd.validateAutoUpdateRequest(bad), JSON.stringify(bad));
+  });
+
+  await test('Updater: настройка autoUpdater и поток событий до downloaded', () => {
+    const c = mkUpd();
+    assert.strictEqual(c.au.autoDownload, true); assert.strictEqual(c.au.autoInstallOnAppQuit, false);
+    assert.strictEqual(c.au.allowPrerelease, false); assert.strictEqual(c.au.allowDowngrade, false);
+    c.au.emit('checking-for-update'); c.au.emit('update-available', { version: '0.2.0' });
+    c.au.emit('download-progress', { percent: 10.2 }); c.au.emit('download-progress', { percent: 99.9 }); c.au.emit('update-downloaded', { version: '0.2.0' });
+    assert.deepStrictEqual(c.sent.map((s) => s.state), ['checking', 'available', 'downloading', 'downloading', 'downloaded']);
+    assert.strictEqual(c.sent[2].version, '0.2.0'); assert.strictEqual(c.sent[2].percent, 10); assert.strictEqual(c.sent[4].version, '0.2.0');
+    c.au.emit('error', new Error('late')); c.au.emit('checking-for-update'); // позднее событие не затирает готовое обновление
+    assert.strictEqual(c.u.getStatus().state, 'downloaded');
+    const info = c.u.getInfo(); assert.strictEqual(info.currentVersion, '0.1.0'); assert.strictEqual(info.supported, true); assert.strictEqual(info.autoUpdate, true);
+  });
+
+  await test('Updater: unsupported (dev / portable) — autoUpdater не трогается, проверок нет', async () => {
+    for (const [over, reason] of [[{ isPackaged: false }, 'dev'], [{ portableFile: 'D:\\GL.exe' }, 'portable']]) {
+      let loaded = 0;
+      const c = mkUpd({ ...over, getAutoUpdater: () => { loaded++; return mkFake(); } });
+      assert.strictEqual(loaded, 0);
+      assert.strictEqual(c.u.getStatus().state, 'unsupported'); assert.strictEqual(c.u.getStatus().reason, reason);
+      c.u.start(); assert.strictEqual(c.timers.pending().length, 0);
+      assert.strictEqual(c.sent.at(-1).state, 'unsupported');
+      assert.strictEqual((await c.u.checkNow({ manual: true })).supported, false);
+      await assert.rejects(() => c.u.install());
+      assert.strictEqual(c.au.checks, 0);
+    }
+  });
+
+  await test('Updater: расписание — старт через задержку, затем каждые 6 часов; учитывает настройку', async () => {
+    const c = mkUpd();
+    c.u.start({ initialDelayMs: 10000 });
+    assert.deepStrictEqual(c.timers.pending().map((t) => t.ms), [10000]);
+    await c.timers.fire();
+    assert.strictEqual(c.au.checks, 1);
+    assert.deepStrictEqual(c.timers.pending().map((t) => t.ms), [upd.CHECK_INTERVAL_MS]); assert.strictEqual(upd.CHECK_INTERVAL_MS, 6 * 3600 * 1000);
+    await c.timers.fire(); assert.strictEqual(c.au.checks, 2);
+    // выключили — таймер снят, проверка по таймеру не выполняется
+    c.flags.auto = false; c.u.setAutoUpdate(false);
+    assert.strictEqual(c.timers.pending().length, 0);
+    // включили — проверка вскоре
+    c.flags.auto = true; c.u.setAutoUpdate(true);
+    assert.strictEqual(c.timers.pending().length, 1); await c.timers.fire(); assert.strictEqual(c.au.checks, 3);
+    // отключено в настройках на момент срабатывания — не проверяем
+    const d = mkUpd(); d.u.start({ initialDelayMs: 0 }); d.flags.auto = false; await d.timers.fire();
+    assert.strictEqual(d.au.checks, 0); assert.strictEqual(d.timers.pending().length, 0);
+    // автопроверка выключена с самого начала — таймера нет, ручная проверка работает
+    const e = mkUpd(); e.flags.auto = false; e.u.start(); assert.strictEqual(e.timers.pending().length, 0);
+    await e.u.checkNow({ manual: true }); assert.strictEqual(e.au.checks, 1);
+    // повторный start не плодит таймеры
+    const f = mkUpd(); f.u.start(); f.u.start(); assert.strictEqual(f.timers.pending().length, 1);
+  });
+
+  await test('Updater: ручная проверка — флаг manual, ошибки сети, защита от параллельных проверок', async () => {
+    const c = mkUpd();
+    c.au.checkImpl = async () => { c.au.emit('checking-for-update'); c.au.emit('update-not-available', {}); return {}; };
+    await c.u.checkNow({ manual: true });
+    assert.strictEqual(c.sent.at(-1).state, 'not-available'); assert.strictEqual(c.sent.at(-1).manual, true);
+    await c.u.checkNow({ manual: false }); assert.strictEqual(c.sent.at(-1).manual, false);
+    // ошибка: событие 'error' + reject — один статус error
+    c.sent.length = 0;
+    c.au.checkImpl = async () => { const e = new Error('net::ERR_NAME_NOT_RESOLVED'); c.au.emit('error', e); throw e; };
+    await c.u.checkNow({ manual: false });
+    assert.deepStrictEqual(c.sent.map((s) => s.state), ['error']); assert.strictEqual(c.sent[0].manual, false);
+    // reject без события
+    const d = mkUpd(); d.au.checkImpl = async () => { throw new Error('boom'); };
+    await d.u.checkNow({ manual: true }); assert.strictEqual(d.sent.at(-1).state, 'error'); assert.strictEqual(d.sent.at(-1).manual, true);
+    // updater неактивен (null) — не зависаем в checking
+    const e = mkUpd(); e.au.checkImpl = async () => { e.au.emit('checking-for-update'); return null; };
+    await e.u.checkNow(); assert.strictEqual(e.u.getStatus().state, 'not-available');
+    // параллельная проверка игнорируется
+    const g = mkUpd(); let release; g.au.checkImpl = () => new Promise((r) => { release = r; });
+    const p1 = g.u.checkNow({ manual: true }); await g.u.checkNow({ manual: true }); assert.strictEqual(g.au.checks, 1);
+    release({}); await p1;
+    // во время загрузки и после неё новые проверки не стартуют
+    g.au.emit('update-available', { version: '9.9.9' }); g.au.emit('download-progress', { percent: 5 });
+    await g.u.checkNow({ manual: true }); assert.strictEqual(g.au.checks, 1);
+  });
+
+  // sha512 (base64) для фейковых установщиков
+  const sha = (buf) => require('crypto').createHash('sha512').update(buf).digest('base64');
+  const downloadedPayload = (version, buf, file = 'C:\\cache\\GameLauncher-Setup-' + version + '.exe') => ({ version, downloadedFile: file, files: [{ url: `GameLauncher-Setup-${version}.exe`, sha512: sha(buf), size: buf.length }] });
+
+  await test('Updater: установка только после downloaded; перед quitAndInstall — проверка sha512 и onBeforeInstall', async () => {
+    const buf = Buffer.from('installer-bytes');
+    const c = mkUpd({ hashFile: async () => sha(buf) });
+    await assert.rejects(() => c.u.install(), /не загружено/);
+    c.au.emit('update-available', { version: '0.2.0' });
+    await assert.rejects(() => c.u.install()); assert.strictEqual(c.au.installs.length, 0); assert.strictEqual(c.flags.before, 0);
+    c.au.emit('update-downloaded', downloadedPayload('0.2.0', buf));
+    let orderOk = false; const au = c.au; const orig = au.quitAndInstall; au.quitAndInstall = (...a) => { orderOk = c.flags.before === 1; return orig(...a); };
+    assert.strictEqual(await c.u.install(), true);
+    assert.ok(orderOk, 'onBeforeInstall должен вызываться до quitAndInstall'); assert.deepStrictEqual(au.installs, [[true, true]]);
+    assert.strictEqual(c.u.isInstalling(), true);
+  });
+
+  await test('Updater: sha512 не совпал / нет контрольной суммы / файл не читается — установка отклонена, статус downloaded с сообщением', async () => {
+    const buf = Buffer.from('good');
+    for (const [hash, payload, re] of [
+      [async () => sha(Buffer.from('evil')), downloadedPayload('0.2.0', buf), /контрольная сумма не совпала/],
+      [async () => sha(buf), { version: '0.2.0', downloadedFile: 'C:\\x\\a.exe', files: [] }, /Нет контрольной суммы/],
+      [async () => { throw new Error('EACCES'); }, downloadedPayload('0.2.0', buf), /Не удалось прочитать/],
+    ]) {
+      const c = mkUpd({ hashFile: hash, onInstallFailed: () => { c.failed = (c.failed || 0) + 1; } });
+      c.au.emit('update-downloaded', payload);
+      await assert.rejects(() => c.u.install(), re);
+      assert.strictEqual(c.au.installs.length, 0); assert.strictEqual(c.flags.before, 0); assert.strictEqual(c.failed, 1);
+      assert.strictEqual(c.u.getStatus().state, 'downloaded'); assert.ok(re.test(c.u.getStatus().message)); assert.strictEqual(c.u.isInstalling(), false);
+    }
+  });
+
+  await test('Updater: expectedInstallerSha512 — выбор записи по имени файла, запасной sha512', () => {
+    const h1 = sha(Buffer.from('1')), h2 = sha(Buffer.from('2'));
+    const info = { files: [{ url: 'A-Setup-1.exe', sha512: h1 }, { url: 'B-Portable-1.exe', sha512: h2 }] };
+    assert.strictEqual(upd.expectedInstallerSha512(info, 'C:\\cache\\B-Portable-1.exe'), h2);
+    assert.strictEqual(upd.expectedInstallerSha512(info, 'C:\\cache\\other.exe'), null);
+    assert.strictEqual(upd.expectedInstallerSha512({ sha512: h1 }, 'C:\\a.exe'), h1);
+    assert.strictEqual(upd.expectedInstallerSha512({ files: [{ url: 'A.exe', sha512: 'not-base64' }] }, 'A.exe'), null);
+    assert.strictEqual(upd.expectedInstallerSha512(null, 'A.exe'), null);
+  });
+
+  await test('Updater: сбой установки — quitAndInstall бросает или эмитит error: откат onInstallFailed, сообщение, кнопка снова доступна', async () => {
+    const buf = Buffer.from('ok');
+    for (const mode of ['throw', 'event', 'sync-event']) {
+      const c = mkUpd({ hashFile: async () => sha(buf), onInstallFailed: () => { c.failed = (c.failed || 0) + 1; } });
+      c.au.emit('update-downloaded', downloadedPayload('0.2.0', buf));
+      if (mode === 'throw') { c.au.quitAndInstall = () => { throw new Error('spawn EACCES'); }; await assert.rejects(() => c.u.install(), /Не удалось запустить установку: spawn EACCES/); }
+      else if (mode === 'sync-event') { c.au.quitAndInstall = () => { c.au.emit('error', new Error('No update filepath')); }; assert.strictEqual(await c.u.install(), false); }
+      else { c.au.quitAndInstall = () => {}; assert.strictEqual(await c.u.install(), true); assert.strictEqual(c.u.isInstalling(), true); c.au.emit('error', new Error('Cannot run installer')); }
+      assert.strictEqual(c.failed, 1, mode); assert.strictEqual(c.u.isInstalling(), false, mode);
+      const st = c.u.getStatus(); assert.strictEqual(st.state, 'downloaded'); assert.strictEqual(st.version, '0.2.0'); assert.match(st.message, /Не удалось запустить установку/);
+      assert.strictEqual(c.sent.at(-1).state, 'downloaded');
+      c.au.quitAndInstall = (...a) => c.au.installs.push(a); // повторная попытка возможна
+      assert.strictEqual(await c.u.install(), true); assert.strictEqual(c.au.installs.length, 1);
+    }
+  });
+
+  await test('Updater: установка при выходе — перехэш, quitAndInstall(true,false); autoInstallOnAppQuit выключен', async () => {
+    const buf = Buffer.from('quit-install');
+    const c = mkUpd({ hashFile: async () => sha(buf) });
+    assert.strictEqual(c.u.canInstallOnQuit(), false); assert.strictEqual(await c.u.installOnQuit(), false); // ещё не скачано
+    c.au.emit('update-downloaded', downloadedPayload('0.2.0', buf));
+    assert.strictEqual(c.u.canInstallOnQuit(), true);
+    assert.strictEqual(await c.u.installOnQuit(), true);
+    assert.deepStrictEqual(c.au.installs, [[true, false]]); assert.strictEqual(c.u.isInstalling(), true);
+    assert.strictEqual(c.u.canInstallOnQuit(), false); // повторный before-quit от самого quitAndInstall: не зацикливаемся
+    assert.strictEqual(await c.u.installOnQuit(), false); assert.strictEqual(c.au.installs.length, 1);
+  });
+
+  await test('Updater: установка при выходе — sha512 не совпал, подпись отклонена или проверка упала: не ставим, не бросаем, выходим', async () => {
+    const buf = Buffer.from('q2'); const logs = [];
+    for (const [hash, verifySig] of [
+      [async () => sha(Buffer.from('evil')), null],
+      [async () => sha(buf), async () => 'Подпись установщика недействительна (NotSigned)'],
+      [async () => sha(buf), async () => { throw new Error('powershell'); }],
+    ]) {
+      const c = mkUpd({ hashFile: hash, log: (...a) => logs.push(a) });
+      if (verifySig) c.au.verifySignature = verifySig;
+      c.au.emit('update-downloaded', downloadedPayload('0.2.0', buf));
+      assert.strictEqual(await c.u.installOnQuit(), false);
+      assert.strictEqual(c.au.installs.length, 0); assert.strictEqual(c.flags.before, 0); assert.strictEqual(c.u.isInstalling(), false);
+      assert.strictEqual(c.u.getStatus().state, 'downloaded');
+    }
+    assert.ok(logs.length >= 3);
+  });
+
+  await test('Updater: подпись проверяется и при установке по кнопке (когда у библиотеки есть publisherName)', async () => {
+    const buf = Buffer.from('sig'); const seen = [];
+    const c = mkUpd({ hashFile: async () => sha(buf) });
+    c.au.verifySignature = async (f) => { seen.push(f); return null; };
+    c.au.emit('update-downloaded', downloadedPayload('0.2.0', buf));
+    assert.strictEqual(await c.u.install(), true); assert.deepStrictEqual(seen, ['C:\\cache\\GameLauncher-Setup-0.2.0.exe']);
+    assert.deepStrictEqual(c.au.installs, [[true, true]]);
+    const c2 = mkUpd({ hashFile: async () => sha(buf) });
+    c2.au.verifySignature = async () => 'Установщик подписан другим издателем';
+    c2.au.emit('update-downloaded', downloadedPayload('0.2.0', buf));
+    await assert.rejects(() => c2.u.install(), /другим издателем/); assert.strictEqual(c2.au.installs.length, 0);
+  });
+
+  await test('Updater: quitAndInstall проигнорирован — через таймаут откат (failInstall), quitAndInstallCalled сброшен, повтор возможен', async () => {
+    const buf = Buffer.from('to'); const c = mkUpd({ hashFile: async () => sha(buf), onInstallFailed: () => { c.failed = (c.failed || 0) + 1; } });
+    c.au.emit('update-downloaded', downloadedPayload('0.2.0', buf));
+    c.au.quitAndInstall = () => { c.au.quitAndInstallCalled = true; }; // молча ничего не делает
+    assert.strictEqual(await c.u.install(), true); assert.strictEqual(c.u.isInstalling(), true);
+    const t = c.timers.pending().find((x) => x.ms === upd.INSTALL_START_TIMEOUT_MS); assert.ok(t, 'таймаут установки взведён');
+    t.fired = true; t.fn();
+    assert.strictEqual(c.u.isInstalling(), false); assert.strictEqual(c.failed, 1); assert.strictEqual(c.au.quitAndInstallCalled, false);
+    assert.match(c.u.getStatus().message, /Установка не запустилась/); assert.strictEqual(c.u.getStatus().state, 'downloaded');
+    c.au.quitAndInstall = (...a) => c.au.installs.push(a); assert.strictEqual(await c.u.install(), true);
+  });
+
+  await test('Updater: после await проверки пришёл error — установка не запускается (installing сброшен)', async () => {
+    const buf = Buffer.from('race'); let c;
+    c = mkUpd({ hashFile: async () => { c.au.emit('error', new Error('x')); return sha(buf); } });
+    c.au.emit('update-downloaded', downloadedPayload('0.2.0', buf));
+    c.u.install().catch(() => {}); c.u.getStatus();
+    // эмулируем: error во время перехэша при installing=true откатывает флаг, дальше quitAndInstall вызываться не должен
+    await new Promise((r) => setImmediate(r)); await new Promise((r) => setImmediate(r));
+    assert.strictEqual(c.au.installs.length, 0); assert.strictEqual(c.u.isInstalling(), false);
+  });
+
+  await test('main.js: before-quit устанавливает через updater.installOnQuit, session-end отключает установку', () => {
+    const src = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+    assert.ok(/installOnQuit\(\)/.test(src) && /event\.preventDefault\(\)/.test(src) && /sessionEnding = true/.test(src));
+  });
+
+  await test('Updater: getAutoUpdater бросает — состояние unsupported (reason error), без исключений', async () => {
+    const logs = [];
+    const c = mkUpd({ getAutoUpdater: () => { throw new Error("Cannot find module 'electron-updater'"); }, log: (...a) => logs.push(a) });
+    const i = c.u.getInfo(); assert.strictEqual(i.supported, false); assert.strictEqual(i.reason, 'error'); assert.strictEqual(i.state, 'unsupported'); assert.strictEqual(i.message, upd.UNSUPPORTED_TEXT.error);
+    c.u.start(); assert.strictEqual(c.timers.pending().length, 0); c.u.setAutoUpdate(true); assert.strictEqual(c.timers.pending().length, 0);
+    assert.strictEqual((await c.u.checkNow({ manual: true })).state, 'unsupported'); await assert.rejects(() => c.u.install());
+    assert.ok(logs.length >= 1);
+    assert.strictEqual(upd.unsupportedInfo('error', '0.1.0').supported, false);
+  });
+
+  await test('Updater: настройка autoUpdater — disableWebInstaller, без setFeedURL, подпись подключена', () => {
+    const c = mkUpd(); assert.strictEqual(c.au.disableWebInstaller, true); assert.strictEqual(c.au.autoDownload, true);
+    assert.strictEqual(typeof c.au.verifyUpdateCodeSignature, 'function');
+  });
+
+  await test('Updater: тайминги — фоновая ошибка: повтор через 15 минут, затем 6 часов; успех сбрасывает', async () => {
+    assert.strictEqual(upd.RETRY_AFTER_ERROR_MS, 15 * 60 * 1000); assert.strictEqual(upd.HIDDEN_START_DELAY_MS, 60 * 1000);
+    const c = mkUpd(); c.au.checkImpl = async () => { const e = new Error('ENOTFOUND'); c.au.emit('error', e); throw e; };
+    c.u.start({ initialDelayMs: 0 });
+    await c.timers.fire(); assert.deepStrictEqual(c.timers.pending().map((t) => t.ms), [upd.RETRY_AFTER_ERROR_MS]);
+    await c.timers.fire(); assert.deepStrictEqual(c.timers.pending().map((t) => t.ms), [upd.CHECK_INTERVAL_MS], 'второй сбой подряд — обычный интервал');
+    c.au.checkImpl = async () => { c.au.emit('update-not-available', {}); return {}; };
+    await c.timers.fire(); assert.deepStrictEqual(c.timers.pending().map((t) => t.ms), [upd.CHECK_INTERVAL_MS]);
+  });
+
+  await test('Updater: колбэк таймера не даёт unhandled rejection и всегда перепланируется', async () => {
+    const c = mkUpd(); let boom = true; const orig = c.au.checkForUpdates;
+    c.au.checkForUpdates = () => { if (boom) throw new Error('sync boom'); return orig(); };
+    c.u.start({ initialDelayMs: 0 }); await c.timers.fire(); assert.strictEqual(c.timers.pending().length, 1);
+    // getAutoUpdate бросает в колбэке
+    const d = mkUpd(); let n = 0; const logs = []; d.flags.auto = true;
+    const e = upd.createUpdater({ isPackaged: true, platform: 'win32', getAutoUpdater: () => d.au, getAutoUpdate: () => { if (++n === 2) throw new Error('settings'); return true; }, timers: d.timers, log: (...a) => logs.push(a) });
+    e.start({ initialDelayMs: 0 }); await d.timers.fire(); assert.ok(logs.length >= 1);
+  });
+
+  await test('Updater: ручная проверка во время фоновой — manual выставляется, результат помечен manual', async () => {
+    const c = mkUpd(); let release; c.au.checkImpl = () => new Promise((r) => { release = r; });
+    const p = c.u.checkNow({ manual: false }); await c.u.checkNow({ manual: true }); assert.strictEqual(c.au.checks, 1);
+    c.au.emit('update-not-available', {}); release({}); await p; assert.strictEqual(c.sent.at(-1).manual, true);
+    c.au.checkImpl = async () => { c.au.emit('checking-for-update'); return {}; }; await c.u.checkNow({ manual: false }); assert.strictEqual(c.u.getStatus().manual, false);
+  });
+
+  await test('Updater: во время available (идёт загрузка) новые проверки не стартуют', async () => {
+    const c = mkUpd(); c.au.emit('update-available', { version: '0.2.0' }); await c.u.checkNow({ manual: true }); assert.strictEqual(c.au.checks, 0);
+  });
+
+  await test('Updater: evaluateSignatureOutput — только Valid + CN издателя + ProductName', () => {
+    const ok = JSON.stringify({ status: 'Valid', cn: 'SignPath Foundation', productName: 'Game Launcher' });
+    const names = ['SignPath Foundation'];
+    assert.strictEqual(upd.evaluateSignatureOutput(ok, names), null);
+    assert.strictEqual(upd.evaluateSignatureOutput('\uFEFF' + ok + '\r\n', names), null);
+    const bad = (o, n = names) => assert.ok(typeof upd.evaluateSignatureOutput(JSON.stringify(o), n) === 'string', JSON.stringify(o));
+    bad({ status: 'NotSigned', cn: null, productName: 'Game Launcher' });
+    bad({ status: 'HashMismatch', cn: 'SignPath Foundation', productName: 'Game Launcher' });
+    bad({ status: 'UnknownError', cn: 'SignPath Foundation', productName: 'Game Launcher' });
+    bad({ status: 'Valid', cn: 'Evil Corp', productName: 'Game Launcher' });
+    bad({ status: 'Valid', cn: 'SignPath Foundation Evil', productName: 'Game Launcher' });
+    bad({ status: 'Valid', cn: 'SignPath Foundation', productName: 'Other' });
+    bad({ status: 'Valid', cn: 'SignPath Foundation' });
+    bad({ status: 'Valid', cn: 'SignPath Foundation', productName: 'Game Launcher' }, []);
+    bad({ status: 'Valid', cn: 'SignPath Foundation', productName: 'Game Launcher' }, null);
+    bad({ status: 0, cn: 'SignPath Foundation', productName: 'Game Launcher' });
+    for (const junk of ['', 'null', '[]', '42', 'not json', undefined, null]) assert.ok(typeof upd.evaluateSignatureOutput(junk, names) === 'string', String(junk));
+  });
+
+  await test('Updater: verifyInstallerSignature — путь через окружение, полный путь powershell, ошибка/таймаут = отказ', async () => {
+    const ok = JSON.stringify({ status: 'Valid', cn: 'SignPath Foundation', productName: 'Game Launcher' });
+    let call;
+    const mk = (cb) => (cmd, args, opts, done) => { call = { cmd, args, opts }; cb(done); };
+    assert.strictEqual(await upd.verifyInstallerSignature(['SignPath Foundation'], "C:\\t\\a';calc;'.exe", { execFile: mk((d) => d(null, ok, '')) }), null);
+    assert.ok(/powershell\.exe$/i.test(call.cmd) && /[\\/]/.test(call.cmd)); assert.strictEqual(call.opts.env.GL_UPDATE_FILE, "C:\\t\\a';calc;'.exe");
+    assert.ok(!call.args.join(' ').includes('calc'), 'имя файла не попадает в текст команды');
+    assert.ok(call.opts.timeout > 0 && call.opts.windowsHide === true);
+    assert.match(await upd.verifyInstallerSignature(['SignPath Foundation'], 'x.exe', { execFile: mk((d) => d(Object.assign(new Error('t'), { killed: true }), '', '')) }), /время/);
+    assert.ok(await upd.verifyInstallerSignature(['SignPath Foundation'], 'x.exe', { execFile: mk((d) => d(new Error('exit 1'), '', '')) }));
+    assert.ok(await upd.verifyInstallerSignature(['SignPath Foundation'], 'x.exe', { execFile: () => { throw new Error('ENOENT'); } }));
+    assert.ok(await upd.verifyInstallerSignature(['SignPath Foundation'], '', { execFile: mk((d) => d(null, ok, '')) }));
+    assert.ok(await upd.verifyInstallerSignature(['SignPath Foundation'], 'x.exe', { execFile: mk((d) => d(null, 'garbage', '')) }));
+  });
+
+  await test('Updater: конфигурация сборки — publish только github этого репозитория, без publisherName; nsis.perMachine=false; overrides semver', () => {
+    const pkg = require('../package.json');
+    assert.deepStrictEqual(pkg.build.publish, { provider: 'github', owner: 'MiyakoK1m', repo: 'game-launcher', releaseType: 'release' });
+    assert.ok(pkg.dependencies['electron-updater']);
+    assert.strictEqual(pkg.build.publish.publisherName, undefined, 'publisherName добавлять только после появления подписи SignPath');
+    assert.strictEqual(pkg.build.win.publisherName, undefined);
+    assert.strictEqual(pkg.build.nsis.perMachine, false); assert.strictEqual(pkg.build.nsis.oneClick, false);
+    assert.strictEqual(pkg.build.nsis.allowElevation, false); assert.strictEqual(pkg.build.nsis.allowToChangeInstallationDirectory, true);
+    assert.strictEqual(pkg.build.nsis.include, 'build/installer.nsh');
+    const nsh = fs.readFileSync(path.join(__dirname, '..', 'build', 'installer.nsh'), 'utf8');
+    assert.ok(/!macro customInstallMode\s+StrCpy \$isForceCurrentInstall "1"\s+!macroend/.test(nsh), 'installer.nsh принудительно включает установку для текущего пользователя');
+    assert.strictEqual(pkg.overrides['electron-updater'].semver, '^7.8.6');
+    assert.ok(/^\d+\.\d+\.\d+$/.test(pkg.devDependencies['electron-builder']), 'electron-builder закреплён точной версией');
+    assert.ok(pkg.devDependencies['js-yaml'], 'js-yaml нужен scripts/update-info.js и тестам');
+    const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'updater.js'), 'utf8');
+    assert.ok(!/setFeedURL/.test(src.replace(/\/\/.*$/gm, '')), 'setFeedURL не должен вызываться');
   });
 
   console.log(`\n${passed} passed`);
