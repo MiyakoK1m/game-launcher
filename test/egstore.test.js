@@ -213,7 +213,7 @@ const REAL = '/mnt/user-data/uploads/EGS/GTAV/.egstore/7E768FFC38265E2F124A46B89
   });
 
   await test('К3: нет прав на чтение папки/манифеста — без падения (пропуск, если root)', async () => {
-    if (process.getuid && process.getuid() === 0) { console.log('  (запущено от root — chmod не ограничивает; проверяется ручным чек-листом)'); return; }
+    if (process.platform === 'win32' || (process.getuid && process.getuid() === 0)) { console.log('  (Windows или root — chmod не ограничивает доступ; проверяется ручным чек-листом)'); return; }
     const tmp = tmpRoot();
     const gd = mkGame(path.join(tmp, 'EGS'), 'G');
     fs.chmodSync(path.join(gd, '.egstore', 'M.manifest'), 0);
