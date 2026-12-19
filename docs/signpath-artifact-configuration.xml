@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Конфигурация артефакта SignPath для Game Launcher.
+  Загружается в портал SignPath: Project -> Artifact configurations -> New.
+  Корень - zip-архив GitHub-артефакта GameLauncher-windows (два .exe в корне).
+  Схема: http://signpath.io/artifact-configuration/v1
+
+  ВАЖНО (формат не сверен): документация docs.signpath.io была недоступна при подготовке файла.
+  Атрибуты ограничений метаданных (product-name, product-version) на pe-file записаны по памяти;
+  перед использованием сверьте их с редактором конфигурации/схемой в портале SignPath и поправьте.
+
+  product-name зафиксирован как "Game Launcher" (package.json: productName).
+  product-version - фиксированная строка и ДОЛЖНА совпадать с version в package.json:
+  при каждом релизе её нужно обновлять (см. docs/release.md). Если портал поддерживает
+  пользовательские параметры (user-defined parameters), версию можно передавать параметром
+  через вход `parameters` действия SignPath вместо правки файла.
+-->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <zip-file>
+    <pe-file path="GameLauncher-Setup-*.exe" product-name="Game Launcher" product-version="0.1.0">
+      <authenticode-sign/>
+    </pe-file>
+    <pe-file path="GameLauncher-Portable-*.exe" product-name="Game Launcher" product-version="0.1.0">
+      <authenticode-sign/>
+    </pe-file>
+  </zip-file>
+</artifact-configuration>

@@ -13,15 +13,38 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+      # Кэш npm отключён на тегах: релизные сборки не должны брать кэш, записанный другими запусками.
+      - name: Setup Node (cached)
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: 22 # Electron 45 требует Node >= 22.12 для установки
           cache: npm
+
+      - name: Setup Node (release, no cache)
+        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 22
+
+      - name: Check tag matches package.json version
+        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        shell: bash
+        run: |
+          pkg="$(node -p "require('./package.json').version")"
+          if [ "v$pkg" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Тег $GITHUB_REF_NAME не совпадает с version в package.json (v$pkg)"
+            exit 1
+          fi
+          grep -q "product-version=\"$pkg\"" docs/signpath-artifact-configuration.xml \
+            || { echo "::error::product-version в docs/signpath-artifact-configuration.xml не равен $pkg"; exit 1; }
 
       - name: Install dependencies
         run: npm ci
@@ -35,26 +58,149 @@ jobs:
           CSC_IDENTITY_AUTO_DISCOVERY: false
 
       - name: Upload artifacts
+        id: upload
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: GameLauncher-windows
           path: dist/*.exe
           if-no-files-found: error
 
-  release:
-    needs: build
+  # Проверка, настроена ли подпись. Токен сюда не передаётся: проверяются только
+  # переменные (vars). Если токена нет, шаг action в job sign упадёт, и релиз не выйдет.
+  signing-check:
     if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    outputs:
+      enabled: ${{ steps.check.outputs.enabled }}
+    steps:
+      - id: check
+        env:
+          SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          SIGNPATH_SIGNING_POLICY_SLUG: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          SIGNPATH_ARTIFACT_CONFIGURATION_SLUG: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
+          SIGNPATH_REQUIRED: ${{ vars.SIGNPATH_REQUIRED }}
+        run: |
+          set_count=0
+          for v in SIGNPATH_ORGANIZATION_ID SIGNPATH_PROJECT_SLUG SIGNPATH_SIGNING_POLICY_SLUG SIGNPATH_ARTIFACT_CONFIGURATION_SLUG; do
+            if [ -n "${!v}" ]; then set_count=$((set_count + 1)); fi
+          done
+          if [ "$set_count" -eq 4 ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          elif [ "$set_count" -gt 0 ]; then
+            echo "::error::SignPath настроен частично (задано $set_count из 4 переменных: SIGNPATH_ORGANIZATION_ID, SIGNPATH_PROJECT_SLUG, SIGNPATH_SIGNING_POLICY_SLUG, SIGNPATH_ARTIFACT_CONFIGURATION_SLUG)."
+            exit 1
+          elif [ "$SIGNPATH_REQUIRED" = "true" ]; then
+            echo "::error::SIGNPATH_REQUIRED=true, но переменные SignPath не заданы: неподписанный релиз запрещён."
+            exit 1
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::SignPath не настроен: релиз будет неподписанным."
+          fi
+
+  # Подпись через SignPath Foundation (см. CODE_SIGNING.md и docs/release.md).
+  sign:
+    needs: [build, signing-check]
+    if: needs.signing-check.outputs.enabled == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read # SignPath читает данные запуска и скачивает артефакт
+    steps:
+      - name: Submit signing request
+        id: sign
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3.3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
+          github-artifact-id: ${{ needs.build.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 1800
+          output-artifact-directory: signed
+
+      - name: Upload signed artifacts
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: GameLauncher-windows-signed
+          path: signed/*.exe
+          if-no-files-found: error
+
+  # Проверка Authenticode-подписи на Windows (доверие к цепочке проверяет сама ОС).
+  verify-signature:
+    needs: [sign]
+    if: needs.sign.result == 'success'
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+        with:
+          name: GameLauncher-windows-signed
+          path: signed
+
+      - name: Verify Authenticode signatures
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem signed -Filter *.exe
+          if ($files.Count -ne 2) { throw "Ожидалось 2 .exe, найдено $($files.Count)" }
+          foreach ($f in $files) {
+            $sig = Get-AuthenticodeSignature -FilePath $f.FullName
+            Write-Host "$($f.Name): $($sig.Status); $($sig.SignerCertificate.Subject)"
+            if ($sig.Status -ne 'Valid') { throw "Подпись $($f.Name) невалидна: $($sig.Status)" }
+            $cn = $sig.SignerCertificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
+            if ($cn -ne 'SignPath Foundation') { throw "Неожиданный издатель у $($f.Name): $cn" }
+          }
+
+  release:
+    needs: [build, signing-check, sign, verify-signature]
+    # Подпись включена, но sign/verify не прошли (или signing-check упал) — релиз не публикуем.
+    if: >-
+      !cancelled() && startsWith(github.ref, 'refs/tags/v')
+      && needs.build.result == 'success'
+      && needs.signing-check.result == 'success'
+      && (needs.sign.result == 'success' || (needs.sign.result == 'skipped' && needs.signing-check.outputs.enabled != 'true'))
+      && (needs.verify-signature.result == 'success' || (needs.verify-signature.result == 'skipped' && needs.signing-check.outputs.enabled != 'true'))
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - name: Download artifacts
+      - name: Download signed artifacts
+        if: needs.sign.result == 'success'
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+        with:
+          name: GameLauncher-windows-signed
+          path: dist
+
+      - name: Download unsigned artifacts
+        if: needs.sign.result != 'success'
         uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
         with:
           name: GameLauncher-windows
           path: dist
 
+      - name: Prepare release notes
+        env:
+          SIGNED: ${{ needs.sign.result == 'success' }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          if [ "$SIGNED" = "true" ]; then
+            {
+              echo "Code signing policy: $REPO_URL/blob/$GITHUB_REF_NAME/CODE_SIGNING.md"
+              echo
+              echo "Free code signing provided by SignPath.io, certificate by SignPath Foundation."
+            } > release-notes.md
+          else
+            {
+              echo "Эта сборка не подписана. Политика подписи и приватности: $REPO_URL/blob/$GITHUB_REF_NAME/CODE_SIGNING.md"
+            } > release-notes.md
+          fi
+
       - name: Publish release
         uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           files: dist/*.exe
+          body_path: release-notes.md
+          generate_release_notes: true
