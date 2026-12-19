@@ -1,3 +1,10 @@
 node_modules/
 dist/
 *.log
+.env*
+*.pfx
+*.pem
+*.p12
+settings.json
+*.db
+.claude/settings.local.json

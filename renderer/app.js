@@ -47,6 +47,8 @@ function toast(msg, err = false) {
   toast.t = setTimeout(() => t.classList.add('hidden'), 4000);
 }
 
+const ipcMsg = (e) => String((e && e.message) || e).replace(/^Error invoking remote method '[\w-]+': (Error: )?/, '');
+
 function coverHtml(g) {
   const ph = `<div class="ph">${esc(g.title)}</div>`;
   if (!g.cover) return ph;
@@ -138,16 +140,17 @@ function renderGrid() {
 
 function render() { renderSidebar(); renderNotes(); renderGrid(); }
 
-async function run(action, g) {
+// kind: 'launch' | 'install' | 'folder' | 'store'. Само действие main берёт из своей копии библиотеки.
+async function run(g, kind) {
   try {
-    await window.api.run(action);
-    if (g && action === g.launch) {
+    await window.api.run({ key: keyOf(g), kind });
+    if (kind === 'launch') {
       recent[keyOf(g)] = Date.now();
       localStorage.setItem('recent', JSON.stringify(recent));
       toast(`Запускаю «${g.title}»…`);
     }
   } catch (e) {
-    toast(String(e.message || e).replace(/^Error invoking remote method '\w+': (Error: )?/, ''), true);
+    toast(ipcMsg(e), true);
   }
 }
 
@@ -167,17 +170,17 @@ function openDetail(g) {
   $('#dMeta').innerHTML = meta.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('');
 
   const acts = [];
-  if (g.installed && g.launch) acts.push(['▶ Играть', 'btn play', g.launch]);
-  if (!g.installed && g.install) acts.push([`Установить в ${p.name}`, 'btn primary', g.install]);
-  if (g.installPath) acts.push(['Открыть папку', 'btn', { type: 'folder', path: g.installPath }]);
-  if (g.store) acts.push(['Страница в магазине', 'btn', { type: 'url', url: g.store }]);
+  if (g.installed && g.launch) acts.push(['▶ Играть', 'btn play', 'launch']);
+  if (!g.installed && g.install) acts.push([`Установить в ${p.name}`, 'btn primary', 'install']);
+  if (g.installPath) acts.push(['Открыть папку', 'btn', 'folder']);
+  if (g.store) acts.push(['Страница в магазине', 'btn', 'store']);
   const box = $('#dActions');
   box.innerHTML = '';
-  for (const [label, cls, action] of acts) {
+  for (const [label, cls, kind] of acts) {
     const b = document.createElement('button');
     b.className = cls;
     b.textContent = label;
-    b.onclick = () => run(action, g);
+    b.onclick = () => run(g, kind);
     box.appendChild(b);
   }
   if (!acts.length) box.innerHTML = `<span class="muted">Откройте ${esc(p.name)}, чтобы установить игру.</span>`;
@@ -201,12 +204,13 @@ async function scan() {
 
 function applyLibrary(lib) {
   if (!lib) return;
+  const snap = typeof bp !== 'undefined' && bp.active ? bpSnapshot() : null; // вкладка и фокус до пересканирования
   state.games = lib.games || [];
   state.notes = lib.notes || [];
   state.scannedAt = lib.scannedAt;
   if (lib.detectedSteamId) $('#sSteamId').placeholder = lib.detectedSteamId;
   render();
-  if (typeof bp !== 'undefined' && bp.active) bpRender();
+  if (snap) bpAfterLibrary(snap);
 }
 
 function applySettings(s) {
@@ -237,7 +241,7 @@ $('#grid').onclick = (e) => {
   const card = e.target.closest('.card');
   if (!card) return;
   const g = $('#grid')._list[Number(card.dataset.i)];
-  if (e.target.closest('[data-play]')) run(g.launch, g);
+  if (e.target.closest('[data-play]')) run(g, 'launch');
   else openDetail(g);
 };
 $('#notes').onclick = (e) => {
@@ -253,11 +257,15 @@ document.querySelectorAll('.modal').forEach((m) => {
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') document.querySelectorAll('.modal').forEach((m) => m.classList.add('hidden'));
   if (e.key === 'F5') { e.preventDefault(); scan(); }
+  if (typeof bp !== 'undefined' && bp.active) return; // в Big Picture поиска нет
   if ((e.ctrlKey && e.key === 'f') || (e.key === '/' && document.activeElement.tagName !== 'INPUT')) { e.preventDefault(); $('#search').focus(); }
 });
 document.addEventListener('click', (e) => {
-  const a = e.target.closest('[data-ext]');
-  if (a) { e.preventDefault(); run({ type: 'url', url: a.dataset.ext }); }
+  const a = e.target.closest('[data-help]');
+  if (a) {
+    e.preventDefault();
+    window.api.openHelp(a.dataset.help).catch((err) => toast(String(err.message || err).replace(/^Error invoking remote method '[\w-]+': (Error: )?/, ''), true));
+  }
 });
 
 $('#btnScan').onclick = scan;
@@ -265,7 +273,11 @@ $('#btnSettings').onclick = () => $('#settings').classList.remove('hidden');
 $('#btnSaveSettings').onclick = async () => {
   const patch = { steamId: $('#sSteamId').value };
   if ($('#sApiKey').value.trim()) patch.steamApiKey = $('#sApiKey').value;
-  applySettings(await window.api.saveSettings(patch));
+  try {
+    applySettings(await window.api.saveSettings(patch));
+  } catch (e) {
+    return toast(ipcMsg(e), true);
+  }
   $('#settings').classList.add('hidden');
   scan();
 };
@@ -274,10 +286,12 @@ $('#btnEpicLogin').onclick = async () => {
     applySettings(await window.api.epicLogin());
     toast('Epic Games подключён');
   } catch (e) {
-    toast(String(e.message || e).replace(/^Error invoking remote method '[\w-]+': (Error: )?/, ''), true);
+    toast(ipcMsg(e), true);
   }
 };
-$('#btnEpicLogout').onclick = async () => applySettings(await window.api.epicLogout());
+$('#btnEpicLogout').onclick = async () => {
+  try { applySettings(await window.api.epicLogout()); } catch (e) { toast(ipcMsg(e), true); }
+};
 window.api.onProgress((m) => { $('#progressText').textContent = m; });
 
 (async () => {

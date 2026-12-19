@@ -2,6 +2,10 @@
 // PowerShell + JSON keeps Cyrillic names intact (reg.exe output uses the OEM code page).
 'use strict';
 const { execFile } = require('child_process');
+const path = require('path');
+
+// Полный путь, чтобы не подхватить powershell.exe из текущего каталога / PATH.
+const POWERSHELL = path.win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
 
 const SCRIPT = String.raw`
 $ErrorActionPreference = 'SilentlyContinue'
@@ -29,8 +33,8 @@ function readRegistry() {
     if (process.platform !== 'win32') return resolve({ gog: [], ubisoft: [], uninstall: [] });
     const encoded = Buffer.from(SCRIPT, 'utf16le').toString('base64');
     execFile(
-      'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
+      POWERSHELL,
+      ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
       { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, windowsHide: true, timeout: 60000 },
       (err, stdout) => {
         if (err && !stdout) return resolve({ gog: [], ubisoft: [], uninstall: [], error: String(err) });

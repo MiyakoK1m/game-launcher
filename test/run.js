@@ -8,6 +8,8 @@ const vdf = require('../src/util/vdf');
 const steam = require('../src/scanners/steam');
 const others = require('../src/scanners/others');
 const { merge } = require('../src/library');
+const actions = require('../src/actions');
+const epic = require('../src/scanners/epic');
 
 let passed = 0;
 const test = async (name, fn) => {
@@ -105,6 +107,84 @@ const test = async (name, fn) => {
     assert.strictEqual(w3.launch.type, 'exe');
     assert.ok(all.find((g) => g.platform === 'ubisoft'));
     assert.strictEqual(all.find((g) => g.platform === 'steam').launch.url, 'steam://rungameid/570');
+  });
+
+  await test('Actions: белый список URL', () => {
+    const ok = ['steam://rungameid/570', 'steam://install/1091500', 'goggalaxy://openGameView/gog_1207658924', 'uplay://launch/635/0',
+      'com.epicgames.launcher://apps/ns%3Aid%3AFortnite?action=launch&silent=true', 'com.epicgames.launcher://apps/a%3Ab%3Ac?action=install',
+      'https://store.steampowered.com/app/570', 'https://steamcommunity.com/dev/apikey', 'https://store.epicgames.com/library',
+      'https://www.gog.com/account', 'https://store.ubisoft.com', 'https://store.ubisoft.com/ru/'];
+    for (const u of ok) assert.ok(actions.isAllowedUrl(u), u);
+    const bad = ['', null, undefined, 42, 'http://store.steampowered.com/app/1', 'https://evil.com/', 'https://store.steampowered.com.evil.com/',
+      'https://store.steampowered.com@evil.com/', 'steam://rungameid/570 --foo', 'steam://run/570', 'steam://rungameid/abc', 'steam://rungameid/1/../x',
+      'file:///C:/Windows/System32/calc.exe', 'javascript:alert(1)', 'ms-msdt:/id', 'com.epicgames.launcher://apps/x?action=launch&cmd=1',
+      'com.epicgames.launcher://apps/x y?action=launch', 'goggalaxy://openGameView/gog_1;calc', 'uplay://launch/1/1', 'https://store.ubisoft.com.evil.com/'];
+    for (const u of bad) assert.ok(!actions.isAllowedUrl(u), String(u));
+  });
+
+  await test('Actions: pickAction берёт действие из библиотеки, а не из запроса', () => {
+    const games = [
+      { platform: 'steam', id: '570', installed: true, launch: { type: 'url', url: 'steam://rungameid/570' }, installPath: 'C:\\g', store: 'https://store.steampowered.com/app/570' },
+      { platform: 'steam', id: '10', installed: false, install: { type: 'url', url: 'steam://install/10' } },
+    ];
+    assert.deepStrictEqual(actions.pickAction(games, { key: 'steam:570', kind: 'launch' }), games[0].launch);
+    assert.deepStrictEqual(actions.pickAction(games, { key: 'steam:570', kind: 'folder' }), { type: 'folder', path: 'C:\\g' });
+    assert.deepStrictEqual(actions.pickAction(games, { key: 'steam:570', kind: 'store' }), { type: 'url', url: 'https://store.steampowered.com/app/570' });
+    assert.strictEqual(actions.pickAction(games, { key: 'steam:10', kind: 'install' }).url, 'steam://install/10');
+    // действие, присланное renderer-ом, игнорируется
+    assert.deepStrictEqual(actions.pickAction(games, { key: 'steam:570', kind: 'launch', action: { type: 'exe', path: 'C:\\evil.exe' } }), games[0].launch);
+    for (const bad of [null, 'x', {}, { key: 'steam:570' }, { key: 'steam:570', kind: 'exe' }, { key: 'steam:999', kind: 'launch' },
+      { key: 'steam:10', kind: 'launch' }, { key: 'steam:570', kind: 'install' }, { key: 'steam:10', kind: 'folder' }, { key: 'steam:10', kind: 'store' },
+      { key: { toString: () => 'steam:570' }, kind: 'launch' }]) {
+      assert.throws(() => actions.pickAction(games, bad), Error, JSON.stringify(bad));
+    }
+    assert.throws(() => actions.pickAction(null, { key: 'steam:570', kind: 'launch' }));
+  });
+
+  await test('Actions: validateAction (папка, exe, URL)', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'act-'));
+    const exe = path.join(dir, 'game.exe');
+    const txt = path.join(dir, 'readme.txt');
+    const dirExe = path.join(dir, 'fake.exe');
+    fs.writeFileSync(exe, 'MZ'); fs.writeFileSync(txt, 'x'); fs.mkdirSync(dirExe);
+    assert.deepStrictEqual(actions.validateAction({ type: 'folder', path: dir }), { type: 'folder', path: dir });
+    assert.throws(() => actions.validateAction({ type: 'folder', path: exe }), /Папка/); // файл — не каталог
+    assert.throws(() => actions.validateAction({ type: 'folder', path: path.join(dir, 'nope') }), /Папка/);
+    assert.throws(() => actions.validateAction({ type: 'folder' }));
+    assert.deepStrictEqual(actions.validateAction({ type: 'exe', path: exe, cwd: dir }), { type: 'exe', path: exe, cwd: dir });
+    assert.strictEqual(actions.validateAction({ type: 'exe', path: exe, cwd: path.join(dir, 'nope') }).cwd, dir); // плохой cwd → каталог exe
+    assert.throws(() => actions.validateAction({ type: 'exe', path: txt }), /\.exe/);
+    assert.throws(() => actions.validateAction({ type: 'exe', path: path.join(dir, 'missing.exe') }), /не найден/);
+    assert.throws(() => actions.validateAction({ type: 'exe', path: dirExe }), /не найден/); // каталог с именем *.exe
+    assert.ok(actions.validateAction({ type: 'url', url: 'steam://rungameid/1' }));
+    assert.throws(() => actions.validateAction({ type: 'url', url: 'https://evil.com/' }), /ссылка/);
+    assert.throws(() => actions.validateAction({ type: 'shell', cmd: 'calc' }));
+    assert.throws(() => actions.validateAction(null));
+  });
+
+  await test('Actions: ссылки Epic кодируются и проходят белый список; справка и хосты Epic', () => {
+    const u = epic.urls('ns', 'cat', 'Fortnite');
+    assert.ok(actions.isAllowedUrl(u.launch.url) && actions.isAllowedUrl(u.install.url) && actions.isAllowedUrl(u.store));
+    const weird = epic.urls('n s&x', "c'a(t)*", 'a/b?c=d&action=launch#x~');
+    assert.ok(actions.isAllowedUrl(weird.launch.url), weird.launch.url);
+    assert.ok(actions.isAllowedUrl(weird.install.url), weird.install.url);
+    assert.ok(!/[ &#'()*~\/](?=[^?]*\?)/.test(weird.launch.url.replace('com.epicgames.launcher://apps/', '').split('?')[0]));
+    assert.strictEqual(actions.helpUrl('steam-apikey'), 'https://steamcommunity.com/dev/apikey');
+    for (const k of ['https://evil.com', '__proto__', 'constructor', 'toString', undefined, null]) assert.strictEqual(actions.helpUrl(k), null, String(k));
+    assert.ok(actions.isEpicHost('https://www.epicgames.com/id/login') && actions.isEpicHost('https://epicgames.com/') && actions.isEpicHost('https://x.y.epicgames.com/'));
+    for (const h of ['http://www.epicgames.com/', 'https://epicgames.com.evil.com/', 'https://evilepicgames.com/', 'https://evil.com/?https://www.epicgames.com/', 'x', 'javascript:1']) assert.ok(!actions.isEpicHost(h), h);
+    assert.ok(actions.isEpicRedirect('https://www.epicgames.com/id/api/redirect?clientId=x&responseType=code'));
+    for (const h of ['https://evil.com/id/api/redirect', 'https://www.epicgames.com.evil.com/id/api/redirect', 'https://www.epicgames.com/id/login?x=/id/api/redirect',
+      'https://www.epicgames.com/id/api/redirect/x', 'http://www.epicgames.com/id/api/redirect', 'https://store.epicgames.com/id/api/redirect', '']) assert.ok(!actions.isEpicRedirect(h), h);
+  });
+
+  await test('Actions: все ссылки сканеров проходят белый список', () => {
+    const urls = [];
+    const steamG = steam.launchInfo('570');
+    urls.push(steamG.launch.url, steamG.install.url, steamG.store);
+    const [ubi] = others.scan({ registry: { ubisoft: [{ _key: '635', InstallDir: 'C:/G/AC/' }], uninstall: [] } });
+    urls.push(ubi.games[0].launch.url, ubi.games[0].store);
+    for (const u of urls) assert.ok(actions.isAllowedUrl(u), u);
   });
 
   console.log(`\n${passed} passed`);

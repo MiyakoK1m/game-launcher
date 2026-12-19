@@ -180,3 +180,6 @@ label input:focus { border-color: var(--accent); }
 
 ::-webkit-scrollbar { width: 10px; }
 ::-webkit-scrollbar-thumb { background: #2a303b; border-radius: 5px; border: 2px solid var(--bg); }
+
+/* В Big Picture тост должен быть выше #bp (z-index 50) и подсказок, крупнее и над ними */
+body.bp-on .toast { z-index: 100; bottom: 90px; font-size: 22px; padding: 16px 30px; border-radius: 12px; max-width: 80vw; box-shadow: 0 12px 40px rgba(0, 0, 0, .6); }

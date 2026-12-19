@@ -30,8 +30,11 @@ async function token(params) {
 const loginWithCode = (code) => token({ grant_type: 'authorization_code', code });
 const refresh = (refreshToken) => token({ grant_type: 'refresh_token', refresh_token: refreshToken });
 
+// encodeURIComponent не трогает ! ' ( ) * ~ — кодируем и их, чтобы ссылка проходила белый список (src/actions.js).
+const enc = (s) => encodeURIComponent(String(s)).replace(/[!'()*~]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+
 function urls(ns, catalogId, appName) {
-  const id = `${ns}%3A${catalogId}%3A${appName}`;
+  const id = `${enc(ns)}%3A${enc(catalogId)}%3A${enc(appName)}`;
   return {
     launch: { type: 'url', url: `com.epicgames.launcher://apps/${id}?action=launch&silent=true` },
     install: { type: 'url', url: `com.epicgames.launcher://apps/${id}?action=install` },
@@ -161,4 +164,4 @@ async function scan({ auth, catalogCache, saveAuth }) {
   return result;
 }
 
-module.exports = { scan, loginWithCode, LOGIN_URL };
+module.exports = { scan, loginWithCode, LOGIN_URL, urls };

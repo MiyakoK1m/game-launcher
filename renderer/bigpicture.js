@@ -18,6 +18,8 @@ const bp = {
   game: null,
   held: {},
   padName: null,
+  blurred: false, // окно теряло фокус: зажатые тогда кнопки не считаются новым нажатием
+  clock: null,
 };
 
 function bpTabs() {
@@ -69,9 +71,37 @@ function bpRender() {
     </div>`).join('') ||
     '<div class="bp-empty">Здесь пока пусто. Нажмите <b>Start</b> → «Обновить библиотеку».</div>';
   bpUpdateFocus(false);
+  bpShowScreen();
+}
+
+// Переключает видимость экрана игры / меню и подсказки, не перестраивая сетку.
+function bpShowScreen() {
+  const root = $('#bp');
   root.querySelector('.bp-detail').classList.toggle('hidden', bp.screen !== 'detail');
   root.querySelector('.bp-menu').classList.toggle('hidden', bp.screen !== 'menu');
   bpHints();
+}
+
+// Запоминает вкладку и фокус перед пересканированием (applyLibrary) и восстанавливает после.
+function bpSnapshot() {
+  const t = bpTabs()[bp.tab];
+  const g = bp.list[bp.focus];
+  return { tabId: t && t.id, key: g ? keyOf(g) : null, detailKey: bp.screen === 'detail' && bp.game ? keyOf(bp.game) : null };
+}
+function bpAfterLibrary(snap) {
+  const tabs = bpTabs();
+  const ti = tabs.findIndex((t) => t.id === snap.tabId);
+  bp.tab = ti >= 0 ? ti : 0;
+  bp.list = bpList(tabs[bp.tab]);
+  const gi = snap.key ? bp.list.findIndex((g) => keyOf(g) === snap.key) : -1;
+  if (gi >= 0) bp.focus = gi;
+  if (bp.screen === 'detail') {
+    const g = state.games.find((x) => keyOf(x) === snap.detailKey);
+    if (g) { const f = bp.detailFocus; bpBuildDetail(g); bp.detailFocus = Math.min(f, bp.detailActions.length - 1); }
+    else bp.screen = 'library';
+  }
+  bpRender();
+  if (bp.screen === 'detail') bpDetailFocus();
 }
 
 function bpUpdateFocus(smooth = true) {
@@ -88,15 +118,15 @@ function bpUpdateFocus(smooth = true) {
     : '';
 }
 
-function bpOpenDetail(g) {
+// Заполняет экран игры (без показа). kind — действие для window.api.run.
+function bpBuildDetail(g) {
   bp.game = g;
-  bp.screen = 'detail';
   const p = pinfo(g.platform);
   const acts = [];
-  if (g.installed && g.launch) acts.push({ label: '▶ Играть', cls: 'play', action: g.launch });
-  if (!g.installed && g.install) acts.push({ label: `Установить в ${p.name}`, cls: 'primary', action: g.install });
-  if (g.installPath) acts.push({ label: 'Открыть папку', action: { type: 'folder', path: g.installPath } });
-  if (g.store) acts.push({ label: 'Страница в магазине', action: { type: 'url', url: g.store } });
+  if (g.installed && g.launch) acts.push({ label: '▶ Играть', cls: 'play', kind: 'launch' });
+  if (!g.installed && g.install) acts.push({ label: `Установить в ${p.name}`, cls: 'primary', kind: 'install' });
+  if (g.installPath) acts.push({ label: 'Открыть папку', kind: 'folder' });
+  if (g.store) acts.push({ label: 'Страница в магазине', kind: 'store' });
   acts.push({ label: 'Назад', back: true });
   bp.detailActions = acts;
   bp.detailFocus = 0;
@@ -114,16 +144,22 @@ function bpOpenDetail(g) {
   d.querySelector('.bp-d-title').textContent = g.title;
   d.querySelector('.bp-d-meta').innerHTML = meta;
   d.querySelector('.bp-d-actions').innerHTML = acts.map((a, i) => `<button class="bp-btn ${a.cls || ''}" data-a="${i}">${esc(a.label)}</button>`).join('');
-  bpRender();
+}
+
+function bpOpenDetail(g) {
+  bpBuildDetail(g);
+  bp.screen = 'detail';
+  bpShowScreen();
   bpDetailFocus();
 }
+function bpBackToLibrary() { bp.screen = 'library'; bpShowScreen(); }
 
 function bpDetailFocus() {
   $('#bp .bp-d-actions').querySelectorAll('.bp-btn').forEach((b, i) => b.classList.toggle('focused', i === bp.detailFocus));
 }
 
 const MENU = [
-  { label: 'Обновить библиотеку', fn: () => { bpCloseMenu(); scan().then(bpRender); } },
+  { label: 'Обновить библиотеку', fn: () => { bpCloseMenu(); toast('Сканирую…'); scan(); } },
   { label: 'Обычный режим', fn: () => bpExit() },
   { label: 'Big Picture при запуске', toggle: true, fn: () => { localStorage.setItem('bpOnStart', localStorage.getItem('bpOnStart') === '1' ? '0' : '1'); bpMenuRender(); } },
   { label: 'Закрыть лаунчер', fn: () => window.close() },
@@ -135,8 +171,8 @@ function bpMenuRender() {
     return `<button class="bp-btn${i === bp.menuFocus ? ' focused' : ''}" data-m="${i}">${esc(m.label)}${on}</button>`;
   }).join('');
 }
-function bpOpenMenu() { bp.prevScreen = bp.screen; bp.screen = 'menu'; bp.menuFocus = 0; bpMenuRender(); bpRender(); }
-function bpCloseMenu() { bp.screen = bp.prevScreen === 'detail' ? 'detail' : 'library'; bpRender(); }
+function bpOpenMenu() { bp.prevScreen = bp.screen; bp.screen = 'menu'; bp.menuFocus = 0; bpMenuRender(); bpShowScreen(); }
+function bpCloseMenu() { bp.screen = bp.prevScreen === 'detail' ? 'detail' : 'library'; bpShowScreen(); }
 
 function bpHints() {
   const h = {
@@ -173,11 +209,15 @@ function bpInput(cmd) {
     const n = bp.detailActions.length;
     if (cmd === 'up' || cmd === 'left') bp.detailFocus = (bp.detailFocus + n - 1) % n;
     else if (cmd === 'down' || cmd === 'right') bp.detailFocus = (bp.detailFocus + 1) % n;
-    else if (cmd === 'b') { bp.screen = 'library'; return bpRender(); }
-    else if (cmd === 'a' || (cmd === 'x' && bp.game.installed)) {
-      const a = cmd === 'x' ? bp.detailActions[0] : bp.detailActions[bp.detailFocus];
-      if (a.back) { bp.screen = 'library'; return bpRender(); }
-      return run(a.action, bp.game);
+    else if (cmd === 'b') return bpBackToLibrary();
+    else if (cmd === 'x') {
+      // X — только «Играть»: если игра не установлена или запускать нечего, ничего не делаем.
+      if (bp.game.installed && bp.game.launch) return run(bp.game, 'launch');
+      return null;
+    } else if (cmd === 'a') {
+      const a = bp.detailActions[bp.detailFocus];
+      if (a.back) return bpBackToLibrary();
+      return run(bp.game, a.kind);
     }
     return bpDetailFocus();
   }
@@ -191,7 +231,11 @@ function bpInput(cmd) {
     case 'left': return move(bp.focus - 1);
     case 'right': return move(bp.focus + 1);
     case 'up': return bp.focus >= cols ? move(bp.focus - cols) : null;
-    case 'down': return bp.focus + cols < len ? move(bp.focus + cols) : move(len - 1);
+    case 'down': {
+      if (bp.focus + cols < len) return move(bp.focus + cols);
+      // под карточкой пусто: прыгаем на последнюю, только если есть ряд ниже; в последнем ряду остаёмся на месте
+      return Math.floor(bp.focus / cols) < Math.floor((len - 1) / cols) ? move(len - 1) : null;
+    }
     case 'pageup': return move(bp.focus - cols * 3);
     case 'pagedown': return move(bp.focus + cols * 3);
     case 'lb': bp.tab = (bp.tab + tabs - 1) % tabs; bp.focus = 0; return bpRender();
@@ -199,7 +243,7 @@ function bpInput(cmd) {
     case 'a': return bp.list[bp.focus] && bpOpenDetail(bp.list[bp.focus]);
     case 'x': {
       const g = bp.list[bp.focus];
-      if (g && g.installed && g.launch) return run(g.launch, g);
+      if (g && g.installed && g.launch) return run(g, 'launch');
       if (g) return bpOpenDetail(g);
       return null;
     }
@@ -223,14 +267,33 @@ function readPad(pad) {
   };
 }
 
-function poll(ts) {
+// Только геймпады со стандартной раскладкой (иначе номера кнопок не совпадают).
+function getPads() {
+  return [...(navigator.getGamepads ? navigator.getGamepads() : [])].filter((p) => p && p.mapping === 'standard');
+}
+
+let polling = false;
+function pollStart() {
+  if (polling) return;
+  polling = true;
   requestAnimationFrame(poll);
-  const pads = [...(navigator.getGamepads ? navigator.getGamepads() : [])].filter(Boolean);
-  if (!pads.length || !document.hasFocus()) { bp.held = {}; return; }
+}
+
+function poll(ts) {
+  const pads = getPads();
+  if (!pads.length) { polling = false; bp.held = {}; return; } // геймпадов нет — цикл останавливается до gamepadconnected
+  requestAnimationFrame(poll);
+  if (!document.hasFocus()) { bp.held = {}; bp.blurred = true; return; }
   const now = {};
   for (const p of pads) {
     const s = readPad(p);
     for (const k in s) now[k] = now[k] || s[k];
+  }
+  if (bp.blurred) {
+    // Фокус вернулся: то, что зажато прямо сейчас, не считается новым нажатием, пока кнопку не отпустят.
+    bp.blurred = false;
+    for (const k in now) if (now[k]) bp.held[k] = { t: ts, next: Infinity };
+    return;
   }
   for (const k in now) {
     const was = bp.held[k];
@@ -258,29 +321,40 @@ function onPadPress(k) {
 }
 
 window.addEventListener('gamepadconnected', (e) => {
+  if (e.gamepad.mapping !== 'standard') return;
   bp.padName = e.gamepad.id;
   $('#bpPad').textContent = '🎮';
+  pollStart();
   if (!bp.active) toast('Геймпад подключён — нажмите Start, чтобы открыть режим Big Picture');
 });
 window.addEventListener('gamepaddisconnected', () => {
-  const left = [...navigator.getGamepads()].filter(Boolean).length;
-  $('#bpPad').textContent = left ? '🎮' : '';
+  $('#bpPad').textContent = getPads().length ? '🎮' : '';
 });
+
+const KEY_BY_CODE = { KeyQ: 'lb', KeyE: 'rb', KeyM: 'start' }; // физические клавиши: работает в любой раскладке, с Caps Lock и Shift
+const KEY_BY_KEY = {
+  ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right',
+  Enter: 'a', ' ': 'x', Escape: 'b', Backspace: 'b', PageUp: 'pageup', PageDown: 'pagedown', F11: 'exit',
+};
+const REPEATABLE = ['up', 'down', 'left', 'right', 'pageup', 'pagedown'];
 
 document.addEventListener('keydown', (e) => {
   if (!bp.active) {
     if (e.key === 'F11') { e.preventDefault(); bpEnter(); }
     return;
   }
-  const map = {
-    ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right',
-    Enter: 'a', ' ': 'x', Escape: 'b', Backspace: 'b', Tab: e.shiftKey ? 'lb' : 'rb',
-    q: 'lb', e: 'rb', PageUp: 'pageup', PageDown: 'pagedown', m: 'start', F11: 'exit',
-  };
-  const cmd = map[e.key];
+  // Поиск в этом режиме не нужен: не даём сфокусировать скрытое поле.
+  if ((e.ctrlKey && !e.altKey && !e.metaKey && e.code === 'KeyF') || (e.key === '/' && !e.ctrlKey && !e.altKey && !e.metaKey)) {
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    return;
+  }
+  if (e.ctrlKey || e.altKey || e.metaKey) return; // системные сочетания не трогаем
+  const cmd = KEY_BY_CODE[e.code] || (e.key === 'Tab' ? (e.shiftKey ? 'lb' : 'rb') : KEY_BY_KEY[e.key]);
   if (!cmd) return;
   e.preventDefault();
   e.stopImmediatePropagation();
+  if (e.repeat && !REPEATABLE.includes(cmd)) return; // автоповтор — только для направлений и PageUp/PageDown
   if (cmd === 'exit') bpExit(); else bpInput(cmd);
 }, true);
 
@@ -301,36 +375,43 @@ document.addEventListener('click', (e) => {
 
 /* ---------- enter / exit ---------- */
 
+// Часы тикают по началу каждой минуты.
 function bpClock() {
+  clearTimeout(bp.clock);
   if (!bp.active) return;
   $('#bpClock').textContent = new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
+  bp.clock = setTimeout(bpClock, 60000 - (Date.now() % 60000) + 50);
 }
 
 function bpEnter() {
   if (bp.active) return;
   document.querySelectorAll('.modal').forEach((m) => m.classList.add('hidden'));
+  if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
   bp.active = true;
   bp.screen = 'library';
   document.body.classList.add('bp-on');
   $('#bp').classList.remove('hidden');
   window.api.setFullScreen && window.api.setFullScreen(true);
   bpClock();
-  bp.clock = setInterval(bpClock, 15000);
   bpRender();
 }
 
 function bpExit() {
   if (!bp.active) return;
   bp.active = false;
-  clearInterval(bp.clock);
+  clearTimeout(bp.clock);
   document.body.classList.remove('bp-on');
   $('#bp').classList.add('hidden');
   window.api.setFullScreen && window.api.setFullScreen(false);
   render();
 }
 
+// Пользователь вышел из полноэкранного режима сам (например, F11 / Alt+Enter) — выходим и из Big Picture.
+if (window.api.onLeaveFullScreen) window.api.onLeaveFullScreen(() => { if (bp.active) bpExit(); });
+
 $('#btnBigPicture').onclick = bpEnter;
-requestAnimationFrame(poll);
+// Chrome отдаёт геймпад только после первого нажатия — но если он уже виден, запускаем опрос сразу.
+if (getPads().length) pollStart();
 if (localStorage.getItem('bpOnStart') === '1' || (window.api.startInBigPicture && window.api.startInBigPicture())) {
   setTimeout(bpEnter, 50);
 }
