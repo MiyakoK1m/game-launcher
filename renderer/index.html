@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' https: data:; style-src 'self' 'unsafe-inline'; script-src 'self'" />
+  <title>Game Launcher</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <aside class="sidebar">
+    <div class="logo">▶ Game Launcher</div>
+
+    <div class="section-title">Библиотека</div>
+    <nav id="statusFilters">
+      <button class="nav-item active" data-status="all">Все игры <span class="count" id="cAll">0</span></button>
+      <button class="nav-item" data-status="installed">Установленные <span class="count" id="cInstalled">0</span></button>
+      <button class="nav-item" data-status="notinstalled">Не установленные <span class="count" id="cNot">0</span></button>
+    </nav>
+
+    <div class="section-title">Платформы</div>
+    <nav id="platformFilters"></nav>
+
+    <div class="sidebar-bottom">
+      <button class="btn ghost" id="btnScan">⟳ Обновить</button>
+      <button class="btn ghost" id="btnSettings">⚙ Настройки</button>
+      <div class="scan-info" id="scanInfo"></div>
+    </div>
+  </aside>
+
+  <main>
+    <header class="topbar">
+      <input id="search" type="search" placeholder="Поиск игры…" autocomplete="off" />
+      <select id="sort">
+        <option value="title">По названию</option>
+        <option value="recent">Недавно запущенные</option>
+        <option value="playtime">По времени в игре</option>
+        <option value="size">По размеру</option>
+        <option value="platform">По платформе</option>
+      </select>
+      <div class="view-toggle">
+        <button id="viewGrid" class="active" title="Плитка">▦</button>
+        <button id="viewList" title="Список">☰</button>
+      </div>
+    </header>
+
+    <div id="notes" class="notes"></div>
+    <div id="progress" class="progress hidden"><span class="spinner"></span><span id="progressText">Сканирую…</span></div>
+    <section id="grid" class="grid"></section>
+    <div id="empty" class="empty hidden"></div>
+  </main>
+
+  <!-- Game details -->
+  <div id="detail" class="modal hidden">
+    <div class="modal-card detail-card">
+      <button class="close" data-close>✕</button>
+      <div class="detail-cover" id="dCover"></div>
+      <div class="detail-body">
+        <div class="badge-row" id="dBadges"></div>
+        <h2 id="dTitle"></h2>
+        <dl id="dMeta"></dl>
+        <div class="actions" id="dActions"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Settings -->
+  <div id="settings" class="modal hidden">
+    <div class="modal-card settings-card">
+      <button class="close" data-close>✕</button>
+      <h2>Настройки</h2>
+
+      <div class="set-block">
+        <h3><span class="dot" style="--c: var(--steam)"></span>Steam</h3>
+        <p class="hint">Установленные игры находятся автоматически. Чтобы видеть всю библиотеку, нужен ваш личный ключ Steam Web API:
+          <a href="#" data-ext="https://steamcommunity.com/dev/apikey">steamcommunity.com/dev/apikey</a> (в поле «домен» можно написать localhost).</p>
+        <label>Steam Web API Key
+          <input id="sApiKey" type="password" placeholder="••••••••" autocomplete="off" />
+        </label>
+        <label>SteamID64 <span class="muted">(определяется сам, если пусто)</span>
+          <input id="sSteamId" type="text" placeholder="7656119…" autocomplete="off" />
+        </label>
+      </div>
+
+      <div class="set-block">
+        <h3><span class="dot" style="--c: var(--epic)"></span>Epic Games</h3>
+        <p class="hint">Установленные игры находятся автоматически. Для полной библиотеки войдите в аккаунт — пароль вводится на сайте Epic, приложение хранит только зашифрованный токен.</p>
+        <div class="row">
+          <span id="epicStatus" class="muted">Не подключено</span>
+          <button class="btn" id="btnEpicLogin">Войти в Epic</button>
+          <button class="btn ghost hidden" id="btnEpicLogout">Выйти</button>
+        </div>
+      </div>
+
+      <div class="set-block">
+        <h3><span class="dot" style="--c: var(--gog)"></span>GOG и другие</h3>
+        <p class="hint">Игры GOG берутся из GOG Galaxy 2.0. Если подключить в Galaxy Ubisoft, EA, Battle.net или Xbox, их библиотеки тоже появятся здесь. Установленные игры Ubisoft Connect, EA app и Battle.net определяются по реестру Windows.</p>
+      </div>
+
+      <div class="actions">
+        <button class="btn primary" id="btnSaveSettings">Сохранить и обновить</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="app.js"></script>
+</body>
+</html>

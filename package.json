@@ -1,0 +1,40 @@
+{
+  "name": "game-launcher",
+  "productName": "Game Launcher",
+  "version": "0.1.0",
+  "description": "Единая библиотека игр Steam, Epic Games, GOG, Ubisoft, EA и Battle.net на Windows",
+  "main": "main.js",
+  "author": "MiyakoK1m",
+  "license": "MIT",
+  "scripts": {
+    "start": "electron .",
+    "test": "node test/run.js",
+    "dist": "electron-builder --win --publish never"
+  },
+  "dependencies": {
+    "sql.js": "^1.10.3"
+  },
+  "devDependencies": {
+    "electron": "^33.2.0",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "com.miyakok1m.gamelauncher",
+    "productName": "Game Launcher",
+    "directories": { "output": "dist" },
+    "files": ["main.js", "preload.js", "src/**/*", "renderer/**/*", "package.json"],
+    "asarUnpack": ["node_modules/sql.js/**"],
+    "win": {
+      "target": [
+        { "target": "nsis", "arch": ["x64"] },
+        { "target": "portable", "arch": ["x64"] }
+      ],
+      "artifactName": "GameLauncher-${version}-${arch}-${target}.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "shortcutName": "Game Launcher"
+    }
+  }
+}
