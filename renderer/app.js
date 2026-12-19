@@ -140,11 +140,14 @@ function renderGrid() {
 
 function render() { renderSidebar(); renderNotes(); renderGrid(); }
 
-// kind: 'launch' | 'install' | 'folder' | 'store'. Само действие main берёт из своей копии библиотеки.
+// Запасной запуск exe показываем, только если основной запуск — через URL лаунчера.
+const hasExeFallback = (g) => !!(g.installed && g.launch && g.launch.type === 'url' && g.launchExeFallback);
+
+// kind: 'launch' | 'launchExe' | 'install' | 'folder' | 'store'. Само действие main берёт из своей копии библиотеки.
 async function run(g, kind) {
   try {
     await window.api.run({ key: keyOf(g), kind });
-    if (kind === 'launch') {
+    if (kind === 'launch' || kind === 'launchExe') {
       recent[keyOf(g)] = Date.now();
       localStorage.setItem('recent', JSON.stringify(recent));
       toast(`Запускаю «${g.title}»…`);
@@ -171,6 +174,7 @@ function openDetail(g) {
 
   const acts = [];
   if (g.installed && g.launch) acts.push(['▶ Играть', 'btn play', 'launch']);
+  if (hasExeFallback(g)) acts.push(['Запустить напрямую (exe)', 'btn', 'launchExe']);
   if (!g.installed && g.install) acts.push([`Установить в ${p.name}`, 'btn primary', 'install']);
   if (g.installPath) acts.push(['Открыть папку', 'btn', 'folder']);
   if (g.store) acts.push(['Страница в магазине', 'btn', 'store']);
@@ -216,6 +220,7 @@ function applyLibrary(lib) {
 function applySettings(s) {
   state.settings = s;
   $('#sSteamId').value = s.steamId || '';
+  $('#sGameDirs').value = (s.extraGameDirs || []).join('\n');
   $('#sApiKey').value = '';
   $('#sApiKey').placeholder = s.steamApiKeySet ? 'ключ сохранён — введите новый, чтобы заменить' : 'вставьте ключ';
   $('#epicStatus').textContent = s.epicUser ? `Подключено: ${s.epicUser}` : 'Не подключено';
@@ -271,7 +276,7 @@ document.addEventListener('click', (e) => {
 $('#btnScan').onclick = scan;
 $('#btnSettings').onclick = () => $('#settings').classList.remove('hidden');
 $('#btnSaveSettings').onclick = async () => {
-  const patch = { steamId: $('#sSteamId').value };
+  const patch = { steamId: $('#sSteamId').value, extraGameDirs: $('#sGameDirs').value.split(/\r?\n/) };
   if ($('#sApiKey').value.trim()) patch.steamApiKey = $('#sApiKey').value;
   try {
     applySettings(await window.api.saveSettings(patch));

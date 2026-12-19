@@ -392,6 +392,23 @@ async def t_rescan_restore(b, errs):
     check(await ev(pg, "keyOf(bp.list[bp.focus])") == 'gog:6', 'фокус не восстановлен по игре после пересканирования')
     await pg.close()
 
+async def t_exe_fallback(b, errs):
+    fb = {'type': 'exe', 'path': 'C:\\EGS\\GTAV\\PlayGTAV.exe', 'cwd': 'C:\\EGS\\GTAV'}
+    games = [mk(1, platform='epic', id='gta', title='GTA V', installed=True, installPath='C:\\EGS\\GTAV', launch={'type': 'url', 'url': 'x'}, launchExeFallback=fb),
+             mk(2, platform='epic', id='exe', title='Exe Game', installed=True, launch={'type': 'exe', 'path': 'x'}, launchExeFallback=fb),
+             mk(3, platform='epic', id='nofb', title='No Fallback', installed=True, launch={'type': 'url', 'url': 'x'})]
+    pg = await new_page(b, games, errs); await pad(pg, START); await ev(pg, "bp.tab=1; bpRender()")
+    labels = lambda: ev(pg, "[...document.querySelectorAll('.bp-d-actions .bp-btn')].map(b=>b.textContent)")
+    await ev(pg, "bpOpenDetail(bp.list.find(g=>g.id=='gta'))")
+    l = await labels(); check(l[:2] == ['▶ Играть', 'Запустить напрямую (exe)'], f'кнопки GTA: {l}')
+    await pad(pg, DOWN); await pad(pg, A)
+    check((await ev(pg, "window.__ran.at(-1)")) == {'key': 'epic:gta', 'kind': 'launchExe'}, 'A на «Запустить напрямую»')
+    await ev(pg, "bpOpenDetail(bp.list.find(g=>g.id=='exe'))")
+    l = await labels(); check('Запустить напрямую (exe)' not in l, f'кнопка при launch=exe: {l}')
+    await ev(pg, "bpOpenDetail(bp.list.find(g=>g.id=='nofb'))")
+    l = await labels(); check('Запустить напрямую (exe)' not in l, f'кнопка без запасного: {l}')
+    await pg.close()
+
 TESTS = [
  ('1', 'Вход: кнопка / Start / Guide / F11 + setFullScreen(true)', t_enter),
  ('2', 'Навигация, автоповтор, LT/RT, PageUp/PageDown', t_nav),
@@ -414,6 +431,7 @@ TESTS = [
  ('18', 'Цикл опроса стартует/останавливается по наличию геймпада', t_poll_loop),
  ('19', 'Клавиатура: blur при входе, Ctrl+F и «/», Ctrl/Alt, e.repeat', t_kbd_misc),
  ('20', 'После пересканирования вкладка и фокус восстанавливаются', t_rescan_restore),
+ ('21', 'Кнопка «Запустить напрямую (exe)» только при URL-запуске и запасном exe', t_exe_fallback),
 ]
 
 async def main():

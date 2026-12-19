@@ -11,6 +11,11 @@ const { merge } = require('../src/library');
 const actions = require('../src/actions');
 const epic = require('../src/scanners/epic');
 
+// Временные папки теста удаляются при выходе.
+const tmpDirs = [];
+const mkTmp = (prefix) => { const d = fs.mkdtempSync(path.join(os.tmpdir(), prefix)); tmpDirs.push(d); return d; };
+process.on('exit', () => { for (const d of tmpDirs) { try { fs.rmSync(d, { recursive: true, force: true }); } catch { /* ignore */ } } });
+
 let passed = 0;
 const test = async (name, fn) => {
   try { await fn(); passed++; console.log('✓', name); } catch (e) { console.error('✗', name, '\n ', e); process.exitCode = 1; }
@@ -24,8 +29,8 @@ const test = async (name, fn) => {
   });
 
   await test('Steam: installed games from appmanifest + library folders', async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'steam-'));
-    const lib2 = fs.mkdtempSync(path.join(os.tmpdir(), 'lib2-'));
+    const root = mkTmp('steam-');
+    const lib2 = mkTmp('lib2-');
     fs.mkdirSync(path.join(root, 'steamapps'));
     fs.mkdirSync(path.join(root, 'config'));
     fs.mkdirSync(path.join(lib2, 'steamapps'));
@@ -92,13 +97,12 @@ const test = async (name, fn) => {
               ('gog_1207658924',2,1,'{"verticalCover":"https://img/w3.jpg"}'),
               ('uplay_635',1,1,'{"title":"Assassin''s Creed Origins"}'),
               ('steam_570',1,1,'{"title":"Dota 2"}');`);
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pd-'));
+    const dir = mkTmp('pd-');
     fs.mkdirSync(path.join(dir, 'GOG.com', 'Galaxy', 'storage'), { recursive: true });
     fs.writeFileSync(path.join(dir, 'GOG.com', 'Galaxy', 'storage', 'galaxy-2.0.db'), Buffer.from(db.export()));
-    process.env.ProgramData = dir;
-    delete require.cache[require.resolve('../src/scanners/gog')];
+    // Путь к базе передаём параметром: без подмены process.env.ProgramData и сброса кэша require (тест не зависит от порядка и окружения).
     const gog = require('../src/scanners/gog');
-    const r = await gog.scan({ regGames: [{ _key: '1207658924', gameID: '1207658924', gameName: 'The Witcher 3', path: 'C:\\GOG\\W3', exe: 'C:\\GOG\\W3\\w3.exe' }] });
+    const r = await gog.scan({ galaxyDb: path.join(dir, 'GOG.com', 'Galaxy', 'storage', 'galaxy-2.0.db'), regGames: [{ _key: '1207658924', gameID: '1207658924', gameName: 'The Witcher 3', path: 'C:\\GOG\\W3', exe: 'C:\\GOG\\W3\\w3.exe' }] });
     assert.deepStrictEqual(r.notes, []);
     const all = merge([r], r.extra);
     const w3 = all.find((g) => g.platform === 'gog');
@@ -107,6 +111,7 @@ const test = async (name, fn) => {
     assert.strictEqual(w3.launch.type, 'exe');
     assert.ok(all.find((g) => g.platform === 'ubisoft'));
     assert.strictEqual(all.find((g) => g.platform === 'steam').launch.url, 'steam://rungameid/570');
+    fs.rmSync(dir, { recursive: true, force: true });
   });
 
   await test('Actions: белый список URL', () => {
@@ -142,7 +147,7 @@ const test = async (name, fn) => {
   });
 
   await test('Actions: validateAction (папка, exe, URL)', () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'act-'));
+    const dir = mkTmp('act-');
     const exe = path.join(dir, 'game.exe');
     const txt = path.join(dir, 'readme.txt');
     const dirExe = path.join(dir, 'fake.exe');
@@ -185,6 +190,92 @@ const test = async (name, fn) => {
     const [ubi] = others.scan({ registry: { ubisoft: [{ _key: '635', InstallDir: 'C:/G/AC/' }], uninstall: [] } });
     urls.push(ubi.games[0].launch.url, ubi.games[0].store);
     for (const u of urls) assert.ok(actions.isAllowedUrl(u), u);
+  });
+
+  // ---- Epic: .egstore ----
+  const zlib = require('zlib');
+  const egstore = require('../src/util/egstore');
+  const fstr = (v, wide) => {
+    if (!v) return Buffer.alloc(4);
+    if (wide) { const b = Buffer.from(v + '\0', 'utf16le'); const h = Buffer.alloc(4); h.writeInt32LE(-(b.length / 2)); return Buffer.concat([h, b]); }
+    const b = Buffer.from(v + '\0', 'utf8'); const h = Buffer.alloc(4); h.writeInt32LE(b.length); return Buffer.concat([h, b]);
+  };
+  const u32 = (n) => { const b = Buffer.alloc(4); b.writeUInt32LE(n); return b; };
+  const makeManifest = (app, build, exe, { wide = false, compress = true } = {}) => {
+    const body = Buffer.concat([Buffer.from([0]), u32(18), Buffer.from([0]), u32(0), fstr(app, wide), fstr(build, wide), fstr(exe, wide), fstr('', wide), Buffer.alloc(64, 7)]);
+    const meta = Buffer.concat([u32(body.length + 4), body]);
+    const data = compress ? zlib.deflateSync(meta) : meta;
+    const header = Buffer.concat([u32(0x44bec00c), u32(41), u32(meta.length), u32(data.length), Buffer.alloc(20), Buffer.from([compress ? 1 : 0]), u32(18)]);
+    return Buffer.concat([header, data]);
+  };
+
+  await test('egstore: бинарный манифест (zlib, UTF-8 и UTF-16), JSON, мусор', () => {
+    let m = egstore.parseManifestBuffer(makeManifest('9d2d0eb64d5c44529cece33fe2a46482', '1.0.3889.0_v1', 'PlayGTAV.exe'));
+    assert.deepStrictEqual([m.appName, m.buildVersion, m.launchExe], ['9d2d0eb64d5c44529cece33fe2a46482', '1.0.3889.0_v1', 'PlayGTAV.exe']);
+    m = egstore.parseManifestBuffer(makeManifest('App', 'в1', 'Игра.exe', { wide: true }));
+    assert.deepStrictEqual([m.appName, m.buildVersion, m.launchExe], ['App', 'в1', 'Игра.exe']);
+    m = egstore.parseManifestBuffer(makeManifest('Raw', '1', 'a.exe', { compress: false }));
+    assert.strictEqual(m.appName, 'Raw');
+    m = egstore.parseManifestBuffer(Buffer.from('{"AppNameString":"Old","LaunchExeString":"o.exe","BuildVersionString":"2"}'));
+    assert.deepStrictEqual([m.appName, m.launchExe, m.buildVersion], ['Old', 'o.exe', '2']);
+    assert.throws(() => egstore.parseManifestBuffer(Buffer.from('garbage-garbage-garbage')));
+    assert.throws(() => egstore.parseManifestBuffer(makeManifest('A', 'b', 'c.exe').subarray(0, 60)));
+  });
+
+  const mkEgs = () => {
+    const tmp = mkTmp('egs-');
+    const gd = path.join(tmp, 'Games', 'GTAV');
+    fs.mkdirSync(path.join(gd, '.egstore'), { recursive: true });
+    fs.writeFileSync(path.join(gd, '.egstore', 'X.manifest'), makeManifest('9d2d0eb64d5c44529cece33fe2a46482', '1.0', 'PlayGTAV.exe'));
+    fs.writeFileSync(path.join(gd, 'PlayGTAV.exe'), 'MZ');
+    return { tmp, gd };
+  };
+
+  await test('Epic: установка без лаунчера находится по .egstore; merge с библиотекой аккаунта', async () => {
+    const { tmp, gd } = mkEgs();
+    fs.mkdirSync(path.join(tmp, 'Games', 'Empty'));
+    const r = await epic.scan({ roots: [path.join(tmp, 'Games'), path.join(tmp, 'nope')], manifestsDir: path.join(tmp, 'no-manifests'), });
+    assert.strictEqual(r.games.length, 1);
+    const g = r.games[0];
+    assert.strictEqual(g.id, '9d2d0eb64d5c44529cece33fe2a46482');
+    assert.strictEqual(g.title, 'GTAV');
+    assert.ok(g.installed);
+    assert.deepStrictEqual(g.launch, { type: 'exe', path: path.join(gd, 'PlayGTAV.exe'), cwd: gd });
+    assert.deepStrictEqual(actions.validateAction(actions.pickAction(merge([r]), { key: `epic:${g.id}`, kind: 'launch' })).type, 'exe');
+    const account = { platform: 'epic', games: [{ platform: 'epic', id: g.id, title: 'Grand Theft Auto V', installed: false, owned: true, ns: 'n', catalogId: 'c', cover: 'u', ...epic.urls('n', 'c', g.id) }] };
+    const merged = merge([r, account]);
+    assert.strictEqual(merged.length, 1);
+    assert.ok(merged[0].installed && merged[0].launch.type === 'exe' && merged[0].installPath === gd);
+    assert.strictEqual(merged[0].title, 'Grand Theft Auto V');
+    assert.strictEqual(merged[0].cover, 'u');
+    assert.ok(!('titleGuess' in merged[0]));
+    // порядок наоборот и пользовательская папка (сама папка игры)
+    const r2 = await epic.scan({ roots: [], extraDirs: [gd], manifestsDir: path.join(tmp, 'x') });
+    assert.strictEqual(r2.games.length, 1);
+    const m2 = merge([account, r2]);
+    assert.ok(m2.length === 1 && m2[0].installed && m2[0].title === 'Grand Theft Auto V');
+  });
+
+  await test('Epic: .mancpn даёт ns/catalogId; при установленном лаунчере запуск через URL; дубликат с .item убирается', async () => {
+    const { tmp, gd } = mkEgs();
+    fs.writeFileSync(path.join(gd, '.egstore', 'X.mancpn'), JSON.stringify({ AppName: '9d2d0eb64d5c44529cece33fe2a46482', CatalogNamespace: 'ns1', CatalogItemId: 'cat1' }));
+    const launcher = path.join(tmp, 'Launcher');
+    fs.mkdirSync(path.join(launcher, 'Data', 'Manifests'), { recursive: true });
+    const cache = { 'ns1:cat1': { title: 'Grand Theft Auto V' } };
+    let r = await epic.scan({ roots: [path.join(tmp, 'Games')], manifestsDir: path.join(launcher, 'Data', 'Manifests'), launcherInstalled: true, catalogCache: cache });
+    assert.strictEqual(r.games.length, 1);
+    assert.strictEqual(r.games[0].title, 'Grand Theft Auto V');
+    assert.ok(r.games[0].launch.url.startsWith('com.epicgames.launcher://apps/ns1%3Acat1%3A'));
+    assert.ok(actions.isAllowedUrl(r.games[0].launch.url));
+    fs.writeFileSync(path.join(launcher, 'Data', 'Manifests', 'a.item'), JSON.stringify({ AppName: '9d2d0eb64d5c44529cece33fe2a46482', DisplayName: 'GTA from item', InstallLocation: gd, CatalogNamespace: 'ns1', CatalogItemId: 'cat1' }));
+    r = await epic.scan({ roots: [], manifestsDir: path.join(launcher, 'Data', 'Manifests'), launcherInstalled: true, catalogCache: cache });
+    assert.strictEqual(r.games.length, 1);
+    assert.strictEqual(r.games[0].title, 'GTA from item');
+  });
+
+  await test('Настройки: sanitizeGameDirs', () => {
+    assert.deepStrictEqual(actions.sanitizeGameDirs([' C:\\EGS\\ ', '"D:/Game/Epic Games"', '', 'c:\\egs']), ['C:\\EGS', 'D:\\Game\\Epic Games']);
+    for (const bad of [['relative\\x'], ['\\\\srv\\share'], ['C:\\a\\..\\b'], ['C:\\a|b'], ['C:\\' + 'x'.repeat(300)], [5], 'x', [...Array(21)].map((_, i) => `C:\\g${i}`)]) assert.throws(() => actions.sanitizeGameDirs(bad), JSON.stringify(bad).slice(0, 30));
   });
 
   console.log(`\n${passed} passed`);

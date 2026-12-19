@@ -30,6 +30,10 @@ const dec = (o) => {
   try { return o.e ? safeStorage.decryptString(Buffer.from(o.e, 'base64')) : o.p || null; } catch { return null; }
 };
 
+function safeDirs(list) {
+  return actions.sanitizeGameDirsLenient(list);
+}
+
 function loadSettings() {
   const raw = readJson('settings.json', {});
   const epicAuth = dec(raw.epicAuth);
@@ -37,6 +41,7 @@ function loadSettings() {
     steamApiKey: dec(raw.steamApiKey) || '',
     steamId: raw.steamId || '',
     epicAuth: epicAuth ? JSON.parse(epicAuth) : null,
+    extraGameDirs: safeDirs(raw.extraGameDirs),
   };
 }
 function saveSettings(s) {
@@ -44,11 +49,13 @@ function saveSettings(s) {
     steamApiKey: enc(s.steamApiKey),
     steamId: s.steamId || '',
     epicAuth: enc(s.epicAuth ? JSON.stringify(s.epicAuth) : null),
+    extraGameDirs: s.extraGameDirs || [], // не секрет — хранится открыто
   });
 }
 const publicSettings = (s) => ({
   steamApiKeySet: !!s.steamApiKey,
   steamId: s.steamId,
+  extraGameDirs: s.extraGameDirs || [],
   epicUser: s.epicAuth ? s.epicAuth.displayName || 'аккаунт подключён' : null,
 });
 
@@ -140,6 +147,7 @@ handle('save-settings', (_e, patch) => {
   const s = loadSettings();
   if (typeof patch.steamApiKey === 'string') s.steamApiKey = patch.steamApiKey.trim();
   if (typeof patch.steamId === 'string') s.steamId = patch.steamId.trim();
+  if (patch.extraGameDirs !== undefined) s.extraGameDirs = actions.sanitizeGameDirs(patch.extraGameDirs);
   saveSettings(s);
   return publicSettings(s);
 });

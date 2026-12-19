@@ -124,6 +124,7 @@ function bpBuildDetail(g) {
   const p = pinfo(g.platform);
   const acts = [];
   if (g.installed && g.launch) acts.push({ label: '▶ Играть', cls: 'play', kind: 'launch' });
+  if (hasExeFallback(g)) acts.push({ label: 'Запустить напрямую (exe)', kind: 'launchExe' });
   if (!g.installed && g.install) acts.push({ label: `Установить в ${p.name}`, cls: 'primary', kind: 'install' });
   if (g.installPath) acts.push({ label: 'Открыть папку', kind: 'folder' });
   if (g.store) acts.push({ label: 'Страница в магазине', kind: 'store' });

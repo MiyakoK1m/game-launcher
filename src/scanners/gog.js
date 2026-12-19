@@ -38,17 +38,17 @@ function scanInstalled(regGames) {
     });
 }
 
-async function readGalaxy() {
-  if (!fs.existsSync(GALAXY_DB)) return [];
+async function readGalaxy(dbPath) {
+  if (!fs.existsSync(dbPath)) return [];
   const initSqlJs = require('sql.js');
   const SQL = await initSqlJs({ locateFile: (f) => path.join(path.dirname(require.resolve('sql.js')), f) });
   let buf;
   try {
-    buf = fs.readFileSync(GALAXY_DB);
+    buf = fs.readFileSync(dbPath);
   } catch {
     // Galaxy may hold the file open — read a copy.
     const tmp = path.join(os.tmpdir(), `galaxy-${Date.now()}.db`);
-    fs.copyFileSync(GALAXY_DB, tmp);
+    fs.copyFileSync(dbPath, tmp);
     buf = fs.readFileSync(tmp);
     fs.unlinkSync(tmp);
   }
@@ -81,10 +81,11 @@ async function readGalaxy() {
   }
 }
 
-async function scan({ regGames }) {
-  const result = { platform: 'gog', found: regGames.length > 0 || fs.existsSync(GALAXY_DB), games: scanInstalled(regGames), extra: [], notes: [] };
+// galaxyDb — путь к базе Galaxy (по умолчанию из %ProgramData%; параметр нужен тестам, чтобы не подменять process.env).
+async function scan({ regGames, galaxyDb = GALAXY_DB }) {
+  const result = { platform: 'gog', found: regGames.length > 0 || fs.existsSync(galaxyDb), games: scanInstalled(regGames), extra: [], notes: [] };
   try {
-    for (const g of await readGalaxy()) {
+    for (const g of await readGalaxy(galaxyDb)) {
       const platform = PREFIX_TO_PLATFORM[g.prefix];
       if (!platform) continue;
       if (platform === 'gog') {
@@ -96,7 +97,7 @@ async function scan({ regGames }) {
   } catch (e) {
     result.notes.push(`GOG Galaxy: ${e.message || e}`);
   }
-  if (!fs.existsSync(GALAXY_DB) && regGames.length) {
+  if (!fs.existsSync(galaxyDb) && regGames.length) {
     result.notes.push('Установите GOG Galaxy 2.0, чтобы видеть неустановленные игры GOG.');
   }
   return result;

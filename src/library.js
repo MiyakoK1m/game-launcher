@@ -8,10 +8,20 @@ const others = require('./scanners/others');
 const norm = (s) => String(s || '').toLowerCase().replace(/[™®©:’'`".,!?\-–—_]/g, ' ').replace(/\s+/g, ' ').trim();
 
 function mergeInto(a, b) {
+  const wasInstalled = !!a.installed;
+  // Запуск берём только у установленной записи: у неустановленной (из библиотеки аккаунта)
+  // launch — это URL Epic Launcher, которого может не быть на компьютере.
+  if (b.installed && !wasInstalled) { delete a.launch; delete a.launchExeFallback; }
   a.installed = a.installed || b.installed;
   a.owned = a.owned || b.owned;
-  for (const k of ['installPath', 'size', 'launch']) if (b.installed && b[k]) a[k] = b[k];
-  for (const [k, v] of Object.entries(b)) if (a[k] === undefined || a[k] === null) a[k] = v;
+  for (const k of ['installPath', 'size', 'launch', 'launchExeFallback', 'source']) if (b.installed && b[k]) a[k] = b[k];
+  // Название «по имени папки» (установка без каталога) заменяем настоящим.
+  if (a.titleGuess && !b.titleGuess && b.title) { a.title = b.title; delete a.titleGuess; }
+  for (const [k, v] of Object.entries(b)) {
+    if (k === 'titleGuess') continue;
+    if ((k === 'launch' || k === 'launchExeFallback') && a.installed && !b.installed) continue;
+    if (a[k] === undefined || a[k] === null) a[k] = v;
+  }
   if (b.playtime) a.playtime = Math.max(a.playtime || 0, b.playtime);
   return a;
 }
@@ -37,16 +47,21 @@ function merge(groups, extra = []) {
     if (x.platform === 'steam' && /^\d+$/.test(x.id)) Object.assign(g, { id: x.id }, steam.cover(x.id), steam.launchInfo(x.id), x.cover ? { cover: x.cover } : {});
     byTitle.set(tkey, g);
   }
+  for (const g of byTitle.values()) delete g.titleGuess;
   return [...byTitle.values()].sort((a, b) => a.title.localeCompare(b.title, 'ru'));
 }
 
 async function scanAll(settings, { catalogCache, saveEpicAuth, log = () => {} }) {
   log('Читаю реестр Windows…');
   const registry = await readRegistry();
+  const rockstarDirs = (registry.rockstar || []).map((r) => r.InstallFolderEpic).filter((p) => typeof p === 'string' && /^[A-Za-z]:[\\/]/.test(p));
   log('Steam…');
   const [s, e, g] = await Promise.all([
     steam.scan({ regSteamPath: registry.steamPath, apiKey: settings.steamApiKey, steamId: settings.steamId }),
-    epic.scan({ auth: settings.epicAuth, catalogCache, saveAuth: saveEpicAuth }),
+    epic.scan({
+      auth: settings.epicAuth, catalogCache, saveAuth: saveEpicAuth, extraDirs: settings.extraGameDirs || [], rockstarDirs,
+      drives: registry.drives, launcherInstalled: !!epic.launcherExeFromCommand(registry.epicCommand),
+    }),
     gog.scan({ regGames: registry.gog }),
   ]);
   const o = others.scan({ registry });

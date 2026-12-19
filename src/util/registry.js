@@ -24,26 +24,29 @@ $r = @{}
 $r.steamPath = (Get-ItemProperty 'HKCU:\Software\Valve\Steam').SteamPath
 $r.gog = @(Props 'HKLM:\SOFTWARE\WOW6432Node\GOG.com\Games') + @(Props 'HKLM:\SOFTWARE\GOG.com\Games')
 $r.ubisoft = @(Props 'HKLM:\SOFTWARE\WOW6432Node\Ubisoft\Launcher\Installs') + @(Props 'HKLM:\SOFTWARE\Ubisoft\Launcher\Installs')
+$r.rockstar = @(Props 'HKLM:\SOFTWARE\WOW6432Node\Rockstar Games')
 $r.uninstall = @(Props 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall') + @(Props 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall') + @(Props 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall')
+$r.epicCommand = (Get-Item 'Registry::HKEY_CLASSES_ROOT\com.epicgames.launcher\shell\open\command').GetValue('')
+$r.drives = @(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | ForEach-Object { $_.DeviceID })
 $r | ConvertTo-Json -Depth 4 -Compress
 `;
 
 function readRegistry() {
   return new Promise((resolve) => {
-    if (process.platform !== 'win32') return resolve({ gog: [], ubisoft: [], uninstall: [] });
+    if (process.platform !== 'win32') return resolve({ gog: [], ubisoft: [], rockstar: [], uninstall: [], drives: [], epicCommand: null });
     const encoded = Buffer.from(SCRIPT, 'utf16le').toString('base64');
     execFile(
       POWERSHELL,
       ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
       { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, windowsHide: true, timeout: 60000 },
       (err, stdout) => {
-        if (err && !stdout) return resolve({ gog: [], ubisoft: [], uninstall: [], error: String(err) });
+        if (err && !stdout) return resolve({ gog: [], ubisoft: [], rockstar: [], uninstall: [], drives: [], epicCommand: null, error: String(err) });
         try {
           const data = JSON.parse(stdout.replace(/^\uFEFF/, '').trim() || '{}');
           const arr = (x) => (Array.isArray(x) ? x : x ? [x] : []);
-          resolve({ steamPath: data.steamPath || null, gog: arr(data.gog), ubisoft: arr(data.ubisoft), uninstall: arr(data.uninstall) });
+          resolve({ steamPath: data.steamPath || null, gog: arr(data.gog), ubisoft: arr(data.ubisoft), rockstar: arr(data.rockstar), uninstall: arr(data.uninstall), drives: arr(data.drives).filter((d) => typeof d === 'string'), epicCommand: typeof data.epicCommand === 'string' ? data.epicCommand : null });
         } catch (e) {
-          resolve({ gog: [], ubisoft: [], uninstall: [], error: String(e) });
+          resolve({ gog: [], ubisoft: [], rockstar: [], uninstall: [], drives: [], epicCommand: null, error: String(e) });
         }
       }
     );

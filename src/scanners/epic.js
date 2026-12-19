@@ -1,6 +1,8 @@
 'use strict';
 const fs = require('fs');
 const path = require('path');
+const egstore = require('../util/egstore');
+const { resolveGameExe } = require('../actions');
 
 // Public OAuth client of the Epic Games Launcher (same one used by Legendary / Heroic).
 const CLIENT_ID = '34a02cf8f4414e29b15921876da36f9a';
@@ -42,13 +44,13 @@ function urls(ns, catalogId, appName) {
   };
 }
 
-function scanInstalled() {
+function scanInstalled(manifestsDir = MANIFESTS) {
   const games = [];
   let files = [];
-  try { files = fs.readdirSync(MANIFESTS).filter((f) => f.toLowerCase().endsWith('.item')); } catch { return games; }
+  try { files = fs.readdirSync(manifestsDir).filter((f) => f.toLowerCase().endsWith('.item')); } catch { return games; }
   for (const f of files) {
     try {
-      const m = JSON.parse(fs.readFileSync(path.join(MANIFESTS, f), 'utf8'));
+      const m = JSON.parse(fs.readFileSync(path.join(manifestsDir, f), 'utf8'));
       if (m.bIsIncompleteInstall) continue;
       if (m.MainGameAppName && m.MainGameAppName !== m.AppName) continue; // DLC
       if ((m.AppCategories || []).some((c) => /plugins|engines/i.test(c))) continue;
@@ -65,6 +67,86 @@ function scanInstalled() {
         ...urls(m.CatalogNamespace, m.CatalogItemId, m.AppName),
       });
     } catch { /* broken manifest */ }
+  }
+  return games;
+}
+
+// Типичные места установки Epic-игр на каждом диске (когда Epic Launcher удалён и *.item нет).
+const ROOT_SUBDIRS = ['EGS', 'Epic Games', 'Program Files\\Epic Games', 'Games\\Epic Games', 'Game\\Epic Games', 'Games'];
+
+// drives — локальные несъёмные диски из PowerShell (['C:', 'D:']); если списка нет — только C: и D:.
+function defaultRoots(drives, platform = process.platform) {
+  const roots = [];
+  if (platform !== 'win32') return roots;
+  let letters = (Array.isArray(drives) ? drives : []).filter((d) => typeof d === 'string' && /^[A-Za-z]:$/.test(d));
+  if (!letters.length) {
+    letters = ['C:', 'D:'].filter((d) => { try { return fs.existsSync(`${d}\\`); } catch { return false; } });
+  }
+  for (const L of letters) for (const sub of ROOT_SUBDIRS) roots.push(`${L}\\${sub}`);
+  return roots;
+}
+
+// Путь к exe Epic Games Launcher из команды обработчика протокола (`"C:\...\EpicGamesLauncher.exe" %1`), если файл существует.
+function launcherExeFromCommand(cmd, exists = (p) => fs.existsSync(p)) {
+  if (typeof cmd !== 'string') return null;
+  const m = /^\s*"([^"]+\.exe)"/i.exec(cmd) || /^\s*(.+?\.exe)(?=\s|$)/i.exec(cmd);
+  if (!m) return null;
+  try { return exists(m[1]) ? m[1] : null; } catch { return null; }
+}
+
+const withTimeout = (promise, ms) => new Promise((resolve, reject) => {
+  const t = setTimeout(() => reject(new Error('timeout')), ms);
+  promise.then((v) => { clearTimeout(t); resolve(v); }, (e) => { clearTimeout(t); reject(e); });
+});
+
+// Ищет установки по .egstore. dirs — папки, которые могут быть как корнем (с играми внутри), так и самой папкой игры.
+// Глубже первого уровня не заходит. Обращение к каждой папке (stat/readdir) ограничено по времени, чтобы
+// недоступный сетевой диск не подвесил скан.
+async function scanEgstore(dirs, { launcherInstalled = false, catalogCache = {}, timeoutMs = 1500 } = {}) {
+  const seenDirs = new Set();
+  const games = [];
+  const tryGameDir = (dir) => {
+    const key = path.resolve(dir).toLowerCase();
+    if (seenDirs.has(key)) return;
+    seenDirs.add(key);
+    const inst = egstore.readInstall(dir);
+    if (!inst) return;
+    const cached = inst.ns && inst.catalogId && catalogCache[`${inst.ns}:${inst.catalogId}`];
+    if (cached && cached.dlc) return; // DLC — не отдельная игра
+    const g = {
+      platform: 'epic',
+      id: inst.appName,
+      title: (cached && cached.title) || path.basename(dir),
+      titleGuess: !(cached && cached.title),
+      installed: true,
+      owned: true,
+      installPath: dir,
+      source: 'egstore',
+      size: null,
+      ns: inst.ns,
+      catalogId: inst.catalogId,
+      store: 'https://store.epicgames.com/library',
+    };
+    // exe — только строго внутри папки игры; иначе запуска напрямую нет.
+    const exe = inst.launchExe ? resolveGameExe(dir, inst.launchExe) : null;
+    const direct = exe ? { type: 'exe', path: exe, cwd: dir } : null;
+    if (launcherInstalled && inst.ns && inst.catalogId) {
+      Object.assign(g, urls(inst.ns, inst.catalogId, inst.appName));
+      if (direct) g.launchExeFallback = direct;
+    } else if (direct) {
+      g.launch = direct;
+    }
+    games.push(g);
+  };
+  for (const d of dirs) {
+    if (typeof d !== 'string' || !d) continue;
+    try {
+      if (!(await withTimeout(fs.promises.stat(d), timeoutMs)).isDirectory()) continue;
+      tryGameDir(d);
+      for (const e of await withTimeout(fs.promises.readdir(d, { withFileTypes: true }), timeoutMs)) {
+        if (e.isDirectory() && e.name !== '.egstore') tryGameDir(path.join(d, e.name));
+      }
+    } catch { /* нет доступа / таймаут — пропускаем */ }
   }
   return games;
 }
@@ -127,8 +209,22 @@ async function fillCatalog(accessToken, records, catalogCache) {
   await Promise.all([worker(), worker(), worker(), worker()]);
 }
 
-async function scan({ auth, catalogCache, saveAuth }) {
-  const result = { platform: 'epic', found: fs.existsSync(MANIFESTS), games: scanInstalled(), notes: [] };
+// opts.roots — переопределение корней (для тестов), opts.drives — локальные диски, opts.launcherInstalled — установлен ли
+// Epic Games Launcher (обработчик протокола в реестре указывает на существующий exe), opts.manifestsDir — каталог *.item.
+async function scan({ auth, catalogCache, saveAuth, extraDirs = [], rockstarDirs = [], roots, drives, launcherInstalled = false, manifestsDir = MANIFESTS }) {
+  catalogCache = catalogCache || {};
+  const items = scanInstalled(manifestsDir);
+  const itemRoots = items.map((g) => g.installPath).filter((p) => typeof p === 'string' && p)
+    .map((p) => path.dirname(p)).filter((p) => path.parse(p).root !== p);
+  const dirs = [...(roots || defaultRoots(drives)), ...extraDirs, ...rockstarDirs, ...itemRoots];
+  const known = new Set(items.map((g) => g.id));
+  const fromStore = [];
+  for (const g of await scanEgstore(dirs, { launcherInstalled, catalogCache })) {
+    if (known.has(g.id)) continue;
+    known.add(g.id);
+    fromStore.push(g);
+  }
+  const result = { platform: 'epic', found: fs.existsSync(manifestsDir) || fromStore.length > 0, games: [...items, ...fromStore], notes: [] };
   if (!auth || !auth.refresh_token) {
     result.notes.push('Войдите в Epic Games в настройках, чтобы видеть неустановленные игры.');
   } else {
@@ -157,11 +253,18 @@ async function scan({ auth, catalogCache, saveAuth }) {
       if (/invalid_grant|refresh/i.test(String(e.message))) await saveAuth(null);
     }
   }
+  // После обращения к каталогу: убираем DLC, найденные по .egstore, и подставляем настоящие названия вместо имени папки.
+  result.games = result.games.filter((g) => {
+    const c = g.ns && catalogCache[`${g.ns}:${g.catalogId}`];
+    return !(c && c.dlc && g.source === 'egstore');
+  });
   for (const g of result.games) {
     const c = g.ns && catalogCache[`${g.ns}:${g.catalogId}`];
-    if (c && !g.cover) g.cover = c.image;
+    if (!c) continue;
+    if (!g.cover) g.cover = c.image;
+    if (g.titleGuess && c.title) { g.title = c.title; delete g.titleGuess; }
   }
   return result;
 }
 
-module.exports = { scan, loginWithCode, LOGIN_URL, urls };
+module.exports = { scan, scanInstalled, scanEgstore, defaultRoots, launcherExeFromCommand, loginWithCode, LOGIN_URL, urls };

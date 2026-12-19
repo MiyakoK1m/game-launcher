@@ -26,7 +26,7 @@ body {
   font: 14px/1.4 "Segoe UI", system-ui, -apple-system, sans-serif;
   overflow: hidden;
 }
-button, input, select { font: inherit; color: inherit; }
+button, input, select, textarea { font: inherit; color: inherit; }
 a { color: var(--accent); }
 .hidden { display: none !important; }
 .muted { color: var(--muted); }
@@ -170,8 +170,8 @@ dd { margin: 0; word-break: break-all; }
 .set-block h3 { margin: 0 0 6px; font-size: 15px; display: flex; align-items: center; gap: 8px; }
 .hint { color: var(--muted); font-size: 12.5px; margin: 0 0 10px; }
 label { display: block; font-size: 12.5px; color: var(--muted); margin-bottom: 10px; }
-label input { display: block; width: 100%; margin-top: 4px; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; color: var(--text); outline: none; }
-label input:focus { border-color: var(--accent); }
+label input, label textarea { resize: vertical; font-family: inherit; display: block; width: 100%; margin-top: 4px; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; color: var(--text); outline: none; }
+label input:focus, label textarea:focus { border-color: var(--accent); }
 .row { display: flex; align-items: center; gap: 10px; }
 .row .muted { flex: 1; }
 
