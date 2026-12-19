@@ -1,11 +1,18 @@
 'use strict';
-const { app, BrowserWindow, ipcMain, shell, safeStorage, session } = require('electron');
+const { app, BrowserWindow, ipcMain, shell, safeStorage, session, Tray, Menu, Notification, nativeImage } = require('electron');
 const { spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const { scanAll } = require('./src/library');
 const epic = require('./src/scanners/epic');
 const actions = require('./src/actions');
+const autostart = require('./src/autostart');
+
+// Один экземпляр: второй запуск только показывает уже открытое окно.
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) app.quit(); // app.quit() асинхронен: модуль продолжает выполняться, поэтому окно и IPC ниже создаём только при gotLock
+const startHidden = autostart.parseArgv(process.argv).hidden;
+let quitting = false;
 
 const dataDir = () => app.getPath('userData');
 const file = (n) => path.join(dataDir(), n);
@@ -60,12 +67,93 @@ const publicSettings = (s) => ({
 });
 
 let win;
+let tray = null;
+let pendingFullScreen = false; // полноэкранный режим отложен до показа окна (скрыто в трее / запуск --hidden)
+let muteLeaveFs = false;       // true во время нашего setFullScreen(false) при сворачивании в трей; ожидаемые 'leave-full-screen' от нашего же сворачивания в трей — renderer о них не уведомляем
+
+function showWindow() {
+  if (!win || win.isDestroyed()) return;
+  if (win.isMinimized()) win.restore();
+  win.show();
+  win.focus();
+}
+
+// Скрыть в трей. Из полноэкранного Big Picture сначала выходим из fullscreen и запоминаем, чтобы вернуть при показе.
+function hideToTray() {
+  if (win.isFullScreen()) {
+    pendingFullScreen = true;
+    muteLeaveFs = true; // в Windows 'leave-full-screen' приходит синхронно внутри setFullScreen(false)
+    try { win.setFullScreen(false); } finally { muteLeaveFs = false; }
+  }
+  win.hide();
+}
+
+// true — трей создан и пригоден (иначе окно нельзя прятать: достать его будет нечем).
+function ensureTray() {
+  try {
+    if (tray && !tray.isDestroyed()) return true;
+    let img = nativeImage.createFromPath(path.join(__dirname, 'build', 'icon.ico')); // многоразмерный ico: Windows сам берёт нужный размер под DPI
+    if (img.isEmpty()) img = nativeImage.createFromPath(path.join(__dirname, 'build', 'icon.png')).resize({ width: 32, height: 32 });
+    if (img.isEmpty()) return false;
+    tray = new Tray(img);
+    tray.setToolTip('Game Launcher');
+    tray.setContextMenu(Menu.buildFromTemplate([
+      { label: 'Открыть', click: showWindow },
+      { label: 'Big Picture', click: () => { showWindow(); if (win && !win.isDestroyed()) win.webContents.send('enter-big-picture'); } },
+      { type: 'separator' },
+      { label: 'Выход', click: () => { quitting = true; app.quit(); } },
+    ]));
+    tray.on('click', showWindow);
+    return true;
+  } catch (e) {
+    console.error('Не удалось создать значок в трее:', e);
+    tray = null;
+    return false;
+  }
+}
+
+// --- Автозапуск с Windows ---
+const loginOpts = (hidden) => {
+  const o = autostart.loginItemOptions({
+    execPath: process.execPath, portableFile: process.env.PORTABLE_EXECUTABLE_FILE, hidden,
+    appPath: process.defaultApp ? path.resolve(process.argv[1] || '.') : undefined,
+  });
+  return { path: o.path, args: o.args, portable: o.portable };
+};
+function readAutostart() {
+  const supported = process.platform === 'win32';
+  const plain = loginOpts(false), hid = loginOpts(true);
+  const none = { registered: false, blocked: false };
+  // getLoginItemSettings не принимает name на Windows — наш пункт выбираем по launchItems[].name внутри interpretLoginSettings.
+  const get = (o) => { try { return autostart.interpretLoginSettings(app.getLoginItemSettings({ path: o.path, args: o.args })); } catch { return none; } };
+  return { supported, portable: plain.portable, ...autostart.combineSettings(supported ? get(plain) : none, supported ? get(hid) : none) };
+}
+function writeAutostart({ enabled, hidden }) {
+  if (process.platform !== 'win32') throw new Error('Автозапуск доступен только в Windows');
+  const o = loginOpts(enabled && hidden);
+  // enabled:true заодно снимает отключение в Диспетчере задач (StartupApproved).
+  app.setLoginItemSettings({ openAtLogin: enabled, path: o.path, args: o.args, name: autostart.LOGIN_ITEM_NAME });
+  return readAutostart();
+}
+
+// Флаг пишем только после реального показа уведомления: если система его не показала, повторим при следующем закрытии.
+let trayNotice = null; // держим ссылку, чтобы уведомление не собрал GC до события 'show'
+function notifyTrayOnce() {
+  try {
+    if (readJson('ui-state.json', {}).trayNoticeShown || !Notification.isSupported()) return;
+    const n = trayNotice = new Notification({ title: 'Game Launcher', body: 'Лаунчер продолжает работать в трее', silent: true });
+    n.once('show', () => { try { writeJson('ui-state.json', { ...readJson('ui-state.json', {}), trayNoticeShown: true }); } catch { /* ignore */ } });
+    n.show();
+  } catch (e) { console.error('Уведомление о трее не показано:', e); }
+}
+
 function createWindow() {
   win = new BrowserWindow({
     width: 1280,
     height: 820,
     minWidth: 860,
     minHeight: 560,
+    show: false,
     backgroundColor: '#0f1115',
     title: 'Game Launcher',
     autoHideMenuBar: true,
@@ -74,11 +162,32 @@ function createWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
-      additionalArguments: process.argv.includes('--bigpicture') ? ['--bigpicture'] : [],
+      additionalArguments: [...(process.argv.includes('--bigpicture') ? ['--bigpicture'] : []), ...(startHidden ? ['--hidden-start'] : [])],
     },
   });
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
-  win.on('leave-full-screen', () => { if (!win.isDestroyed()) win.webContents.send('leave-full-screen'); });
+  // --hidden: окно остаётся скрытым только если трей реально создан, иначе его нечем было бы открыть.
+  const trayOk = startHidden ? ensureTray() : true;
+  win.once('ready-to-show', () => { if (!startHidden || !trayOk) win.show(); });
+  win.on('show', () => {
+    if (win.isDestroyed()) return;
+    win.webContents.send('window-shown');
+    if (pendingFullScreen) { pendingFullScreen = false; win.setFullScreen(true); }
+  });
+  win.on('session-end', () => { quitting = true; }); // выключение Windows не блокируем сворачиванием в трей
+  win.on('close', (e) => {
+    if (quitting) return;
+    let active = false;
+    try { const a = readAutostart(); active = a.enabled && !a.blockedBySystem; } catch { /* реестр недоступен — просто закрываемся */ }
+    if (!active || !ensureTray()) return; // автозапуск не работает или трея нет — обычное закрытие
+    e.preventDefault(); // автозапуск включён — сворачиваем в трей, выход через меню трея
+    try { hideToTray(); } catch (err) { console.error(err); quitting = true; win.destroy(); return; }
+    notifyTrayOnce();
+  });
+  win.on('leave-full-screen', () => {
+    if (muteLeaveFs) return;
+    if (!win.isDestroyed()) win.webContents.send('leave-full-screen');
+  });
 }
 
 // Все окна: новые окна запрещены; главное окно никуда не навигируется; окно Epic — только на *.epicgames.com.
@@ -214,7 +323,25 @@ handle('open-help', async (_e, key) => {
   return true;
 });
 
-handle('set-fullscreen', (_e, on) => { if (win) win.setFullScreen(!!on); return true; });
+handle('get-autostart', () => readAutostart());
+handle('set-autostart', (_e, req) => writeAutostart(autostart.validateRequest(req)));
+handle('quit-app', () => { quitting = true; app.quit(); return true; });
 
-app.whenReady().then(() => { library = readJson('library-cache.json', null); createWindow(); });
-app.on('window-all-closed', () => app.quit());
+handle('is-window-visible', () => !!win && !win.isDestroyed() && win.isVisible());
+handle('set-fullscreen', (_e, on) => {
+  if (!win) return true;
+  if (on === true && !win.isVisible()) { pendingFullScreen = true; return true; } // скрытое окно в fullscreen не переводим — дождёмся 'show'
+  pendingFullScreen = false;
+  win.setFullScreen(on === true);
+  return true;
+});
+
+app.on('second-instance', (_e, argv) => {
+  showWindow();
+  if (autostart.parseArgv(argv).bigpicture && win && !win.isDestroyed()) win.webContents.send('enter-big-picture');
+});
+app.on('before-quit', () => { quitting = true; });
+if (gotLock) {
+  app.whenReady().then(() => { library = readJson('library-cache.json', null); createWindow(); });
+  app.on('window-all-closed', () => app.quit());
+}

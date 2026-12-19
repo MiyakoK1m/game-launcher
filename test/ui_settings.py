@@ -10,7 +10,7 @@ CHROME = os.environ.get('CHROME', '/usr/bin/google-chrome')
 
 # Заглушка повторяет контракт main.js: save-settings отклоняет плохие пути так же, как sanitizeGameDirs.
 MOCK = r"""
-window.__saved=[]; window.__scans=0;
+window.__saved=[]; window.__scans=0; window.__auto={enabled:false,hidden:false,supported:true,portable:window.__portable||false}; window.__autoCalls=[];
 const games=[{platform:'epic',id:'a',title:'Grand Theft Auto V',installed:true,owned:true,installPath:'C:\\EGS\\GTAV',launch:{type:'exe',path:'C:\\EGS\\GTAV\\PlayGTAV.exe'}},
              {platform:'epic',id:'b',title:'Папка без exe',installed:true,owned:true,installPath:'C:\\Игры\\Epic Games\\Без exe'}];
 games.push(...(window.__extra||[]));
@@ -22,6 +22,8 @@ window.api = { getState: async()=>({library:{games,notes:[],scannedAt:Date.now()
      if(!/^[A-Za-z]:[\\/]/.test(p)) throw new Error("Error invoking remote method 'save-settings': Error: Нужен абсолютный путь вида C:\\Games: "+p);
      if(!out.includes(p)) out.push(p);} if(out.length>20) throw new Error('Не больше 20 папок'); dirs=out; }
    return {steamApiKeySet:false,steamId:s.steamId||'',epicUser:null,extraGameDirs:dirs}; },
+ getAutostart: async()=>({...window.__auto}),
+ setAutostart: async r=>{ window.__autoCalls.push(r); if(window.__autoFail) throw new Error("Error invoking remote method 'set-autostart': Error: нет доступа"); window.__auto={...window.__auto,enabled:r.enabled,hidden:r.enabled&&r.hidden}; return {...window.__auto}; },
  epicLogin:async()=>({}), epicLogout:async()=>({}), run: async(a)=>{window.__ran=(window.__ran||[]).concat([a]);return true}, openHelp:async()=>true,
  onLeaveFullScreen:()=>{}, setFullScreen:async()=>true, startInBigPicture:()=>false, onProgress:()=>{} };
 """
@@ -29,10 +31,11 @@ window.api = { getState: async()=>({library:{games,notes:[],scannedAt:Date.now()
 def check(c, m):
     if not c: raise AssertionError(m)
 
-async def page(b, errs, dirs=None, vp=(1280, 800), extra=None):
+async def page(b, errs, dirs=None, vp=(1280, 800), extra=None, pre=''):
     pg = await b.new_page(viewport={'width': vp[0], 'height': vp[1]})
     pg.on('pageerror', lambda e: errs.append(str(e)))
     await pg.add_init_script('window.__extra=' + json.dumps(extra or []) + ';')
+    await pg.add_init_script(pre)
     await pg.add_init_script(MOCK.replace('__DIRS__', json.dumps(dirs or [])))
     await pg.goto(URL); await pg.wait_for_timeout(400)
     return pg
@@ -125,11 +128,68 @@ async def t_fallback(b, errs):
             check((await pg.evaluate('window.__ran.at(-1)')) == {'key': 'epic:c', 'kind': 'launchExe'}, 'kind launchExe не ушёл')
         await pg.keyboard.press('Escape'); await pg.wait_for_timeout(100)
 
+async def t_autostart(b, errs):
+    pg = await page(b, errs, [], pre='window.__auto0=1;')
+    await pg.click('#btnSettings'); await pg.wait_for_timeout(100)
+    check(await pg.is_visible('#sAutostart') and not await pg.is_checked('#sAutostart'), 'переключатель должен быть выключен')
+    check(await pg.is_disabled('#sAutostartHidden'), 'вложенный должен быть неактивен при выключенном автозапуске')
+    check(await pg.is_hidden('#autostartPortable'), 'подсказка portable не нужна в установленной версии')
+    await pg.click('#sAutostart'); await pg.wait_for_timeout(150)
+    check(await pg.evaluate('window.__autoCalls.at(-1)') == {'enabled': True, 'hidden': False}, 'вкл: аргументы')
+    check(await pg.is_enabled('#sAutostartHidden') and not await pg.is_checked('#sAutostartHidden'), 'вложенный должен стать активным')
+    await pg.click('#sAutostartHidden'); await pg.wait_for_timeout(150)
+    check(await pg.evaluate('window.__autoCalls.at(-1)') == {'enabled': True, 'hidden': True}, 'свёрнутым: аргументы')
+    await pg.click('#sAutostart'); await pg.wait_for_timeout(150)
+    check(await pg.evaluate('window.__autoCalls.at(-1)') == {'enabled': False, 'hidden': False}, 'выкл: аргументы')
+    check(await pg.is_disabled('#sAutostartHidden') and not await pg.is_checked('#sAutostartHidden'), 'вложенный снова неактивен и снят')
+    # состояние берётся из системы при открытии настроек
+    await pg.evaluate("window.__auto={enabled:true,hidden:true,supported:true,portable:false}")
+    await pg.keyboard.press('Escape'); await pg.click('#btnSettings'); await pg.wait_for_timeout(150)
+    check(await pg.is_checked('#sAutostart') and await pg.is_checked('#sAutostartHidden'), 'состояние из системы не подтянулось')
+
+async def t_autostart_blocked_memory(b, errs):
+    pg = await page(b, errs, [], pre='window.__auto0=1;')
+    await pg.evaluate("window.__auto={enabled:false,hidden:false,supported:true,portable:false,blockedBySystem:true}")
+    await pg.click('#btnSettings'); await pg.wait_for_timeout(150)
+    check(not await pg.is_checked('#sAutostart'), 'заблокированный системой автозапуск показывается выключенным')
+    check('Диспетчере задач' in await pg.text_content('#autostartHint'), 'подсказка про Диспетчер задач')
+    await pg.evaluate("window.__auto.blockedBySystem=false")
+    await pg.click('#sAutostart'); await pg.wait_for_timeout(150)
+    await pg.click('#sAutostartHidden'); await pg.wait_for_timeout(150)
+    await pg.click('#sAutostart'); await pg.wait_for_timeout(150)   # выкл
+    await pg.click('#sAutostart'); await pg.wait_for_timeout(150)   # снова вкл — подставляется последний выбор
+    check(await pg.evaluate('window.__autoCalls.at(-1)') == {'enabled': True, 'hidden': True}, 'последний выбор «свёрнутым» должен подставиться')
+    check('Диспетчере' not in await pg.text_content('#autostartHint'), 'подсказка исчезает')
+
+async def t_autostart_busy(b, errs):
+    pg = await page(b, errs, [], pre='window.__auto0=1;')
+    await pg.evaluate("const o=window.api.setAutostart; window.api.setAutostart=async q=>{await new Promise(f=>setTimeout(f,300)); return o(q)}; 0")
+    await pg.click('#btnSettings'); await pg.wait_for_timeout(100)
+    await pg.click('#sAutostart'); await pg.wait_for_timeout(50)
+    check(await pg.is_disabled('#sAutostart') and await pg.is_disabled('#sAutostartHidden'), 'переключатели блокируются на время вызова')
+    await pg.wait_for_timeout(400)
+    check(await pg.is_enabled('#sAutostart') and await pg.is_checked('#sAutostart'), 'после вызова разблокированы')
+    check(await pg.evaluate('window.__autoCalls.length') == 1, 'один вызов')
+
+async def t_autostart_portable_err(b, errs):
+    pg = await page(b, errs, [], pre='window.__portable=true;')
+    await pg.click('#btnSettings'); await pg.wait_for_timeout(100)
+    check(await pg.is_visible('#autostartPortable') and 'расположению' in await pg.text_content('#autostartPortable'), 'подсказка portable')
+    await pg.evaluate('window.__autoFail=true')
+    await pg.click('#sAutostart'); await pg.wait_for_timeout(200)
+    check(not await pg.is_checked('#sAutostart'), 'при ошибке переключатель должен откатиться')
+    t = await pg.text_content('#toast')
+    check('нет доступа' in t and 'Error invoking' not in t, f'тост ошибки: {t!r}')
+
 TESTS = [('1', 'Загрузка списка папок в textarea', t_load), ('2', 'Пустой список сохраняется и запускает скан', t_empty),
  ('3', 'Сохранение: CRLF, кириллица, пробелы; повторное открытие', t_save_ok), ('4', 'Ошибка валидации: окно открыто, тост без префикса IPC, текст сохранён', t_reject),
  ('5', 'HTML в пути не исполняется', t_xss), ('6', '20 папок ок, 21 — отказ с сообщением', t_many), ('7', 'Вёрстка блока на узких окнах', t_layout),
  ('8', 'Установленная игра без launch: карточка есть, кнопки «Играть» нет', t_cards),
- ('9', 'Кнопка «Запустить напрямую (exe)» на экране игры', t_fallback)]
+ ('9', 'Кнопка «Запустить напрямую (exe)» на экране игры', t_fallback),
+ ('10', 'Автозапуск: переключатели, вложенный, аргументы setAutostart', t_autostart),
+ ('11', 'Автозапуск: подсказка portable, откат при ошибке', t_autostart_portable_err),
+ ('12', 'Автозапуск: блокировка системой, запоминание «свёрнутым»', t_autostart_blocked_memory),
+ ('13', 'Автозапуск: блокировка переключателей на время вызова', t_autostart_busy)]
 
 async def main():
     fails = 0

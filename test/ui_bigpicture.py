@@ -26,11 +26,12 @@ MOCK = r"""
 window.__pad={buttons:Array.from({length:17},()=>({pressed:false,value:0})),axes:[0,0,0,0],id:'Xbox Controller',mapping:'standard',connected:true};
 navigator.getGamepads=()=>[window.__pad];
 window.__focus=true; document.hasFocus=()=>window.__focus;
-window.__fs=[]; window.__ran=[]; window.__start=false; window.__helps=[]; window.__leaveFs=null;
+window.__fs=[]; window.__ran=[]; window.__start=false; window.__helps=[]; window.__leaveFs=null; window.__auto={enabled:false,hidden:false,supported:true,portable:false}; window.__autoCalls=[]; window.__hiddenStart=false; window.__shownCb=null; window.__visible=true;
 const games = __GAMES__;
 window.api = { getState: async()=>({library:{games,notes:[],scannedAt:Date.now()},settings:{steamApiKeySet:false,steamId:'',epicUser:null}}),
  scan: async()=>{window.__scans=(window.__scans||0)+1; return {games,notes:[],scannedAt:Date.now()}}, saveSettings:async s=>s, epicLogin:async()=>({}), epicLogout:async()=>({}),
- run: async(a)=>{window.__ran.push(a);return true}, openHelp: async(k)=>{window.__helps.push(k);return true}, onLeaveFullScreen:(cb)=>{window.__leaveFs=cb}, setFullScreen: async(v)=>{window.__fs.push(v);return true}, startInBigPicture:()=>window.__start, onProgress:()=>{} };
+ run: async(a)=>{window.__ran.push(a);return true}, openHelp: async(k)=>{window.__helps.push(k);return true}, onLeaveFullScreen:(cb)=>{window.__leaveFs=cb}, setFullScreen: async(v)=>{window.__fs.push(v);return true}, startInBigPicture:()=>window.__start, startHidden:()=>window.__hiddenStart, onWindowShown:(cb)=>{window.__shownCb=cb}, isWindowVisible: async()=>window.__visible,
+ getAutostart: async()=>({...window.__auto}), setAutostart: async r=>{window.__autoCalls.push(r); window.__auto={...window.__auto,enabled:r.enabled,hidden:r.hidden}; return {...window.__auto}}, onProgress:()=>{} };
 """
 
 results = []  # (id, name, status, detail)
@@ -191,7 +192,7 @@ async def t_menu(b, errs):
     pg = await new_page(b, lib_default(), errs); await pad(pg, START)
     await pad(pg, START); check(await screen(pg) == 'menu', 'Start → меню')
     items = await ev(pg, "[...document.querySelectorAll('.bp-menu-list .bp-btn')].map(b=>b.textContent)")
-    check(items == ['Обновить библиотеку', 'Обычный режим', 'Big Picture при запуске: выкл', 'Закрыть лаунчер'], f'{items}')
+    check(items == ['Обновить библиотеку', 'Обычный режим', 'Big Picture при запуске: выкл', 'Запуск с Windows: выкл', 'Закрыть лаунчер'], f'{items}')
     await pad(pg, START); check(await screen(pg) == 'library', 'Start закрывает меню')
     await key(pg, 'm'); check(await screen(pg) == 'menu', 'M')
     await pad(pg, B); check(await screen(pg) == 'library' and await active(pg), 'B закрывает меню')
@@ -203,6 +204,12 @@ async def t_menu(b, errs):
     check(await ev(pg, "localStorage.getItem('bpOnStart')") == '1', 'toggle вкл')
     check('вкл' in await ev(pg, "document.querySelectorAll('.bp-menu-list .bp-btn')[2].textContent"), 'надпись вкл')
     await pad(pg, A); check(await ev(pg, "localStorage.getItem('bpOnStart')") == '0', 'toggle выкл')
+    await pad(pg, DOWN); await pad(pg, A); await pg.wait_for_timeout(100)
+    check(await ev(pg, "window.__autoCalls.at(-1)") == {'enabled': True, 'hidden': False}, 'Запуск с Windows: вкл')
+    check('Запуск с Windows: вкл' == await ev(pg, "document.querySelectorAll('.bp-menu-list .bp-btn')[3].textContent"), 'надпись автозапуска вкл')
+    await pad(pg, A); await pg.wait_for_timeout(100)
+    check(await ev(pg, "window.__autoCalls.at(-1)") == {'enabled': False, 'hidden': False}, 'Запуск с Windows: выкл')
+    await pad(pg, UP)
     await pad(pg, UP); await pad(pg, A)  # Обычный режим
     check(not await active(pg) and (await fsl(pg))[-1] is False, 'Обычный режим')
     await pg.close()
@@ -212,6 +219,17 @@ async def t_menu(b, errs):
     check(await active(pg), 'bpOnStart=1 не включил режим при старте'); await pg.close()
     pg = await new_page(b, lib_default(), errs, "window.__start=true;"); await pg.wait_for_timeout(300)
     check(await active(pg), '--bigpicture не включил режим'); await pg.close()
+    # автозапуск свёрнутым: окно скрыто — Big Picture не открываем, пока его не покажут
+    pre = "localStorage.setItem('bpOnStart','1'); window.__hiddenStart=true; window.__visible=false;"
+    pg = await new_page(b, lib_default(), errs, pre); await pg.wait_for_timeout(300)
+    check(not await active(pg), 'при скрытом окне Big Picture не должен открываться')
+    check((await fsl(pg)) == [], 'setFullScreen не должен вызываться для скрытого окна')
+    await ev(pg, "window.__shownCb()"); await pg.wait_for_timeout(200)  # событие window-shown от main
+    check(await active(pg), 'после показа окна Big Picture должен открыться'); await pg.close()
+    # окно уже было показано до загрузки renderer (гонка): isWindowVisible() == true
+    pre = "localStorage.setItem('bpOnStart','1'); window.__hiddenStart=true; window.__visible=true;"
+    pg = await new_page(b, lib_default(), errs, pre); await pg.wait_for_timeout(300)
+    check(await active(pg), 'окно уже видно — Big Picture должен открыться'); await pg.close()
 
 async def t_exit(b, errs):
     pg = await new_page(b, lib_default(), errs); await pad(pg, START)

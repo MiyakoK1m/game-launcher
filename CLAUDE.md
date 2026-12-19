@@ -52,7 +52,7 @@ docs/
 ## Проект
 - Название: Game Launcher — единая библиотека игр Steam, Epic Games, GOG, Ubisoft Connect, EA app, Battle.net (+ интеграции GOG Galaxy), показывает купленные и установленные игры и запускает их.
 - Репозиторий: https://github.com/MiyakoK1m/game-launcher (ветка `main`).
-- ПК: Windows 10/11, Electron 33 + Node.js 20, интерфейс на чистом HTML/CSS/JS без фреймворков (`renderer/`), без сборщика.
+- ПК: Windows 10/11, Electron 45 + Node.js 22, интерфейс на чистом HTML/CSS/JS без фреймворков (`renderer/`), без сборщика.
 - Модули: `main.js` (окно, IPC, настройки, запуск игр), `preload.js` (мост `window.api`), `src/library.js` (объединение), `src/scanners/*` (по платформам), `src/util/*` (VDF, реестр через PowerShell), `renderer/bigpicture.*` (режим для геймпада).
 - Android, сервер, общий код: нет. Агенты `android-developer`, `backend-developer`, `shared-core-developer` для этого проекта не используются.
 - Тесты: `npm test` (Node, без Electron, `test/run.js`); UI проверяется в Playwright с заглушкой `window.api`.

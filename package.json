@@ -28,6 +28,8 @@
       "main.js",
       "preload.js",
       "src/**/*",
+      "build/icon.png",
+      "build/icon.ico",
       "renderer/**/*",
       "package.json"
     ],
@@ -35,6 +37,7 @@
       "node_modules/sql.js/**"
     ],
     "win": {
+      "icon": "build/icon.ico",
       "target": [
         {
           "target": "nsis",

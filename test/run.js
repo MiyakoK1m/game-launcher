@@ -10,6 +10,7 @@ const others = require('../src/scanners/others');
 const { merge } = require('../src/library');
 const actions = require('../src/actions');
 const epic = require('../src/scanners/epic');
+const autostart = require('../src/autostart');
 
 // Временные папки теста удаляются при выходе.
 const tmpDirs = [];
@@ -276,6 +277,81 @@ const test = async (name, fn) => {
   await test('Настройки: sanitizeGameDirs', () => {
     assert.deepStrictEqual(actions.sanitizeGameDirs([' C:\\EGS\\ ', '"D:/Game/Epic Games"', '', 'c:\\egs']), ['C:\\EGS', 'D:\\Game\\Epic Games']);
     for (const bad of [['relative\\x'], ['\\\\srv\\share'], ['C:\\a\\..\\b'], ['C:\\a|b'], ['C:\\' + 'x'.repeat(300)], [5], 'x', [...Array(21)].map((_, i) => `C:\\g${i}`)]) assert.throws(() => actions.sanitizeGameDirs(bad), JSON.stringify(bad).slice(0, 30));
+  });
+
+  await test('Автозапуск: argv и path/args для setLoginItemSettings', () => {
+    assert.deepStrictEqual(autostart.parseArgv(['a.exe', '--hidden']), { hidden: true, bigpicture: false });
+    assert.deepStrictEqual(autostart.parseArgv(['a.exe', '--bigpicture']), { hidden: false, bigpicture: true });
+    assert.deepStrictEqual(autostart.parseArgv(undefined), { hidden: false, bigpicture: false });
+    assert.strictEqual(autostart.parseArgv(['--hidden-start']).hidden, false);
+    const base = { execPath: 'C:\\App\\GL.exe' };
+    assert.deepStrictEqual(autostart.loginItemOptions({ ...base, hidden: false }), { path: 'C:\\App\\GL.exe', args: [], portable: false });
+    assert.deepStrictEqual(autostart.loginItemOptions({ ...base, hidden: true }), { path: 'C:\\App\\GL.exe', args: ['--hidden'], portable: false });
+    // portable: путь к самому .exe, а не к временной распаковке
+    const p = autostart.loginItemOptions({ execPath: 'C:\\Temp\\x\\GL.exe', portableFile: 'D:\\Games\\GL-Portable.exe', hidden: true, appPath: 'ignored' });
+    assert.deepStrictEqual(p, { path: 'D:\\Games\\GL-Portable.exe', args: ['--hidden'], portable: true });
+    assert.strictEqual(autostart.loginItemOptions({ ...base, portableFile: '  ', hidden: false }).portable, false);
+    assert.deepStrictEqual(autostart.loginItemOptions({ execPath: 'electron.exe', appPath: 'C:\\src', hidden: true }).args, ['C:\\src', '--hidden']);
+  });
+
+  await test('Автозапуск: валидация запроса и объединение состояния', () => {
+    assert.deepStrictEqual(autostart.validateRequest({ enabled: true, hidden: false }), { enabled: true, hidden: false });
+    for (const bad of [null, undefined, 'x', [], {}, { enabled: 1, hidden: false }, { enabled: true }, { enabled: 'true', hidden: false }, { enabled: true, hidden: null }]) assert.throws(() => autostart.validateRequest(bad), JSON.stringify(bad));
+    assert.deepStrictEqual(autostart.combineState(false, false), { enabled: false, hidden: false });
+    assert.deepStrictEqual(autostart.combineState(true, false), { enabled: true, hidden: false });
+    assert.deepStrictEqual(autostart.combineState(false, true), { enabled: true, hidden: true });
+  });
+
+  await test('автозапуск: interpretLoginSettings/combineSettings (отключение в Диспетчере задач)', () => {
+    const I = autostart.interpretLoginSettings, C = autostart.combineSettings;
+    // имя записи в реестре сравнивается без учёта регистра; элементы без name игнорируются
+    assert.deepStrictEqual(I({ openAtLogin: true, launchItems: [{ name: 'gamelauncher', enabled: false }, { enabled: true }] }), { registered: true, blocked: true });
+    assert.deepStrictEqual(I({ openAtLogin: true, launchItems: [{ enabled: false }], executableWillLaunchAtLogin: true }), { registered: true, blocked: false });
+    const off = { registered: false, blocked: false };
+    assert.deepStrictEqual(I({ openAtLogin: false }), off);
+    assert.deepStrictEqual(I(null), off);
+    assert.deepStrictEqual(I({ openAtLogin: true, executableWillLaunchAtLogin: true, launchItems: [{ name: 'GameLauncher', enabled: true }] }), { registered: true, blocked: false });
+    assert.deepStrictEqual(I({ openAtLogin: true, executableWillLaunchAtLogin: false, launchItems: [{ name: 'GameLauncher', enabled: false }] }), { registered: true, blocked: true });
+    // чужой элемент с тем же exe не влияет, если наш включён
+    assert.deepStrictEqual(I({ openAtLogin: true, launchItems: [{ name: 'Other', enabled: false }, { name: 'GameLauncher', enabled: true }] }), { registered: true, blocked: false });
+    // нет launchItems — смотрим executableWillLaunchAtLogin
+    assert.deepStrictEqual(I({ openAtLogin: true, executableWillLaunchAtLogin: false }), { registered: true, blocked: true });
+    assert.deepStrictEqual(I({ openAtLogin: true }), { registered: true, blocked: false });
+    assert.deepStrictEqual(C(off, off), { enabled: false, hidden: false, blockedBySystem: false });
+    assert.deepStrictEqual(C({ registered: true, blocked: false }, off), { enabled: true, hidden: false, blockedBySystem: false });
+    assert.deepStrictEqual(C(off, { registered: true, blocked: false }), { enabled: true, hidden: true, blockedBySystem: false });
+    assert.deepStrictEqual(C({ registered: true, blocked: true }, off), { enabled: false, hidden: false, blockedBySystem: true });
+    assert.deepStrictEqual(C(off, { registered: true, blocked: true }), { enabled: false, hidden: true, blockedBySystem: true });
+    assert.strictEqual(autostart.LOGIN_ITEM_NAME, 'GameLauncher');
+  });
+
+  await test('QA автозапуск: краевые случаи argv/path/args/combineState/validateRequest', () => {
+    assert.strictEqual(autostart.parseArgv(['a.exe', '--bigpicture', '--hidden']).hidden, true); // не первым
+    assert.strictEqual(autostart.parseArgv(['--hidden', 'x']).hidden, true);
+    assert.strictEqual(autostart.parseArgv(['--HIDDEN']).hidden, true); // L-1: регистр не важен
+    assert.strictEqual(autostart.parseArgv(['x', '--BigPicture']).bigpicture, true);
+    for (const a of [['-hidden'], ['--hidden=1'], [' --hidden'], ['--hidden '], [''], [null], [{}]]) assert.strictEqual(autostart.parseArgv(a).hidden, false, JSON.stringify(a)); 
+    for (const a of [null, 'x', 5, {}, []]) assert.deepStrictEqual(autostart.parseArgv(a), { hidden: false, bigpicture: false });
+    assert.deepStrictEqual(autostart.parseArgv(['--hidden', '--bigpicture']), { hidden: true, bigpicture: true });
+    const E = 'C:\\Users\\Олег Ким\\AppData\\Local\\Game Launcher\\Game Launcher.exe';
+    assert.strictEqual(autostart.loginItemOptions({ execPath: E, hidden: false }).path, E); // кириллица и пробелы
+    assert.strictEqual(autostart.loginItemOptions({ execPath: E, portableFile: '', hidden: false }).portable, false);
+    assert.strictEqual(autostart.loginItemOptions({ execPath: E, portableFile: undefined, hidden: true }).path, E);
+    assert.strictEqual(autostart.loginItemOptions({ execPath: E, portableFile: 42, hidden: false }).portable, false);
+    assert.strictEqual(autostart.loginItemOptions({ execPath: E, portableFile: null, hidden: false }).portable, false);
+    assert.deepStrictEqual(autostart.loginItemOptions({ execPath: E, appPath: '', hidden: false }).args, []);
+    assert.deepStrictEqual(autostart.loginItemOptions({ execPath: E, appPath: 'C:\\src', hidden: false }).args, ['C:\\src']);
+    assert.deepStrictEqual(autostart.loginItemOptions({ execPath: E, hidden: 'yes' }).args, ['--hidden']); // truthy; строгость — на validateRequest
+    const P = 'D:\\Игры\\GL portable.exe';
+    assert.deepStrictEqual(autostart.loginItemOptions({ execPath: E, portableFile: P, hidden: false }), { path: P, args: [], portable: true });
+    // чтение (hidden=false) и запись (hidden=true) отличаются только args
+    assert.deepStrictEqual(autostart.loginItemOptions({ execPath: E, hidden: true }).args.slice(-1), ['--hidden']);
+    assert.deepStrictEqual(autostart.combineState(true, true), { enabled: true, hidden: true });
+    assert.deepStrictEqual(autostart.combineState(undefined, undefined), { enabled: false, hidden: false });
+    assert.deepStrictEqual(autostart.combineState(1, 0), { enabled: true, hidden: false });
+    assert.deepStrictEqual(autostart.validateRequest({ enabled: false, hidden: true }), { enabled: false, hidden: true });
+    assert.deepStrictEqual(autostart.validateRequest({ enabled: true, hidden: true, evil: '--x' }), { enabled: true, hidden: true }); // лишние поля отбрасываются
+    for (const bad of [0, 1, '', true, () => {}, { enabled: undefined, hidden: true }, { enabled: new Boolean(true), hidden: false }, { enabled: NaN, hidden: false }, { hidden: false }]) assert.throws(() => autostart.validateRequest(bad));
   });
 
   console.log(`\n${passed} passed`);

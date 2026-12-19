@@ -228,6 +228,43 @@ function applySettings(s) {
   $('#btnEpicLogout').classList.toggle('hidden', !s.epicUser);
 }
 
+// Автозапуск: состояние читаем из системы (main -> getLoginItemSettings), не из settings.json.
+const autostartState = { enabled: false, hidden: false, supported: true, portable: false, blockedBySystem: false, loaded: false, busy: false };
+const AUTOSTART_HINT = 'При включённом автозапуске закрытие окна сворачивает лаунчер в трей; выйти можно из меню значка в трее.';
+const AUTOSTART_BLOCKED_HINT = 'Автозапуск отключён в Диспетчере задач. Включите переключатель заново, чтобы вернуть.';
+const lastAutostartHidden = () => localStorage.getItem('autostartHidden') === '1'; // последний выбор «свёрнутым»
+function renderAutostart() {
+  const a = autostartState;
+  $('#sAutostart').checked = a.enabled;
+  $('#sAutostart').disabled = !a.supported || a.busy;
+  $('#sAutostartHidden').checked = a.enabled && a.hidden;
+  $('#sAutostartHidden').disabled = !a.supported || !a.enabled || a.busy;
+  $('#sAutostartHidden').closest('.check').classList.toggle('off', !a.enabled);
+  $('#autostartPortable').classList.toggle('hidden', !a.portable);
+  $('#autostartHint').textContent = !a.supported ? 'Автозапуск доступен только в Windows.' : a.blockedBySystem ? AUTOSTART_BLOCKED_HINT : AUTOSTART_HINT;
+  if (typeof bpMenuRefresh === 'function') bpMenuRefresh();
+}
+async function loadAutostart() {
+  if (!window.api.getAutostart) return;
+  try { Object.assign(autostartState, await window.api.getAutostart(), { loaded: true }); } catch { /* ignore */ }
+  renderAutostart();
+}
+async function changeAutostart(enabled, hidden) {
+  if (autostartState.busy) return; // пока идёт предыдущий вызов — переключатели заблокированы
+  autostartState.busy = true;
+  renderAutostart();
+  try {
+    Object.assign(autostartState, await window.api.setAutostart({ enabled, hidden }), { loaded: true });
+    if (enabled) localStorage.setItem('autostartHidden', hidden ? '1' : '0'); // запоминаем только применённый выбор
+  } catch (e) {
+    toast(ipcMsg(e), true);
+  }
+  autostartState.busy = false;
+  renderAutostart();
+}
+$('#sAutostart').onchange = (e) => changeAutostart(e.target.checked, e.target.checked && lastAutostartHidden());
+$('#sAutostartHidden').onchange = (e) => changeAutostart(true, e.target.checked);
+
 // Events
 $('#statusFilters').onclick = (e) => {
   const b = e.target.closest('[data-status]');
@@ -274,7 +311,7 @@ document.addEventListener('click', (e) => {
 });
 
 $('#btnScan').onclick = scan;
-$('#btnSettings').onclick = () => $('#settings').classList.remove('hidden');
+$('#btnSettings').onclick = () => { $('#settings').classList.remove('hidden'); loadAutostart(); };
 $('#btnSaveSettings').onclick = async () => {
   const patch = { steamId: $('#sSteamId').value, extraGameDirs: $('#sGameDirs').value.split(/\r?\n/) };
   if ($('#sApiKey').value.trim()) patch.steamApiKey = $('#sApiKey').value;
@@ -302,6 +339,7 @@ window.api.onProgress((m) => { $('#progressText').textContent = m; });
 (async () => {
   const { library, settings } = await window.api.getState();
   applySettings(settings);
+  loadAutostart();
   applyLibrary(library);
   render();
   scan(); // refresh in the background on every start

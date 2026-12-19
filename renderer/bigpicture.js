@@ -159,16 +159,24 @@ function bpDetailFocus() {
   $('#bp .bp-d-actions').querySelectorAll('.bp-btn').forEach((b, i) => b.classList.toggle('focused', i === bp.detailFocus));
 }
 
+const bpOn = () => localStorage.getItem('bpOnStart') === '1';
 const MENU = [
   { label: 'Обновить библиотеку', fn: () => { bpCloseMenu(); toast('Сканирую…'); scan(); } },
   { label: 'Обычный режим', fn: () => bpExit() },
-  { label: 'Big Picture при запуске', toggle: true, fn: () => { localStorage.setItem('bpOnStart', localStorage.getItem('bpOnStart') === '1' ? '0' : '1'); bpMenuRender(); } },
-  { label: 'Закрыть лаунчер', fn: () => window.close() },
-];
+  { label: 'Big Picture при запуске', state: bpOn, fn: () => { localStorage.setItem('bpOnStart', localStorage.getItem('bpOnStart') === '1' ? '0' : '1'); bpMenuRender(); } },
+  { label: 'Запуск с Windows', need: 'setAutostart', state: () => autostartState.enabled, fn: () => {
+    if (!autostartState.loaded) return toast('Состояние ещё загружается…');
+    if (!autostartState.supported) return toast('Автозапуск доступен только в Windows', true);
+    const on = !autostartState.enabled;
+    changeAutostart(on, on ? lastAutostartHidden() : false);
+  } },
+  { label: 'Закрыть лаунчер', fn: () => (window.api.quitApp ? window.api.quitApp() : window.close()) },
+].filter((m) => !m.need || window.api[m.need]);
+function bpMenuRefresh() { if (bp.screen === 'menu') bpMenuRender(); }
 
 function bpMenuRender() {
   $('#bp .bp-menu-list').innerHTML = MENU.map((m, i) => {
-    const on = m.toggle ? (localStorage.getItem('bpOnStart') === '1' ? ': вкл' : ': выкл') : '';
+    const on = m.state ? (m.state() ? ': вкл' : ': выкл') : '';
     return `<button class="bp-btn${i === bp.menuFocus ? ' focused' : ''}" data-m="${i}">${esc(m.label)}${on}</button>`;
   }).join('');
 }
@@ -413,6 +421,16 @@ if (window.api.onLeaveFullScreen) window.api.onLeaveFullScreen(() => { if (bp.ac
 $('#btnBigPicture').onclick = bpEnter;
 // Chrome отдаёт геймпад только после первого нажатия — но если он уже виден, запускаем опрос сразу.
 if (getPads().length) pollStart();
+if (window.api.onEnterBigPicture) window.api.onEnterBigPicture(bpEnter); // пункт «Big Picture» в меню трея
 if (localStorage.getItem('bpOnStart') === '1' || (window.api.startInBigPicture && window.api.startInBigPicture())) {
-  setTimeout(bpEnter, 50);
+  // Автозапуск свёрнутым: окно скрыто — Big Picture откроем, когда main покажет окно (событие window-shown).
+  // document.visibilityState для скрытого окна Electron не годится: он остаётся 'visible'.
+  if (window.api.startHidden && window.api.startHidden() && window.api.onWindowShown) {
+    let started = false;
+    const go = () => { if (started) return; started = true; setTimeout(bpEnter, 50); };
+    window.api.onWindowShown(go);
+    if (window.api.isWindowVisible) window.api.isWindowVisible().then((v) => { if (v) go(); }).catch(() => {});
+  } else {
+    setTimeout(bpEnter, 50);
+  }
 }

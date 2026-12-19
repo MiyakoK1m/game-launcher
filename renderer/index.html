@@ -72,6 +72,14 @@
       <h2>Настройки</h2>
 
       <div class="set-block">
+        <h3>Общие</h3>
+        <label class="check"><input type="checkbox" id="sAutostart" /> Запускать вместе с Windows</label>
+        <label class="check nested"><input type="checkbox" id="sAutostartHidden" disabled /> Запускать свёрнутым <span class="muted">(в трей, без окна)</span></label>
+        <p class="hint" id="autostartHint">При включённом автозапуске закрытие окна сворачивает лаунчер в трей; выйти можно из меню значка в трее.</p>
+        <p class="hint hidden" id="autostartPortable">Портативная версия: автозапуск привязан к текущему расположению файла. Если переместить .exe, переключатель нужно включить заново.</p>
+      </div>
+
+      <div class="set-block">
         <h3><span class="dot" style="--c: var(--steam)"></span>Steam</h3>
         <p class="hint">Установленные игры находятся автоматически. Чтобы видеть всю библиотеку, нужен ваш личный ключ Steam Web API:
           <a href="#" data-help="steam-apikey">steamcommunity.com/dev/apikey</a> (в поле «домен» можно написать localhost).</p>
