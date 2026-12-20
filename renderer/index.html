@@ -26,14 +26,23 @@
       <button class="btn ghost" id="btnScan">⟳ Обновить</button>
       <button class="btn ghost" id="btnBigPicture" title="Также: Start на геймпаде или F11">🎮 Режим Big Picture</button>
       <button class="btn ghost" id="btnSettings">⚙ Настройки</button>
+      <div id="genreProgress" class="genre-progress hidden">
+        <div class="gp-text"></div>
+        <div class="gp-bar" role="progressbar" aria-label="Загрузка жанров" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0"><div class="gp-fill"></div></div>
+      </div>
       <div class="scan-info" id="scanInfo"></div>
     </div>
   </aside>
 
   <main>
     <header class="topbar">
-      <input id="search" type="search" placeholder="Поиск игры…" autocomplete="off" />
-      <select id="sort">
+      <div class="search-box">
+        <input id="search" type="text" role="searchbox" aria-label="Поиск игры" placeholder="Поиск игры…" autocomplete="off" spellcheck="false" maxlength="60" title="Enter запускает первую найденную игру. Esc очищает поиск." />
+        <span class="search-hint" aria-hidden="true"><kbd>/</kbd><kbd>Ctrl+F</kbd></span>
+        <button type="button" id="searchClear" class="search-clear" aria-label="Очистить поиск" title="Очистить (Esc)">✕</button>
+      </div>
+      <select id="sort" aria-label="Сортировка">
+        <option value="relevance" hidden disabled>По релевантности</option>
         <option value="title">По названию</option>
         <option value="recent">Недавно запущенные</option>
         <option value="playtime">По времени в игре</option>
@@ -45,6 +54,14 @@
         <button id="viewList" title="Список">☰</button>
       </div>
     </header>
+
+    <div id="filterBar" class="filterbar hidden"></div>
+    <div id="resultBar" class="resultbar idle">
+      <span id="resultCount" class="result-count"></span>
+      <span id="resultEnter" class="result-enter"></span>
+      <button type="button" id="btnResetFilters" class="btn ghost reset hidden">Сбросить (0)</button>
+      <span id="resultLive" class="sr-only" role="status" aria-live="polite"></span>
+    </div>
 
     <div id="notes" class="notes"></div>
     <div id="progress" class="progress hidden"><span class="spinner"></span><span id="progressText">Сканирую…</span></div>
@@ -91,6 +108,18 @@
         </div>
         <p class="hint hidden" id="uUnsupported">Автообновление работает только в версии с установщиком (GameLauncher-Setup).</p>
         <p class="hint" id="uPrivacy">При проверке лаунчер обращается к GitHub (github.com): передаётся только стандартный HTTP-запрос (IP-адрес, User-Agent). Отключается переключателем выше.</p>
+      </div>
+
+      <div class="set-block hidden" id="genreBlock">
+        <h3>Жанры игр</h3>
+        <label class="check"><input type="checkbox" id="sGenreFetch" /> Загружать жанры игр из Steam</label>
+        <p class="hint">Номера игр Steam отправляются в магазин Steam (store.steampowered.com) по одному, не чаще одного запроса в 3 секунды; ваш IP-адрес виден Valve. Ключ Steam, SteamID и данные аккаунта не передаются. Жанры игр GOG берутся из GOG Galaxy без интернета. Применяется сразу.</p>
+        <p class="hint" id="genreStatus" role="status">—</p>
+        <div class="row">
+          <span id="genreCache" class="muted">—</span>
+          <button type="button" class="btn" id="btnClearGenres" aria-live="polite">Очистить кеш жанров</button>
+        </div>
+        <p class="hint">Повторная загрузка Steam-жанров займёт время (около 50 минут на 1000 игр: один запрос в 3 секунды).</p>
       </div>
 
       <div class="set-block">
@@ -141,10 +170,28 @@
     <header class="bp-top">
       <div class="bp-logo">▶ Game Launcher</div>
       <nav id="bpTabs" class="bp-tabs"></nav>
+      <div id="bpSTitle" class="bp-s-title">Поиск по всей библиотеке</div>
       <div class="bp-status"><span id="bpPad"></span><span id="bpClock"></span><button id="bpExitBtn" class="bp-x" title="Обычный режим">✕</button></div>
     </header>
     <div id="bpInfo" class="bp-info"></div>
     <section id="bpGrid" class="bp-grid"></section>
+
+    <section id="bpSearch" class="bp-search hidden" aria-label="Поиск по всей библиотеке">
+      <div class="bp-s-left">
+        <div id="bpSInput" class="bp-s-input" role="searchbox" aria-readonly="true" aria-label="Строка поиска">
+          <div id="bpSView" class="bp-s-view"><span id="bpSText" class="bp-s-text"></span><span class="bp-s-caret" aria-hidden="true"></span><span id="bpSPh" class="bp-s-placeholder">Введите название игры</span></div>
+          <button id="bpSClear" class="bp-s-clear" type="button" tabindex="-1" aria-label="Очистить строку">✕</button>
+        </div>
+        <div id="bpSCount" class="bp-s-count"></div>
+        <div id="bpSLive" class="bp-sr" role="status" aria-live="polite"></div>
+        <div id="bpSChips" class="bp-s-chips" role="group" aria-label="Фильтры"></div>
+        <div id="bpKb" class="bp-kb" role="group" aria-label="Экранная клавиатура"></div>
+      </div>
+      <div class="bp-s-right">
+        <div id="bpSInfo" class="bp-info bp-s-info"></div>
+        <div id="bpSGrid" class="bp-grid bp-s-grid"></div>
+      </div>
+    </section>
     <footer id="bpHints" class="bp-hints"></footer>
 
     <div class="bp-detail hidden">
@@ -159,6 +206,14 @@
       </div>
     </div>
 
+    <div id="bpFmenu" class="bp-fmenu hidden" role="dialog" aria-modal="true" aria-labelledby="bpFmTitle">
+      <div class="bp-fmenu-card">
+        <h2 id="bpFmTitle"></h2>
+        <p class="bp-fm-sub">A — отметить, X — сбросить, B — готово</p>
+        <div id="bpFlist" class="bp-flist" role="listbox" aria-multiselectable="true"></div>
+      </div>
+    </div>
+
     <div class="bp-menu hidden">
       <div class="bp-menu-card">
         <h2>Меню</h2>
@@ -167,6 +222,7 @@
     </div>
   </div>
 
+  <script src="lib/search.js"></script>
   <script src="app.js"></script>
   <script src="bigpicture.js"></script>
 </body>

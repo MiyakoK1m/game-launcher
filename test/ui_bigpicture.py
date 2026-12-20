@@ -38,8 +38,8 @@ window.api = { getState: async()=>({library:{games,notes:[],scannedAt:Date.now()
 results = []  # (id, name, status, detail)
 bugs = []
 
-async def new_page(browser, games, errs, pre=''):
-    pg = await browser.new_page(viewport={'width': 1280, 'height': 800})
+async def new_page(browser, games, errs, pre='', vp=(1280, 800)):
+    pg = await browser.new_page(viewport={'width': vp[0], 'height': vp[1]})
     pg.on('pageerror', lambda e: errs.append(str(e)))
     await pg.add_init_script(MOCK.replace('__GAMES__', json.dumps(games)) + pre)
     await pg.goto(URL); await pg.wait_for_timeout(500)
@@ -412,6 +412,9 @@ async def t_kbd_misc(b, errs):
     check(await ev(pg, "document.activeElement.id") != 'search', 'при входе в режим фокус остался в поле поиска')
     await pg.keyboard.press('Control+f'); await pg.keyboard.press('/')
     check(await ev(pg, "document.activeElement.id") != 'search', 'Ctrl+F или «/» сфокусировали поле поиска')
+    # с AC33 Ctrl+F и «/» открывают поиск Big Picture (раньше блокировались); закрываем и идём дальше
+    check(await screen(pg) == 'search', 'Ctrl+F / «/» должны открыть экран поиска Big Picture')
+    await key(pg, 'Escape'); check(await screen(pg) == 'library', 'Esc закрывает поиск')
     # Ctrl/Alt/Meta + Q/E/M игнорируются
     await ev(pg, "bp.tab=0; bpRender()")
     await pg.keyboard.press('Control+e'); await pg.keyboard.press('Alt+m')
@@ -456,6 +459,514 @@ async def t_exe_fallback(b, errs):
     l = await labels(); check('Запустить напрямую (exe)' not in l, f'кнопка без запасного: {l}')
     await pg.close()
 
+
+# ---------------------------------------------------------------- поиск (C1, C2)
+
+LAUNCH = {'type': 'url', 'url': 'x'}
+
+def lib_search():
+    """Игры с жанрами (канонические id) для экрана поиска."""
+    return [
+      mk(1, platform='gog', title='The Witcher 3: Wild Hunt', installed=True, launch=LAUNCH, genres=['rpg', 'action'], lastPlayed=3000),
+      mk(2, title='The Witcher 2: Assassins of Kings', genres=['rpg']),
+      mk(3, title='Dota 2', installed=True, launch=LAUNCH, genres=['strategy'], lastPlayed=2000),
+      mk(4, title='Cyberpunk 2077', genres=['rpg', 'shooter']),
+      mk(5, title='Counter-Strike 2', installed=True, launch=LAUNCH, genres=['shooter']),
+      mk(6, platform='epic', title='Fortnite', installed=True, launch=LAUNCH, genres=['shooter'], lastPlayed=1000),
+      mk(7, platform='epic', title='Alan Wake 2', genres=['horror', 'adventure']),
+      mk(8, platform='gog', title='Disco Elysium', genres=['rpg']),
+      mk(9, platform='ubisoft', title='Rayman Legends', installed=True, launch=LAUNCH, genres=[]),
+      mk(10, platform='gog', title='Ведьмак 3: Дикая Охота', installed=True, launch=LAUNCH, genres=['rpg']),
+      mk(11, title='Portal 2', installed=True, launch=LAUNCH, genres=['puzzle']),
+      mk(12, title='Hades', installed=True, launch=LAUNCH, genres=['action']),
+    ]
+
+S = lambda pg, expr: ev(pg, f"bp.search.{expr}")
+
+async def sopen(b, errs, games=None, pre='', vp=(1280, 800)):
+    pg = await new_page(b, games if games is not None else lib_search(), errs, pre, vp)
+    await pad(pg, START); await pad(pg, Y)
+    check(await screen(pg) == 'search', 'Y не открыл поиск')
+    return pg
+
+async def goto_key(pg, ch):
+    """Двигает фокус клавиатуры D-pad-командами до клавиши ch (без нажатия)."""
+    for _ in range(60):
+        cur = await ev(pg, "(()=>{const s=bp.search,m=s.keys[s.kf];return [m.k,m.row,m.x]})()")
+        tgt = await ev(pg, "(c=>{const m=bp.search.keys.find(k=>k.k===c);return m?[m.k,m.row,m.x]:null})(%s)" % json.dumps(ch))
+        check(tgt is not None, f'нет клавиши {ch!r} в раскладке')
+        if cur[0] == tgt[0]: return
+        cmd = 'down' if cur[1] < tgt[1] else 'up' if cur[1] > tgt[1] else ('right' if tgt[2] > cur[2] else 'left')
+        await ev(pg, f"bpInput('{cmd}')")
+    raise AssertionError(f'не дошли до {ch!r}')
+
+async def typ(pg, text):
+    for ch in text:
+        await goto_key(pg, '@space' if ch == ' ' else ch)
+        await ev(pg, "bpInput('a')")
+
+text_of = lambda pg: ev(pg, "document.getElementById('bpSText').textContent")
+zone = lambda pg: ev(pg, "bp.search.zone")
+titles = lambda pg: ev(pg, "bp.search.list.map(g=>g.title)")
+hints = lambda pg: ev(pg, "document.getElementById('bpHints').textContent")
+count_txt = lambda pg: ev(pg, "(e=>e.style.visibility==='hidden'?'':e.textContent)(document.getElementById('bpSCount'))")
+focused_key = lambda pg: ev(pg, "(e=>e&&e.dataset.k)(document.querySelector('#bpKb .bp-key.focused'))")
+chips_txt = lambda pg: ev(pg, "[...document.querySelectorAll('#bpSChips .bp-chip')].map(c=>c.textContent)")
+
+async def dkey(pg, key, code=None, **kw):
+    """Физическая клавиша в произвольной раскладке: dispatch с заданными key/code."""
+    opts = json.dumps({'key': key, 'code': code or '', 'bubbles': True, 'cancelable': True, **kw})
+    await pg.evaluate("o=>document.dispatchEvent(new KeyboardEvent('keydown',o))", json.loads(opts))
+    await pg.wait_for_timeout(30)
+
+async def t_s_open(b, errs):
+    pg = await new_page(b, lib_search(), errs); await pad(pg, START)
+    h = await hints(pg); check('Поиск' in h and 'Y' in h, f'в подсказках библиотеки нет «Y Поиск»: {h}')
+    await ev(pg, "bp.tab=1; bpRender(); bp.focus=2; bpUpdateFocus(false)")
+    await pad(pg, Y)  # AC25
+    check(await screen(pg) == 'search' and await zone(pg) == 'keys', 'Y: экран/зона')
+    check(await ev(pg, "!document.getElementById('bpSearch').classList.contains('hidden') && document.getElementById('bpGrid').classList.contains('hidden')"), 'контейнеры')
+    check(await focused_key(pg) == 'й', f'начальный фокус: {await focused_key(pg)}')
+    check(await ev(pg, "document.querySelector('#bpKb').children.length") == 5, '5 рядов')
+    check(await ev(pg, "document.getElementById('bpSPh').offsetParent!==null"), 'подсказка «Введите название игры»')
+    check(await count_txt(pg) == '', 'счётчик при пустой строке скрыт')
+    check(await ev(pg, "document.querySelector('.bp-s-section').textContent") == 'Недавно запущенные', 'раздел недавних')
+    check(await titles(pg) == ['The Witcher 3: Wild Hunt', 'Dota 2', 'Fortnite'], f'недавние: {await titles(pg)}')
+    h = await hints(pg); check('Язык' in h and 'Закрыть' in h, f'подсказки keys/пусто: {h}')
+    await pad(pg, B); check(await screen(pg) == 'library' and await tabname(pg) == 'Установленные' and await focus(pg) == 2, 'B закрыл поиск и вернул вкладку/фокус')
+    check(await ev(pg, "document.getElementById('bpGrid').classList.contains('hidden')") is False, 'сетка библиотеки видна')
+    # Ctrl+F и «/» (AC33)
+    await key(pg, 'Control+f'); check(await screen(pg) == 'search', 'Ctrl+F'); await key(pg, 'Escape'); check(await screen(pg) == 'library', 'Esc')
+    await key(pg, '/'); check(await screen(pg) == 'search', '«/»')
+    check(await text_of(pg) == '', '«/» не должен попасть в строку'); await key(pg, 'Escape')
+    # в экране игры и в меню поиск не открывается
+    await pad(pg, A); check(await screen(pg) == 'detail', 'detail')
+    await key(pg, 'Control+f'); await key(pg, '/'); await pad(pg, Y)
+    check(await screen(pg) == 'detail' and not await ev(pg, "bp.search.open"), 'в экране игры поиск открыться не должен')
+    await pad(pg, B); await pad(pg, START); await key(pg, 'Control+f'); await pad(pg, Y)
+    check(await screen(pg) == 'menu' and not await ev(pg, "bp.search.open"), 'в меню поиск не открывается')
+    await pg.close()
+
+async def t_s_type_pad(b, errs):
+    pg = await sopen(b, errs)
+    # реальные нажатия геймпада: вправо x4 -> «е», A; вниз -> ряд 3, A
+    for _ in range(4): await pad(pg, RIGHT)
+    check(await focused_key(pg) == 'е', f'фокус после 4x вправо: {await focused_key(pg)}')
+    await pad(pg, A); check(await text_of(pg) == 'е', 'A ввёл символ')
+    await pad(pg, DOWN); check(await ev(pg, "bp.search.keys[bp.search.kf].row") == 2, 'вниз -> ряд 3')
+    await pad(pg, A); t = await text_of(pg); check(len(t) == 2, f'второй символ: {t!r}')
+    await pad(pg, X); check(await text_of(pg) == 'е', 'X стирает символ')
+    await pad(pg, Y); check(await text_of(pg) == 'е ', 'Y = пробел')
+    check('Результаты' in await hints(pg) and 'Очистить' in await hints(pg), f'подсказки при непустой строке: {await hints(pg)}')
+    await pad(pg, B); check(await text_of(pg) == '' and await screen(pg) == 'search' and await zone(pg) == 'keys', 'B очищает строку, поиск остаётся')
+    await pad(pg, B); check(await screen(pg) == 'library', 'второй B закрывает поиск')
+    await pg.close()
+    # AC26/AC28: выдача обновляется после каждого символа; цифра, дефис, апостроф, очистить, стереть
+    pg = await sopen(b, errs)
+    await ev(pg, "bpInput('lb')"); check(await S(pg, 'lang') == 'en', 'LB: EN')
+    for ch in 'witcher':
+        await goto_key(pg, ch); await ev(pg, "bpInput('a')")
+        same = await ev(pg, "(()=>{const s=bp.search; const exp=GLSearch.search(state.games,s.q).map(r=>keyOf(r.game)); return JSON.stringify(exp)===JSON.stringify(s.list.map(keyOf))})()")
+        check(same, f'выдача после «{ch}» не совпала с GLSearch.search')
+    check(await text_of(pg) == 'witcher', 'строка'); check((await titles(pg))[0] == 'The Witcher 3: Wild Hunt', f'первая: {await titles(pg)}')
+    check(await count_txt(pg) == f"Найдено {len(await titles(pg))} из 12", f'счётчик: {await count_txt(pg)}')
+    info = await ev(pg, "document.getElementById('bpSInfo').textContent"); check('Лучшее совпадение' in info and 'The Witcher 3' in info, f'инфо: {info}')
+    await goto_key(pg, '1'); await ev(pg, "bpInput('a')"); await goto_key(pg, '-'); await ev(pg, "bpInput('a')"); await goto_key(pg, "'"); await ev(pg, "bpInput('a')")
+    check(await text_of(pg) == "witcher1-'", 'цифра, дефис, апостроф')
+    await goto_key(pg, '@bksp'); await ev(pg, "bpInput('a')"); check(await text_of(pg) == "witcher1-", '⌫')
+    await goto_key(pg, '@space'); await ev(pg, "bpInput('a')"); check(await text_of(pg) == "witcher1- ", 'Пробел')
+    await goto_key(pg, '@clear'); await ev(pg, "bpInput('a')"); check(await text_of(pg) == '', 'Очистить')
+    check(await count_txt(pg) == '', 'пустая строка: счётчик скрыт')
+    await pg.close()
+
+async def t_s_lang(b, errs):
+    pg = await sopen(b, errs)
+    ru = await ev(pg, "[...document.querySelectorAll('#bpKb .bp-kb-row')].map(r=>[...r.querySelectorAll('.bp-key:not(.service)')].map(k=>k.textContent).join(''))")
+    check(ru == ["1234567890-'", 'йцукенгшщзхъ', 'фывапролджэ:', 'ячсмитьбю', ''], f'RU: {ru}')
+    check(await S(pg, "lang") == 'ru', 'по умолчанию RU')
+    await goto_key(pg, 'п'); pos = await ev(pg, "(m=>[m.row,m.x])(bp.search.keys[bp.search.kf])")
+    await pad(pg, LB)
+    en = await ev(pg, "[...document.querySelectorAll('#bpKb .bp-kb-row')].map(r=>[...r.querySelectorAll('.bp-key:not(.service)')].map(k=>k.textContent).join(''))")
+    check(en == ["1234567890-'", 'qwertyuiop', 'asdfghjkl', 'zxcvbnm:', ''], f'EN: {en}')
+    check(await ev(pg, "localStorage.getItem('bpKbLang')") == 'en', 'раскладка не запомнена')
+    check(await ev(pg, "bp.search.keys[bp.search.kf].row") == pos[0], 'при смене языка ряд фокуса сохраняется')
+    check(await focused_key(pg) is not None, 'фокус есть после смены раскладки')
+    await pad(pg, RB); check(await S(pg, 'lang') == 'ru', 'RB: обратно RU')
+    await goto_key(pg, '@lang'); await pad(pg, A); check(await S(pg, 'lang') == 'en', 'клавиша RU/EN')
+    check('[EN]' in await ev(pg, "document.querySelector('.bp-key[data-k=\"@lang\"]').textContent"), 'подпись клавиши языка')
+    await pg.close()
+    # запоминание между открытиями
+    pg = await sopen(b, errs, pre="localStorage.setItem('bpKbLang','en');")
+    check(await S(pg, 'lang') == 'en' and await focused_key(pg) == 'q', f'EN запомнен: {await focused_key(pg)}')
+    await pad(pg, B); await pad(pg, Y); check(await S(pg, 'lang') == 'en', 'EN после повторного открытия')
+    await pg.close()
+
+async def t_s_results_nav(b, errs):
+    pg = await sopen(b, errs)
+    await ev(pg, "bpInput('lb')")
+    for ch in 'witcher': await goto_key(pg, ch); await ev(pg, "bpInput('a')")
+    n = len(await titles(pg)); check(n >= 2, f'результатов: {n}')
+    await pad(pg, RT); check(await zone(pg) == 'results' and await S(pg, 'resFocus') == 0, 'RT -> результаты')  # AC29
+    check(await ev(pg, "document.querySelectorAll('#bpSGrid .bp-card.focused').length") == 1, 'одна карточка в фокусе')
+    h = await hints(pg); check('Подробнее' in h and 'Клавиатура' in h, f'подсказки results: {h}')
+    info = await ev(pg, "document.getElementById('bpSInfo').textContent"); check('Лучшее совпадение' not in info, 'в зоне результатов нет «лучшего совпадения»')
+    await pad(pg, RIGHT); check(await S(pg, 'resFocus') == 1, 'вправо по сетке')
+    await pad(pg, LEFT); await pad(pg, LEFT); check(await zone(pg) == 'keys', '← от первой колонки -> клавиатура')
+    await pad(pg, RT); await pad(pg, UP); check(await zone(pg) == 'keys', '↑ от верхнего ряда -> клавиатура (AC30)')
+    await pad(pg, RT); await pad(pg, Y); check(await zone(pg) == 'keys', 'Y из результатов -> клавиатура')
+    # «Готово»
+    await goto_key(pg, '@done'); await pad(pg, A); check(await zone(pg) == 'results', '«Готово» -> результаты')
+    await pad(pg, Y)
+    # → от правого края клавиатуры
+    await goto_key(pg, 'p'); await pad(pg, RIGHT); check(await zone(pg) == 'results', '→ от правого края -> результаты')
+    # A -> экран игры, B -> обратно в поиск на ту же карточку
+    await pad(pg, A); check(await screen(pg) == 'detail', 'A открыл экран игры')
+    await pad(pg, B); check(await screen(pg) == 'search' and await zone(pg) == 'results' and await S(pg, 'resFocus') == 0 and await text_of(pg) == 'witcher', 'B из экрана игры вернул в поиск')
+    # X: запуск, поиск остаётся открытым (AC37)
+    await ev(pg, "window.__ran.length=0"); await pad(pg, X); await pg.wait_for_timeout(150)
+    check(await ev(pg, "window.__ran") == [{'key': 'gog:1', 'kind': 'launch'}], f'запуск: {await ev(pg, "window.__ran")}')
+    check(await screen(pg) == 'search' and await zone(pg) == 'results' and await text_of(pg) == 'witcher', 'после запуска поиск остаётся открытым')
+    check('Запускаю' in await ev(pg, "document.getElementById('toast').textContent"), 'тост запуска')
+    # X на неустановленной -> экран игры, не запуск
+    await ev(pg, "window.__ran.length=0; bp.search.resFocus=bp.search.list.findIndex(g=>!g.installed); bpSResFocus(false)")
+    await pad(pg, X); check(await screen(pg) == 'detail' and await ev(pg, "window.__ran.length") == 0, 'X на неустановленной -> экран игры')
+    await pad(pg, B); await pad(pg, B); check(await screen(pg) == 'library', 'B из результатов закрыл поиск')
+    await pg.close()
+    # AC34: вкладка «Steam» активна, а игра GOG находится
+    pg = await new_page(b, lib_search(), errs); await pad(pg, START)
+    await ev(pg, "bp.tab=bpTabs().findIndex(t=>t.id=='p:steam'); bpRender()"); await pad(pg, Y)
+    await ev(pg, "bpInput('lb')"); await typ(pg, 'disco')
+    check(await titles(pg) == ['Disco Elysium'], f'поиск по всей библиотеке: {await titles(pg)}')
+    await pg.close()
+    # прокрутка LT/RT и нижний край
+    games = [mk(i, title=f'Game {i:02d}', installed=True, launch=LAUNCH) for i in range(1, 61)]
+    pg = await sopen(b, errs, games); await ev(pg, "bpInput('lb')")
+    await typ(pg, 'game'); await pad(pg, RT); cols = await ev(pg, "bpSColumns()"); check(cols >= 2, f'cols={cols}')
+    await pad(pg, RT); check(await S(pg, 'resFocus') == cols * 3, f'RT листает на 3 ряда: {await S(pg, "resFocus")}')
+    await pad(pg, LT); check(await S(pg, 'resFocus') == 0, 'LT')
+    await pad(pg, DOWN); check(await S(pg, 'resFocus') == cols, 'вниз')
+    await key(pg, 'PageDown'); check(await S(pg, 'resFocus') == cols * 4, 'PageDown')
+    await pg.close()
+
+async def t_s_filters(b, errs):
+    pg = await sopen(b, errs)
+    check(await chips_txt(pg) == ['Установленные', 'Платформа ▾', 'Жанр ▾'], f'чипы: {await chips_txt(pg)}')
+    await goto_key(pg, '1'); await pad(pg, UP)
+    check(await zone(pg) == 'chips' and await S(pg, 'chip') == 'installed', '↑ от ряда 1 -> чипы')
+    h = await hints(pg); check('Выбрать' in h and 'Клавиатура' in h, f'подсказки chips: {h}')
+    await pad(pg, A)
+    check((await chips_txt(pg))[0] == '✓ Установленные' and await ev(pg, "document.querySelector('[data-f=installed]').getAttribute('aria-pressed')") == 'true', 'чип включён')
+    check('Сбросить (1)' in (await chips_txt(pg))[-1], f'чип сброса: {await chips_txt(pg)}')
+    check(await ev(pg, "bp.search.list.every(g=>g.installed)") and len(await titles(pg)) == 8 and await count_txt(pg) == 'Найдено 8 из 12', f'только установленные: {await count_txt(pg)}')
+    check(await ev(pg, "document.querySelector('[data-f=installed]').classList.contains('on')"), '.on')
+    # платформа
+    await pad(pg, RIGHT); check(await S(pg, 'chip') == 'platform', '→ на платформу'); await pad(pg, A)
+    check(await ev(pg, "!document.getElementById('bpFmenu').classList.contains('hidden')"), 'список платформ открыт')
+    items = await ev(pg, "bp.search.fmenu.items.map(i=>[i.label,i.count])")
+    # фасетные счётчики: установленные по платформам
+    check(items == [['Steam', 4], ['Epic Games', 1], ['GOG', 2], ['Ubisoft Connect', 1]], f'счётчики платформ: {items}')
+    check('Отметить' in await hints(pg) and 'Готово' in await hints(pg), 'подсказки fmenu')
+    await pad(pg, A)   # Steam
+    check(await titles(pg) and await ev(pg, "bp.search.list.every(g=>g.installed&&g.platform=='steam')") and len(await titles(pg)) == 4, 'Steam + установленные')
+    # счётчики других платформ не зависят от своей группы
+    items = await ev(pg, "bp.search.fmenu.items.map(i=>[i.label,i.count])"); check(items[1][1] == 1 and items[2][1] == 2, f'фасет не учитывает свою группу: {items}')
+    await pad(pg, DOWN); await pad(pg, A)   # + Epic
+    check(len(await titles(pg)) == 5, 'Steam+Epic = 5')
+    await pad(pg, X); check(await S(pg, 'f.platforms') == [] and len(await titles(pg)) == 8, 'X в списке сбрасывает группу')
+    await pad(pg, A); await pad(pg, B)  # снова Epic (фокус на втором) -> закрыть
+    check(await ev(pg, "document.getElementById('bpFmenu').classList.contains('hidden')") and await zone(pg) == 'chips', 'B закрыл список, фокус на чипе')
+    check('Платформа: Epic Games' in (await chips_txt(pg))[1], f'подпись чипа: {await chips_txt(pg)}')
+    # жанр
+    await pad(pg, X); check(await ev(pg, "bpSFilterN()") == 0 and await chips_txt(pg) == ['Установленные', 'Платформа ▾', 'Жанр ▾'], 'X на чипах сбросил все фильтры')
+    await pad(pg, A); await pad(pg, RIGHT); await pad(pg, RIGHT); check(await S(pg, 'chip') == 'genre', 'чип жанра'); await pad(pg, A)
+    gi = await ev(pg, "bp.search.fmenu.items.map(i=>i.label)")
+    check(gi == ['Экшен', 'Шутеры', 'Ролевые', 'Приключения', 'Стратегии', 'Головоломки', 'Ужасы', 'Без жанра'] or 'Шутеры' in gi, f'жанры: {gi}')
+    check(await ev(pg, "document.getElementById('bpFlist').classList.contains('cols2')"), 'жанры в 2 колонки')
+    await pad(pg, RIGHT); check(await ev(pg, "bp.search.fmenu.focus") == 1, '→ в списке: вторая колонка')
+    await pad(pg, A)   # Шутеры (установленные)
+    check(await S(pg, 'f.genres') == ['shooter'], 'выбран жанр')
+    check(sorted(await titles(pg)) == ['Counter-Strike 2', 'Fortnite'], f'установленные шутеры (AC35): {await titles(pg)}')
+    await pad(pg, START); check(await screen(pg) == 'search' and await ev(pg, "bp.search.fmenu") is None, 'Start в списке закрывает список, не открывает меню')
+    check('Жанр: Шутеры' in (await chips_txt(pg))[2], f'подпись: {await chips_txt(pg)}')
+    # «Без жанра»
+    await pad(pg, A); await ev(pg, "bp.search.fmenu.focus=bp.search.fmenu.items.length-1; bpSRenderFmenu()"); await pad(pg, A)
+    check(await S(pg, 'f.genres') == ['shooter', 'none'], 'без жанра добавлен'); check('Rayman Legends' in await titles(pg), 'Rayman без жанра в выдаче')
+    check('Жанр: 2' in (await chips_txt(pg))[2], 'подпись для двух жанров')
+    await pad(pg, B)
+    # фасет с запросом: счётчики платформ при «witcher» + установленные
+    await pad(pg, X); await pad(pg, B); await ev(pg, "bpInput('lb')"); await typ(pg, 'witcher')
+    await goto_key(pg, '1'); await pad(pg, UP); await pad(pg, A)  # установленные
+    await pad(pg, RIGHT); await pad(pg, A)
+    items = await ev(pg, "bp.search.fmenu.items.map(i=>[i.id,i.count])")
+    brute = await ev(pg, "Object.keys(PLATFORMS).filter(p=>state.games.some(g=>g.platform==p)).map(p=>[p,GLSearch.search(state.games,bp.search.q).map(r=>r.game).filter(g=>g.installed&&g.platform==p).length])")
+    check(items == brute, f'фасетные счётчики с запросом: {items} != {brute}')
+    await pad(pg, B)
+    await pg.close()
+    # нулевая выдача из-за фильтров (B11): «Ничего не найдено» + активные фильтры
+    pg = await sopen(b, errs)
+    await ev(pg, "bp.search.f={installed:true,platforms:['epic'],genres:['horror']}; bpSUpdate(true)")
+    t = await ev(pg, "document.getElementById('bpSGrid').textContent")
+    check('Ничего не найдено' in t and 'Фильтры: Установленные, Epic Games, Ужасы' in t and 'X' in t, f'пустая выдача с фильтрами: {t}')
+    await pg.close()
+    # данных жанров нет — чипа «Жанр» нет
+    pg = await sopen(b, errs, [mk(i, title=f'G{i}', installed=True) for i in range(1, 4)])
+    check(await chips_txt(pg) == ['Установленные', 'Платформа ▾'], f'без жанров: {await chips_txt(pg)}')
+    await pg.close()
+
+async def t_s_empty(b, errs):
+    pg = await sopen(b, errs)
+    await ev(pg, "bpInput('lb')"); await typ(pg, 'zzzq')
+    t = await ev(pg, "document.getElementById('bpSGrid').textContent")
+    check('Ничего не найдено' in t and 'раскладку' in t and 'Фильтры:' not in t, f'нет совпадений: {t}')
+    check(await count_txt(pg) == 'Найдено 0 из 12', f'счётчик: {await count_txt(pg)}')
+    check(await ev(pg, "document.getElementById('bpSInfo').textContent") == '', 'инфо скрыта')
+    check(await ev(pg, "document.querySelector('.bp-key[data-k=\"@done\"]').getAttribute('aria-disabled')") == 'true', '«Готово» недоступна')
+    await pad(pg, RT); check(await zone(pg) == 'keys', 'RT без результатов ничего не делает')
+    await goto_key(pg, '@done'); await pad(pg, A); check(await zone(pg) == 'keys', '«Готово» без результатов ничего не делает')
+    await key(pg, 'Enter'); check(await zone(pg) == 'keys', 'Enter без результатов')
+    await pad(pg, B); check(await text_of(pg) == '', 'B очистил')
+    await pg.close()
+    # недавние: не более 12
+    games = [mk(i, title=f'Игра {i:02d}', installed=True, launch=LAUNCH, lastPlayed=1000 + i) for i in range(1, 21)]
+    pg = await sopen(b, errs, games)
+    check(len(await titles(pg)) == 12 and (await titles(pg))[0] == 'Игра 20', f'до 12 недавних: {len(await titles(pg))}')
+    await pg.close()
+    # нет недавних
+    pg = await sopen(b, errs, [mk(i, title=f'G{i}') for i in range(1, 7)])
+    t = await ev(pg, "document.getElementById('bpSGrid').textContent")
+    check('Начните вводить название' in t and 'Всего игр: 6' in t, f'нет недавних: {t}')
+    check(await count_txt(pg) == '', 'счётчик скрыт')
+    await pg.close()
+    # пустая библиотека
+    pg = await sopen(b, errs, [])
+    check('Библиотека пока пуста' in await ev(pg, "document.getElementById('bpSGrid').textContent"), 'пустая библиотека')
+    await goto_key(pg, 'я'); await pad(pg, A); await pad(pg, RT)
+    check(await text_of(pg) == 'я' and await screen(pg) == 'search', 'пустая библиотека: ввод работает')
+    await pg.close()
+    # только фильтры, строка пуста: все подходящие игры, установленные выше
+    pg = await sopen(b, errs)
+    await ev(pg, "bp.search.f.platforms=['steam']; bpSUpdate(true)")
+    check(len(await titles(pg)) == 6 and await count_txt(pg) == 'Найдено 6 из 12', f'только фильтр: {await count_txt(pg)}')
+    check(await ev(pg, "bp.search.list.slice(0,4).every(g=>g.installed)"), 'установленные выше')
+    await pg.close()
+
+async def t_s_physical(b, errs):
+    pg = await new_page(b, lib_search(), errs); await pad(pg, START); await key(pg, 'Control+f')
+    check(await screen(pg) == 'search', 'открыт')
+    for ch in 'witcher': await pg.keyboard.press(ch); await pg.wait_for_timeout(20)
+    check(await text_of(pg) == 'witcher', f'печать: {await text_of(pg)}')
+    await key(pg, 'Backspace'); check(await text_of(pg) == 'witche', 'Backspace')
+    await key(pg, 'Control+Backspace'); check(await text_of(pg) == '', 'Ctrl+Backspace')
+    for ch in 'qem': await pg.keyboard.press(ch)
+    check(await text_of(pg) == 'qem' and await screen(pg) == 'search', 'Q/E/M — буквы, не LB/RB/Start')
+    await key(pg, 'Delete'); check(await text_of(pg) == '', 'Delete очищает')
+    # русская раскладка и регистр: e.key
+    await dkey(pg, 'В', 'KeyD', shiftKey=True); await dkey(pg, 'е', 'KeyT'); await dkey(pg, 'д', 'KeyL'); await dkey(pg, 'ь', 'KeyM')
+    check(await text_of(pg) == 'ведь', f'кириллица: {await text_of(pg)}')
+    await dkey(pg, 'м', 'KeyV'); await dkey(pg, 'а', 'KeyF'); await dkey(pg, 'к', 'KeyR')
+    check(await text_of(pg) == 'ведьмак' and 'Ведьмак 3: Дикая Охота' in await titles(pg), f'ведьмак: {await titles(pg)}')
+    await key(pg, 'Control+Backspace')
+    # недопустимые символы
+    await pg.keyboard.press('/'); await dkey(pg, '<', 'Comma', shiftKey=True); await dkey(pg, '!', 'Digit1')
+    check(await text_of(pg) == '' and await screen(pg) == 'search', 'недопустимые символы игнорируются')
+    # Enter: к результатам только когда они есть; на клавише A не срабатывает
+    await key(pg, 'Enter'); check(await zone(pg) == 'results' and await text_of(pg) == '', 'Enter при пустой строке: к недавним, символ не вводится')
+    await ev(pg, "bpSZone('keys')")
+    for ch in 'dota': await pg.keyboard.press(ch)
+    await key(pg, 'Enter'); check(await zone(pg) == 'results' and await text_of(pg) == 'dota', 'Enter -> результаты (символ не введён)')
+    # пробел в результатах = запуск
+    await ev(pg, "window.__ran.length=0"); await key(pg, ' '); await pg.wait_for_timeout(100)
+    check(await ev(pg, "window.__ran") == [{'key': 'steam:3', 'kind': 'launch'}] and await screen(pg) == 'search', f'пробел в результатах запускает: {await ev(pg, "window.__ran")}')
+    # Enter в результатах = A (экран игры)
+    await key(pg, 'Enter'); check(await screen(pg) == 'detail', 'Enter в результатах'); await key(pg, 'Escape'); check(await screen(pg) == 'search', 'Esc из экрана игры -> поиск')
+    # печать из результатов возвращает на клавиатуру
+    await pg.keyboard.press('x'); check(await zone(pg) == 'keys' and await text_of(pg) == 'dotax', 'печать из результатов -> keys')
+    await key(pg, 'Backspace'); await key(pg, 'Enter'); await key(pg, 'Backspace')
+    check(await zone(pg) == 'keys' and await text_of(pg) == 'dot', 'Backspace из результатов -> keys и стирает')
+    # пробел в зоне keys — пробел
+    await key(pg, ' '); check(await text_of(pg) == 'dot ', 'пробел в keys')
+    # Tab / Shift+Tab
+    await key(pg, 'Backspace'); await key(pg, 'Backspace'); await pg.keyboard.press('t')
+    await key(pg, 'Tab'); z1 = await zone(pg); await key(pg, 'Tab'); z2 = await zone(pg); await key(pg, 'Tab'); z3 = await zone(pg)
+    check([z1, z2, z3] == ['chips', 'results', 'keys'], f'Tab: {[z1, z2, z3]}')
+    await key(pg, 'Shift+Tab'); check(await zone(pg) == 'results', 'Shift+Tab')
+    # стрелки двигают по зонам
+    await key(pg, 'ArrowLeft'); check(await zone(pg) == 'keys', '← из результатов')
+    await key(pg, 'ArrowRight'); await key(pg, 'ArrowDown'); check(await focused_key(pg) is not None, 'стрелки по клавиатуре')
+    # Esc закрывает (из любой зоны), Esc в fmenu закрывает только список
+    await ev(pg, "bpSZone('chips'); bpSChipActivate('platform')")
+    check(await ev(pg, "!!bp.search.fmenu"), 'fmenu открыт'); await key(pg, 'Escape')
+    check(await screen(pg) == 'search' and await ev(pg, "bp.search.fmenu") is None, 'Esc в списке закрывает только список')
+    await key(pg, 'Escape'); check(await screen(pg) == 'library', 'Esc закрывает поиск')
+    await pg.close()
+    # максимум 60 символов
+    pg = await sopen(b, errs)
+    for _ in range(64): await pg.keyboard.press('a')
+    check(len(await text_of(pg)) == 60, f'макс. длина: {len(await text_of(pg))}')
+    check('Максимум 60' in await ev(pg, "document.getElementById('bpSCount').textContent"), 'сообщение о максимуме')
+    check(await ev(pg, "(v=>v.scrollLeft+v.clientWidth>=v.scrollWidth-1)(document.getElementById('bpSView'))"), 'виден конец строки')
+    await pg.close()
+    # автоповтор: стрелка и Backspace — да; буква — нет
+    pg = await sopen(b, errs)
+    await pg.evaluate("document.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',repeat:true,bubbles:true,cancelable:true}))")
+    check(await focused_key(pg) == 'ц', 'автоповтор стрелки')
+    for ch in 'abc': await pg.keyboard.press(ch)
+    await pg.evaluate("document.dispatchEvent(new KeyboardEvent('keydown',{key:'z',repeat:true,bubbles:true,cancelable:true}))")
+    check(await text_of(pg) == 'abc', 'автоповтор буквы игнорируется')
+    await pg.evaluate("document.dispatchEvent(new KeyboardEvent('keydown',{key:'Backspace',repeat:true,bubbles:true,cancelable:true}))")
+    check(await text_of(pg) == 'ab', 'автоповтор Backspace')
+    await pg.evaluate("document.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',repeat:true,bubbles:true,cancelable:true}))")
+    check(await zone(pg) == 'keys', 'Enter с repeat')
+    await key(pg, 'Control+e'); await key(pg, 'Alt+m'); check(await screen(pg) == 'search' and await text_of(pg) == 'ab', 'Ctrl/Alt + буква не печатают')
+    await key(pg, 'F11'); check(not await active(pg), 'F11 выходит из Big Picture и из поиска'); check(not await ev(pg, "bp.search.open"), 'поиск сброшен')
+    await pg.close()
+
+async def t_s_close(b, errs):
+    pg = await new_page(b, lib_search(), errs); await pad(pg, START)
+    await ev(pg, "bp.tab=1; bpRender(); bp.focus=3; bpUpdateFocus(false)")
+    key0 = await ev(pg, "keyOf(bp.list[bp.focus])")
+    await pad(pg, Y); await ev(pg, "bpInput('lb')"); await typ(pg, 'dota')
+    await ev(pg, "bp.search.f.installed=true; bpSUpdate(true)")
+    await pad(pg, RT); await pad(pg, B)   # из результатов B закрывает сразу
+    check(await screen(pg) == 'library' and await tabname(pg) == 'Установленные' and await ev(pg, "keyOf(bp.list[bp.focus])") == key0, 'возврат на вкладку и игру')
+    check(await ev(pg, "bp.search.q") == '' and await ev(pg, "bpSFilterN()") == 0 and not await ev(pg, "bp.search.open"), 'строка и фильтры сброшены')
+    await pad(pg, Y); check(await text_of(pg) == '' and await zone(pg) == 'keys' and await S(pg, 'lang') == 'en', 'повторное открытие: пусто, раскладка EN запомнена')
+    check(await chips_txt(pg) == ['Установленные', 'Платформа ▾', 'Жанр ▾'], 'фильтры сброшены')
+    # Esc из чипов
+    await goto_key(pg, '1'); await pad(pg, UP); await key(pg, 'Escape'); check(await screen(pg) == 'library', 'Esc из чипов')
+    # B из чипов -> клавиатура, не закрывает
+    await pad(pg, Y); await goto_key(pg, '1'); await pad(pg, UP); await pad(pg, B)
+    check(await screen(pg) == 'search' and await zone(pg) == 'keys', 'B из чипов -> клавиатура')
+    # меню поверх поиска
+    await typ(pg, 'ho'); await pad(pg, START); check(await screen(pg) == 'menu', 'меню из поиска')
+    check(await ev(pg, "!document.getElementById('bpSearch').classList.contains('hidden')"), 'поиск виден под меню')
+    await pad(pg, B); check(await screen(pg) == 'search' and await text_of(pg) == 'ho', 'после меню вернулись в поиск со строкой')
+    await pad(pg, START); await pad(pg, DOWN); await pad(pg, A)    # «Обычный режим»
+    check(not await active(pg) and not await ev(pg, "bp.search.open"), 'выход в обычный режим закрыл поиск')
+    await pad(pg, START)
+    check(await screen(pg) == 'library' and await ev(pg, "document.getElementById('bpSearch').classList.contains('hidden')") and await ev(pg, "!document.getElementById('bpGrid').classList.contains('hidden')"), 'повторный вход: чистая библиотека')
+    check(await ev(pg, "document.getElementById('bp').classList.contains('search-on')") is False, 'search-on снят')
+    await pg.close()
+
+async def t_s_refresh(b, errs):
+    games = [dict(g) for g in lib_search()]
+    for g in games: g.pop('genres', None)
+    pg = await sopen(b, errs, games)
+    check(await chips_txt(pg) == ['Установленные', 'Платформа ▾'], 'нет жанров — нет чипа')
+    await ev(pg, "bpInput('lb')"); await typ(pg, 'witcher'); await pad(pg, RT); await pad(pg, RIGHT)
+    key1 = await ev(pg, "keyOf(bp.search.list[bp.search.resFocus])")
+    # пришли жанры
+    await ev(pg, "state.games.forEach(g=>{ if(g.title.includes('Witcher')) g.genres=['rpg']; }); window.bpRefreshSearch()")
+    check(await chips_txt(pg) == ['Установленные', 'Платформа ▾', 'Жанр ▾'], f'чип «Жанр» появился: {await chips_txt(pg)}')
+    check(await ev(pg, "keyOf(bp.search.list[bp.search.resFocus])") == key1 and await zone(pg) == 'results', 'фокус результата сохранён по игре')
+    # библиотека обновилась (скан): новая игра, фокус остаётся
+    await ev(pg, "applyLibrary({games:[{platform:'steam',id:'new',title:'Witcher Zero',installed:true,owned:true,launch:{type:'url',url:'x'}},...state.games],notes:[],scannedAt:2})")
+    check(await screen(pg) == 'search' and await ev(pg, "keyOf(bp.search.list[bp.search.resFocus])") == key1, 'после applyLibrary фокус по игре')
+    check('Witcher Zero' in await titles(pg), 'новая игра в выдаче')
+    # открытый fmenu обновляет счётчики
+    await ev(pg, "bpSZone('chips'); bpSFmenuOpen('genre')")
+    before = await ev(pg, "bp.search.fmenu.items.find(i=>i.id=='rpg').count")
+    await ev(pg, "state.games.find(g=>g.title=='Witcher Zero').genres=['rpg']; window.bpRefreshSearch()")
+    check(await ev(pg, "bp.search.fmenu.items.find(i=>i.id=='rpg').count") == before + 1, 'счётчики в списке обновились')
+    # вне поиска вызов безопасен
+    await key(pg, 'Escape'); await key(pg, 'Escape'); await ev(pg, "window.bpRefreshSearch()")
+    await pg.close()
+
+async def t_s_pad_focus(b, errs):
+    # AC38: кнопка зажата при потере фокуса окна — не вводит символ
+    pg = await sopen(b, errs)
+    await ev(pg, "window.__focus=false"); await pg.wait_for_timeout(80)
+    await ev(pg, "window.__pad.buttons[0].pressed=true"); await pg.wait_for_timeout(80)
+    await ev(pg, "window.__focus=true"); await pg.wait_for_timeout(700)
+    check(await text_of(pg) == '', f'зажатая при возврате фокуса A ввела символ: {await text_of(pg)!r}')
+    await ev(pg, "window.__pad.buttons[0].pressed=false"); await pg.wait_for_timeout(80)
+    await pad(pg, A); check(await text_of(pg) == 'й', 'после отпускания A работает')
+    # автоповтор стирания X
+    await ev(pg, "bpInput('lb')")
+    for ch in 'abcdefgh': await goto_key(pg, ch); await ev(pg, "bpInput('a')")
+    n0 = len(await text_of(pg))
+    await ev(pg, "window.__pad.buttons[2].pressed=true"); await pg.wait_for_timeout(1000); await ev(pg, "window.__pad.buttons[2].pressed=false"); await pg.wait_for_timeout(80)
+    n1 = len(await text_of(pg)); check(n0 - n1 >= 3, f'автоповтор ⌫: {n0}->{n1}')
+    await pg.close()
+    # AC36: геймпад отключился — экран работает с клавиатурой и мышью
+    pg = await sopen(b, errs)
+    check('Клавиатура: печатайте' not in await hints(pg), 'с геймпадом строки про клавиатуру нет')
+    await ev(pg, "navigator.getGamepads=()=>[null,null,null,null]; window.dispatchEvent(new Event('gamepaddisconnected'))"); await pg.wait_for_timeout(100)
+    check('Клавиатура: печатайте' in await hints(pg), f'без геймпада нет подсказки для клавиатуры: {await hints(pg)}')
+    await pg.keyboard.press('d'); await pg.keyboard.press('o'); check(await text_of(pg) == 'do', 'печать без геймпада')
+    await pg.click('.bp-key[data-k="t"]') if await S(pg, 'lang') == 'en' else await pg.click('.bp-key[data-k="е"]')
+    check(len(await text_of(pg)) == 3, 'мышь без геймпада')
+    await pg.close()
+
+async def t_s_safe(b, errs):
+    games = [mk(1, title='<img src=x onerror=window.__xss=1>"\'&', installed=True, launch=LAUNCH, genres=['other']),
+             mk(2, title='Normal', installed=True, launch=LAUNCH, genres=['other'], cover='https://invalid.invalid/c.jpg')]
+    pg = await sopen(b, errs, games); await ev(pg, "bpInput('lb')")
+    await typ(pg, 'img'); check(await titles(pg) and 'img' in (await titles(pg))[0], f'найдено: {await titles(pg)}')
+    await pad(pg, RT)
+    info = await ev(pg, "document.getElementById('bpSInfo').innerHTML")
+    check('<img' not in info.replace('&lt;img', ''), f'название не экранировано: {info}')
+    check(await ev(pg, "document.querySelectorAll('#bpSInfo img, #bpSGrid .ph img').length") == 0, 'в DOM нет внедрённых img')
+    check(await ev(pg, "window.__xss") is None, 'XSS через название')
+    await dkey(pg, '<', 'Comma', shiftKey=True); await dkey(pg, '"', 'Quote', shiftKey=True)
+    check('<' not in await text_of(pg), 'спецсимволы не вводятся')
+    await pg.close()
+
+async def t_s_mouse(b, errs):
+    pg = await sopen(b, errs)
+    await pg.click('.bp-key[data-k="д"]'); await pg.click('.bp-key[data-k="о"]'); await pg.click('.bp-key[data-k="т"]')
+    check(await text_of(pg) == 'дот', f'клик по клавишам: {await text_of(pg)}')
+    await pg.click('.bp-key[data-k="@bksp"]'); check(await text_of(pg) == 'до', '⌫ мышью')
+    await pg.click('.bp-key[data-k="@lang"]'); check(await S(pg, 'lang') == 'en', 'язык мышью')
+    await pg.click('#bpSClear'); check(await text_of(pg) == '', '✕ в строке очищает')
+    await pg.click('.bp-key[data-k="d"]'); await pg.click('.bp-key[data-k="o"]'); await pg.click('.bp-key[data-k="t"]'); await pg.click('.bp-key[data-k="@space"]')
+    await pg.click('.bp-chip[data-f=installed]'); check(await S(pg, 'f.installed') is True, 'чип мышью')
+    await pg.click('.bp-chip[data-f=platform]'); check(await ev(pg, "!!bp.search.fmenu"), 'список мышью')
+    await pg.click('.bp-fitem >> nth=0'); check(await S(pg, 'f.platforms') == ['steam'], 'пункт мышью')
+    await pg.click('#bpFmenu', position={'x': 10, 'y': 10}); check(await ev(pg, "bp.search.fmenu") is None, 'клик по затемнению закрывает')
+    await pg.click('.bp-chip[data-f=reset]'); check(await ev(pg, "bpSFilterN()") == 0, 'сброс мышью')
+    await pg.click('#bpSGrid .bp-card >> nth=0'); check(await screen(pg) == 'detail', 'клик по карточке открывает экран игры')
+    await pg.keyboard.press('Escape'); check(await screen(pg) == 'search', 'Esc -> поиск')
+    check(await ev(pg, "document.activeElement===document.body || document.activeElement.tagName!=='BUTTON'"), 'DOM-фокус не остался на кнопках')
+    await pg.click('#bpExitBtn'); check(not await active(pg), '✕ выход из Big Picture')
+    await pg.close()
+
+async def t_s_layout(b, errs):
+    for vp in ((1920, 1080), (1280, 720)):
+        pg = await sopen(b, errs, vp=vp); await ev(pg, "bpInput('lb')"); await typ(pg, 'wit')
+        r = await ev(pg, """(()=>{const q=s=>document.querySelector(s).getBoundingClientRect();
+          const k=q('#bpKb .bp-key:not(.service)'), kb=q('#bpKb'), h=q('#bpHints'), g=q('#bpSGrid'), l=q('.bp-s-left'), inp=q('#bpSInput');
+          return {kw:k.width,kh:k.height,kbBottom:kb.bottom,hTop:h.top,gridW:g.width,gridBottom:g.bottom,leftRight:l.right,vw:innerWidth,inpH:inp.height,
+                  fs:parseFloat(getComputedStyle(document.querySelector('#bpKb .bp-key')).fontSize),
+                  sw:document.documentElement.scrollWidth, sh:document.documentElement.scrollHeight, ih:innerHeight}})()""")
+        check(r['kh'] >= 48 and r['kw'] >= 44, f'{vp}: клавиша мала {r["kw"]:.0f}x{r["kh"]:.0f}')
+        check(r['fs'] >= 24, f'{vp}: шрифт клавиш {r["fs"]}')
+        check(r['kbBottom'] <= r['hTop'] + 1, f'{vp}: клавиатура перекрыта подсказками {r}')
+        check(r['sw'] <= r['vw'] and r['sh'] <= r['ih'], f'{vp}: переполнение страницы {r}')
+        check(r['gridW'] >= 450, f'{vp}: узкая колонка результатов {r["gridW"]}')
+        if vp[0] == 1920: check(r['kh'] >= 58 and r['kw'] >= 60, f'1080p: размер клавиши {r["kw"]:.0f}x{r["kh"]:.0f}')
+        # минимальные размеры текста: подсказки, чипы
+        fs = await ev(pg, "[...document.querySelectorAll('#bpSChips .bp-chip,#bpHints .bp-hint')].map(e=>parseFloat(getComputedStyle(e).fontSize))")
+        check(min(fs) >= 18, f'{vp}: мелкий шрифт {min(fs)}')
+        await pg.screenshot(path=f'/tmp/bp_search_{vp[0]}.png')
+        await pad(pg, RT)
+        await pg.screenshot(path=f'/tmp/bp_search_{vp[0]}_res.png')
+        await pg.close()
+
+async def t_s_a11y(b, errs):
+    pg = await sopen(b, errs)
+    check(await ev(pg, "(e=>[e.getAttribute('role'),e.getAttribute('aria-readonly'),e.getAttribute('aria-label')])(document.getElementById('bpSInput'))") == ['searchbox', 'true', 'Строка поиска'], 'строка ввода')
+    check(await ev(pg, "document.querySelector('.bp-key[data-k=\"й\"]').getAttribute('aria-label')") == 'Буква й', 'aria-label клавиши')
+    check(await ev(pg, "[...document.querySelectorAll('#bpKb .bp-key.service')].every(k=>k.getAttribute('aria-label').length>3)"), 'служебные клавиши с полными подписями')
+    check(await ev(pg, "document.getElementById('bpSLive').getAttribute('aria-live')") == 'polite', 'live-region')
+    await ev(pg, "bpInput('lb')"); await typ(pg, 'wit'); await pg.wait_for_timeout(500)
+    check('Найдено' in await ev(pg, "document.getElementById('bpSLive').textContent"), 'live-region обновился')
+    await pg.close()
+    pg = await sopen(b, errs); await pg.emulate_media(reduced_motion='reduce')
+    check(await ev(pg, "getComputedStyle(document.querySelector('.bp-s-caret')).animationName") == 'none', 'курсор не мигает при reduced motion')
+    check(await ev(pg, "getComputedStyle(document.querySelector('.bp-key.focused')).transform") == 'none', 'нет масштаба при reduced motion')
+    await pg.close()
+
 TESTS = [
  ('1', 'Вход: кнопка / Start / Guide / F11 + setFullScreen(true)', t_enter),
  ('2', 'Навигация, автоповтор, LT/RT, PageUp/PageDown', t_nav),
@@ -480,13 +991,29 @@ TESTS = [
  ('20', 'После пересканирования вкладка и фокус восстанавливаются', t_rescan_restore),
  ('21', 'Кнопка «Запустить напрямую (exe)» только при URL-запуске и запасном exe', t_exe_fallback),
  ('22', 'Меню: пункт «Обновить до X» при готовом обновлении', t_menu_update),
+ ('23', 'Поиск: Y/Ctrl+F/«/» открывают (AC25, AC33), закрытие B', t_s_open),
+ ('24', 'Поиск: ввод геймпадом A/X/Y/B, выдача на каждый символ (AC26, AC28)', t_s_type_pad),
+ ('25', 'Поиск: раскладки RU/EN, запоминание (AC27)', t_s_lang),
+ ('26', 'Поиск: клавиатура <-> результаты, A/X/B, запуск, вся библиотека (AC29-AC34, AC37)', t_s_results_nav),
+ ('27', 'Поиск: чипы и списки платформы/жанра, фасетные счётчики (AC35)', t_s_filters),
+ ('28', 'Поиск: пустые состояния, недавние, пустая библиотека (B11)', t_s_empty),
+ ('29', 'Поиск: физическая клавиатура (AC32)', t_s_physical),
+ ('30', 'Поиск: закрытие сбрасывает строку и фильтры, возврат, меню поверх', t_s_close),
+ ('31', 'Поиск: bpRefreshSearch и обновление библиотеки', t_s_refresh),
+ ('32', 'Поиск: фокус окна и геймпад (AC36, AC38), автоповтор ⌫', t_s_pad_focus),
+ ('33', 'Поиск: данные игр экранируются, спецсимволы не вводятся', t_s_safe),
+ ('34', 'Поиск: мышь', t_s_mouse),
+ ('35', 'Поиск: размеры 1080p/720p, перекрытия, шрифты', t_s_layout),
+ ('36', 'Поиск: aria и reduced motion', t_s_a11y),
 ]
 
 async def main():
     fails = 0
     async with async_playwright() as p:
         b = await p.chromium.launch(executable_path=CHROME, args=['--no-sandbox'])
+        only = set(filter(None, os.environ.get('ONLY', '').split(',')))
         for tid, name, fn in TESTS:
+            if only and tid not in only: continue
             errs = []
             try:
                 await fn(b, errs)

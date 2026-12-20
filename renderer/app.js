@@ -15,20 +15,54 @@ const pinfo = (p) => PLATFORMS[p] || { name: p, short: p.toUpperCase() };
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 
+const FILTER_STATUSES = ['all', 'installed', 'notinstalled'];
+const STATUS_LABEL = { installed: 'Установленные', notinstalled: 'Не установленные' };
+function loadFilters() {
+  const f = { status: 'all', platforms: [], genres: [], features: [] };
+  try {
+    const s = JSON.parse(localStorage.getItem('filters') || 'null');
+    if (s && typeof s === 'object') {
+      if (FILTER_STATUSES.includes(s.status)) f.status = s.status;
+      for (const k of ['platforms', 'genres', 'features']) {
+        if (Array.isArray(s[k])) f[k] = [...new Set(s[k].filter((x) => typeof x === 'string' && x.length <= 40))].slice(0, 40);
+      }
+    } else {
+      const old = localStorage.getItem('platform'); // миграция со старого одиночного выбора
+      if (old && /^[\w-]{1,40}$/.test(old)) f.platforms = [old];
+    }
+  } catch { /* повреждённое значение — фильтры по умолчанию */ }
+  return f;
+}
+const saveFilters = () => { try { localStorage.setItem('filters', JSON.stringify(state.filters)); } catch { /* ignore */ } };
+
 const state = {
   games: [],
+  gver: 0, // растёт при обновлении жанров на месте (сбрасывает кеш статистики)
   notes: [],
   scannedAt: null,
   settings: {},
-  status: 'all',
-  platform: null,
+  filters: loadFilters(),
   query: '',
+  qSort: null, // сортировка, выбранная вручную при непустом запросе; null = «По релевантности»
+  fbExpanded: false,
   sort: localStorage.getItem('sort') || 'title',
   view: localStorage.getItem('view') || 'grid',
   dismissed: new Set(JSON.parse(localStorage.getItem('dismissedNotes') || '[]')),
 };
 const recent = JSON.parse(localStorage.getItem('recent') || '{}');
 const keyOf = (g) => `${g.platform}:${g.id}`;
+const plural = (n, one, few, many) => {
+  const a = Math.abs(n) % 100; const b = a % 10;
+  return a > 10 && a < 20 ? many : b === 1 ? one : b >= 2 && b <= 4 ? few : many;
+};
+
+// Канонические жанры/признаки: подписи приходят из main (getGenresState), это запасной список в том же порядке.
+const CANON_FALLBACK = [['action', 'Экшен'], ['shooter', 'Шутеры'], ['rpg', 'Ролевые'], ['adventure', 'Приключения'], ['strategy', 'Стратегии'], ['simulation', 'Симуляторы'],
+  ['racing', 'Гонки'], ['sports', 'Спорт'], ['platformer', 'Платформеры'], ['puzzle', 'Головоломки'], ['fighting', 'Файтинги'], ['horror', 'Ужасы'],
+  ['casual', 'Казуальные'], ['indie', 'Инди'], ['mmo', 'Онлайн (MMO)'], ['other', 'Другое']].map(([id, label]) => ({ id, label }));
+const FEATURES_FALLBACK = [{ id: 'single', label: 'Одиночная' }, { id: 'coop', label: 'Кооператив' }, { id: 'multi', label: 'Мультиплеер' }, { id: 'controller', label: 'Геймпад' }];
+const GENRE_TITLES = { rpg: 'Ролевые игры (RPG)' };
+const genreState = { api: false, enabled: true, canon: CANON_FALLBACK, features: FEATURES_FALLBACK, progress: { state: 'idle', done: 0, total: 0 }, cache: { count: 0, bytes: 0 }, doneUntil: 0, busy: false };
 
 function fmtSize(b) {
   if (!b) return null;
@@ -63,40 +97,99 @@ document.addEventListener('error', (e) => {
   else img.remove();
 }, true);
 
-function filtered() {
-  const q = state.query.trim().toLowerCase();
-  let list = state.games.filter((g) =>
-    (state.status === 'all' || (state.status === 'installed') === !!g.installed) &&
-    (!state.platform || g.platform === state.platform) &&
-    (!q || g.title.toLowerCase().includes(q)));
-  const by = {
-    title: (a, b) => a.title.localeCompare(b.title, 'ru'),
-    platform: (a, b) => a.platform.localeCompare(b.platform) || a.title.localeCompare(b.title, 'ru'),
-    size: (a, b) => (b.size || 0) - (a.size || 0),
-    playtime: (a, b) => (b.playtime || 0) - (a.playtime || 0),
-    recent: (a, b) => Math.max(recent[keyOf(b)] || 0, b.lastPlayed || 0) - Math.max(recent[keyOf(a)] || 0, a.lastPlayed || 0),
-  };
-  return list.sort(by[state.sort] || by.title);
+// ---------- Фильтрация, поиск, сортировка ----------
+const recentOf = (g) => Math.max(recent[keyOf(g)] || 0, g.lastPlayed || 0);
+// Тайбрейк внутри одного ранга: установленные, затем недавно запущенные.
+const tiebreak = (a, b) => ((b.installed ? 1 : 0) - (a.installed ? 1 : 0)) || (recentOf(b) - recentOf(a));
+const SORTS = {
+  title: (a, b) => a.title.localeCompare(b.title, 'ru'),
+  platform: (a, b) => a.platform.localeCompare(b.platform) || a.title.localeCompare(b.title, 'ru'),
+  size: (a, b) => (b.size || 0) - (a.size || 0),
+  playtime: (a, b) => (b.playtime || 0) - (a.playtime || 0),
+  recent: (a, b) => recentOf(b) - recentOf(a),
+};
+const hasQuery = () => state.query.trim() !== '';
+const effectiveSort = () => (hasQuery() ? (state.qSort || 'relevance') : state.sort);
+const activeCount = () => {
+  const f = state.filters;
+  return f.platforms.length + f.genres.length + f.features.length + (f.status !== 'all' ? 1 : 0) + (hasQuery() ? 1 : 0);
+};
+
+// Статистика по всей библиотеке (для показа чипов и платформ); пересчитывается при смене игр/жанров.
+let statsMemo = null;
+function libStats() {
+  if (statsMemo && statsMemo.games === state.games && statsMemo.gver === state.gver) return statsMemo;
+  const st = { games: state.games, gver: state.gver, platform: {}, genre: {}, feature: {}, hasGenreData: false, hasFeatures: false };
+  for (const g of state.games) {
+    st.platform[g.platform] = (st.platform[g.platform] || 0) + 1;
+    const gg = Array.isArray(g.genres) ? g.genres : [];
+    if (gg.length) st.hasGenreData = true; else st.genre.none = (st.genre.none || 0) + 1;
+    for (const x of gg) st.genre[x] = (st.genre[x] || 0) + 1;
+    const ff = Array.isArray(g.features) ? g.features : [];
+    if (ff.length) st.hasFeatures = true;
+    for (const x of ff) st.feature[x] = (st.feature[x] || 0) + 1;
+  }
+  statsMemo = st;
+  return st;
 }
 
-function renderSidebar() {
-  const g = state.games;
-  $('#cAll').textContent = g.length;
-  $('#cInstalled').textContent = g.filter((x) => x.installed).length;
-  $('#cNot').textContent = g.filter((x) => !x.installed).length;
-  document.querySelectorAll('#statusFilters .nav-item').forEach((b) => b.classList.toggle('active', b.dataset.status === state.status));
-
-  const counts = {};
-  for (const x of g) {
-    const c = (counts[x.platform] = counts[x.platform] || { all: 0, inst: 0 });
-    c.all++;
-    if (x.installed) c.inst++;
+// Результат + фасетные счётчики: сколько игр останется при добавлении значения (своя группа не учитывается).
+function compute() {
+  const f = state.filters;
+  const q = state.query.trim();
+  let base = state.games;
+  let ranges = null;
+  if (q) {
+    const hits = GLSearch.search(state.games, q, { tiebreak });
+    base = hits.map((h) => h.game);
+    ranges = new Map(hits.map((h) => [h.game, h.ranges]));
   }
-  const order = Object.keys(PLATFORMS).filter((p) => counts[p]).concat(Object.keys(counts).filter((p) => !PLATFORMS[p]));
+  const pl = f.platforms.length ? new Set(f.platforms) : null;
+  const fg = f.genres.length ? new Set(f.genres) : null;
+  const facets = { status: { all: 0, installed: 0, notinstalled: 0 }, platform: {}, genre: {}, feature: {} };
+  const list = [];
+  for (const g of base) {
+    const inst = !!g.installed;
+    const gg = Array.isArray(g.genres) ? g.genres : [];
+    const ff = Array.isArray(g.features) ? g.features : [];
+    const okS = f.status === 'all' || (f.status === 'installed') === inst;
+    const okP = !pl || pl.has(g.platform);
+    const okG = !fg || (gg.length ? gg.some((x) => fg.has(x)) : fg.has('none'));
+    const okF = !f.features.length || f.features.every((x) => ff.includes(x));
+    if (okP && okG && okF) { facets.status.all++; facets.status[inst ? 'installed' : 'notinstalled']++; }
+    if (okS && okG && okF) facets.platform[g.platform] = (facets.platform[g.platform] || 0) + 1;
+    if (okS && okP && okF) {
+      if (!gg.length) facets.genre.none = (facets.genre.none || 0) + 1;
+      for (const x of gg) facets.genre[x] = (facets.genre[x] || 0) + 1;
+    }
+    if (okS && okP && okG) for (const x of ff) facets.feature[x] = (facets.feature[x] || 0) + 1;
+    if (okS && okP && okG && okF) list.push(g);
+  }
+  const eff = effectiveSort();
+  if (eff !== 'relevance') list.sort(SORTS[eff] || SORTS.title);
+  return { list, facets, ranges, q };
+}
+
+
+// ---------- Отрисовка ----------
+function renderSidebar(c) {
+  const fs = c.facets.status;
+  $('#cAll').textContent = fs.all;
+  $('#cInstalled').textContent = fs.installed;
+  $('#cNot').textContent = fs.notinstalled;
+  document.querySelectorAll('#statusFilters .nav-item').forEach((b) => {
+    const on = b.dataset.status === state.filters.status;
+    b.classList.toggle('active', on);
+    b.dataset.fk = `status:${b.dataset.status}`;
+  });
+  const lib = libStats();
+  const order = Object.keys(PLATFORMS).filter((p) => lib.platform[p]).concat(Object.keys(lib.platform).filter((p) => !PLATFORMS[p]));
+  const sel = new Set(state.filters.platforms);
   $('#platformFilters').innerHTML = order.map((p) =>
-    `<button class="nav-item${state.platform === p ? ' active' : ''}" data-platform="${esc(p)}">
+    `<button class="nav-item check-item${sel.has(p) ? ' active' : ''}" role="checkbox" aria-checked="${sel.has(p)}" data-platform="${esc(p)}" data-fk="platform:${esc(p)}">
+       <span class="box" aria-hidden="true"></span>
        <span class="dot" style="--c: var(--${esc(p)}, #999)"></span>${esc(pinfo(p).name)}
-       <span class="count" title="установлено / всего">${counts[p].inst} / ${counts[p].all}</span>
+       <span class="count">${c.facets.platform[p] || 0}</span>
      </button>`).join('') || '<div class="scan-info">Пока ничего не найдено</div>';
   $('#scanInfo').textContent = state.scannedAt ? `Обновлено ${new Date(state.scannedAt).toLocaleString('ru-RU')}` : '';
 }
@@ -108,37 +201,296 @@ function renderNotes() {
     .join('');
 }
 
-function renderGrid() {
-  const list = filtered();
-  const grid = $('#grid');
-  grid.className = `grid${state.view === 'list' ? ' list' : ''}`;
-  $('#viewGrid').classList.toggle('active', state.view === 'grid');
-  $('#viewList').classList.toggle('active', state.view === 'list');
-  grid.innerHTML = list.map((g, i) => {
-    const p = pinfo(g.platform);
-    const sub = [p.name, g.installed ? 'установлена' : 'не установлена', fmtSize(g.size), fmtTime(g.playtime)].filter(Boolean).join(' · ');
-    return `<div class="card${g.installed ? '' : ' not-installed'}" data-i="${i}" style="--c: var(--${esc(g.platform)}, #999)">
+function chipHtml(group, id, label, n, on, cls = '') {
+  const zero = n === 0 && !on;
+  const full = group === 'genre' && GENRE_TITLES[id] ? GENRE_TITLES[id] : '';
+  const title = zero ? 'Нет игр при текущих фильтрах' : full;
+  const aria = `${full || label}, ${n} ${plural(n, 'игра', 'игры', 'игр')}, фильтр ${on ? 'включён' : 'выключен'}`;
+  return `<button type="button" class="chip${zero ? ' zero' : ''}${cls}" data-group="${group}" data-id="${esc(id)}" data-fk="${group}:${esc(id)}" aria-pressed="${on}" aria-label="${esc(aria)}"${title ? ` title="${esc(title)}"` : ''}><span class="chip-l">${esc(label)}</span> <span class="chip-n">${n}</span></button>`;
+}
+
+function renderFilterbar(c) {
+  const bar = $('#filterBar');
+  const lib = libStats();
+  const f = state.filters;
+  const loading = genreState.progress.state === 'running';
+  if (!lib.hasGenreData && !f.genres.length && !f.features.length) {
+    // Жанров нет совсем: при идущей загрузке — одна строка, иначе панель скрыта целиком (AC22).
+    if (loading && genreState.api && state.games.length) {
+      bar.classList.remove('hidden');
+      bar.innerHTML = `<div class="fb-loading"><span class="spinner"></span>Жанры загружаются: ${genreState.progress.done} из ${genreState.progress.total}. Фильтры появятся, как только будут данные.</div>`;
+    } else { bar.classList.add('hidden'); bar.innerHTML = ''; }
+    return;
+  }
+  const selG = new Set(f.genres);
+  const gChips = [];
+  for (const g of genreState.canon) {
+    if ((lib.genre[g.id] || 0) > 0 || selG.has(g.id)) gChips.push(chipHtml('genre', g.id, g.label, c.facets.genre[g.id] || 0, selG.has(g.id)));
+  }
+  if (lib.hasGenreData && ((lib.genre.none || 0) > 0 || selG.has('none'))) gChips.push(chipHtml('genre', 'none', 'Без жанра', c.facets.genre.none || 0, selG.has('none'), ' none'));
+  const selF = new Set(f.features);
+  const fChips = [];
+  for (const g of genreState.features) {
+    if ((lib.feature[g.id] || 0) > 0 || selF.has(g.id)) fChips.push(chipHtml('feature', g.id, g.label, c.facets.feature[g.id] || 0, selF.has(g.id)));
+  }
+  let html = '';
+  if (gChips.length) {
+    html += `<div class="fb-group" data-group="genres" role="group" aria-labelledby="fbLabelG"><span class="fb-label" id="fbLabelG">Жанры</span>
+      <div class="fb-chips collapsed">${gChips.join('')}${loading ? '<span class="fb-more-loading">ещё загружаются…</span>' : ''}</div>
+      <button type="button" class="chip chip-more hidden" data-fk="more" aria-expanded="false"></button></div>`;
+  }
+  if (fChips.length) {
+    html += `<div class="fb-group" data-group="features" role="group" aria-labelledby="fbLabelF"><span class="fb-label" id="fbLabelF" title="Выбранные режимы действуют вместе (И)">Режим</span>
+      <div class="fb-chips">${fChips.join('')}</div></div>`;
+  }
+  bar.classList.toggle('hidden', !html);
+  bar.innerHTML = html;
+  fitGenreChips();
+}
+
+// Сворачивание жанров в 2 строки (1 при малой высоте окна): скрытое уходит за «Ещё +N».
+function fitGenreChips() {
+  const box = document.querySelector('#filterBar [data-group="genres"] .fb-chips');
+  if (!box) return;
+  const more = document.querySelector('#filterBar .chip-more');
+  const chips = [...box.querySelectorAll('.chip')];
+  box.classList.add('collapsed');
+  const H = box.clientHeight;
+  const hiddenChips = chips.filter((ch) => ch.offsetTop + ch.offsetHeight > H + 1);
+  if (hiddenChips.some((ch) => ch.getAttribute('aria-pressed') === 'true') && !state.fbExpanded) state.fbExpanded = true;
+  if (state.fbExpanded) box.classList.remove('collapsed');
+  else hiddenChips.forEach((ch) => { ch.tabIndex = -1; });
+  more.classList.toggle('hidden', !hiddenChips.length);
+  more.setAttribute('aria-expanded', String(state.fbExpanded));
+  more.textContent = state.fbExpanded ? 'Свернуть ▴' : `Ещё +${hiddenChips.length} ▾`;
+}
+
+// Счётчик для скринридера обновляем не чаще раза в 400 мс.
+const live = { t: 0, pending: null, last: 0 };
+function announce(text) {
+  const el = $('#resultLive');
+  const now = Date.now();
+  if (now - live.last >= 400) { el.textContent = text; live.last = now; live.pending = null; return; }
+  live.pending = text;
+  if (!live.t) live.t = setTimeout(() => { live.t = 0; if (live.pending != null) { el.textContent = live.pending; live.last = Date.now(); live.pending = null; } }, 400);
+}
+
+function renderResultbar(c) {
+  const n = activeCount();
+  const active = n > 0;
+  $('#resultBar').classList.toggle('idle', !active);
+  const total = state.games.length;
+  $('#resultCount').innerHTML = active ? `Найдено: <b>${c.list.length}</b> из ${total}` : '';
+  if (active) announce(`Найдено: ${c.list.length} из ${total}`);
+  const first = c.list[0];
+  const enter = $('#resultEnter');
+  if (c.q && first) enter.textContent = `↵ ${first.installed && first.launch ? 'запустить' : 'открыть'}: ${first.title}`;
+  else enter.textContent = '';
+  const rb = $('#btnResetFilters');
+  rb.classList.toggle('hidden', !n);
+  rb.textContent = `Сбросить (${n})`;
+}
+
+function nameHtml(title, ranges) {
+  if (!ranges || !ranges.length) return esc(title);
+  const rs = ranges.map((r) => [Math.max(0, r[0] | 0), Math.min(title.length, r[1] | 0)]).filter((r) => r[1] > r[0]).sort((a, b) => a[0] - b[0]);
+  let out = ''; let pos = 0;
+  for (const [a, b] of rs) {
+    if (b <= pos) continue;
+    const s = Math.max(a, pos);
+    out += `${esc(title.slice(pos, s))}<mark class="hl">${esc(title.slice(s, b))}</mark>`;
+    pos = b;
+  }
+  return out + esc(title.slice(pos));
+}
+
+function cardHtml(g, i, rg) { // i и rg задают начальные значения; при повторном использовании карточки обновляются в appendCards
+  const p = pinfo(g.platform);
+  const sub = [p.name, g.installed ? 'установлена' : 'не установлена', fmtSize(g.size), fmtTime(g.playtime)].filter(Boolean).join(' · ');
+  const aria = `${g.title}, ${p.name}, ${g.installed ? 'установлена' : 'не установлена'}`;
+  return `<div class="card${g.installed ? '' : ' not-installed'}" data-i="${i}" data-key="${esc(keyOf(g))}" role="button" tabindex="${i === 0 ? 0 : -1}" aria-label="${esc(aria)}" style="--c: var(--${esc(g.platform)}, #999)">
       <div class="cover">${coverHtml(g)}
         <span class="pbadge">${esc(p.short)}</span>
         ${g.installed ? '<span class="ibadge" title="Установлена"></span>' : ''}
-        ${g.installed && g.launch ? '<div class="play-overlay"><button class="btn play" data-play>▶ Играть</button></div>' : ''}
+        ${g.installed && g.launch ? '<div class="play-overlay"><button class="btn play" data-play tabindex="-1">▶ Играть</button></div>' : ''}
       </div>
-      <div class="name" title="${esc(g.title)}">${esc(g.title)}</div>
+      <div class="name" title="${esc(g.title)}">${nameHtml(g.title, rg && rg.get(g))}</div>
       <div class="sub">${esc(sub)}</div>
     </div>`;
-  }).join('');
-  grid._list = list;
-
-  const empty = $('#empty');
-  empty.classList.toggle('hidden', list.length > 0);
-  if (!list.length) {
-    empty.innerHTML = state.games.length
-      ? 'Ничего не найдено по этому фильтру.'
-      : 'Библиотека пуста. Нажмите <b>⟳ Обновить</b>, чтобы найти игры на компьютере, и загляните в <b>⚙ Настройки</b>, чтобы подключить аккаунты Steam и Epic.';
-  }
 }
 
-function render() { renderSidebar(); renderNotes(); renderGrid(); }
+// Карточки переиспользуются: WeakMap игра -> DOM-элемент. При новом наборе игр (пересканирование) старые элементы уходят вместе с объектами.
+// При вводе символа меняются только порядок, номер, подсветка названия; элементы вне выдачи просто отсоединяются.
+const FIRST_CHUNK = 60; const CHUNK = 200;
+const cardCache = new WeakMap();
+let gridToken = 0;
+const cardTpl = document.createElement('template');
+function cardEls(games) {
+  const missing = games.filter((g) => !cardCache.has(g));
+  if (missing.length) {
+    cardTpl.innerHTML = missing.map((g) => cardHtml(g, 0, null)).join('');
+    const els = cardTpl.content.children;
+    missing.forEach((g, k) => cardCache.set(g, els[k]));
+  }
+  return games.map((g) => cardCache.get(g));
+}
+function appendCards(grid, n) {
+  const list = grid._list;
+  const from = grid._n;
+  const to = Math.min(list.length, from + n);
+  if (to <= from) return;
+  const els = cardEls(list.slice(from, to));
+  const frag = document.createDocumentFragment();
+  for (let k = 0; k < els.length; k++) {
+    const i = from + k; const el = els[k]; const g = list[i];
+    el.dataset.i = i;
+    el.tabIndex = i === 0 ? 0 : -1;
+    const html = nameHtml(g.title, grid._rg && grid._rg.get(g));
+    if (el._nh !== html) { el.querySelector('.name').innerHTML = html; el._nh = html; }
+    frag.appendChild(el);
+  }
+  grid.appendChild(frag);
+  grid._n = to;
+}
+// Дорисовать карточки до индекса i включительно (фокус, End/PgDn).
+function ensureCards(i) {
+  const grid = $('#grid');
+  if (i >= grid._n) appendCards(grid, i + 1 - grid._n);
+}
+
+function renderGrid(c) {
+  const grid = $('#grid');
+  const list = c.list;
+  // Сначала все чтения геометрии: после смены класса они вызвали бы пересчёт стилей и раскладки по всем карточкам старой выдачи.
+  const act = document.activeElement;
+  const keepKey = act && grid.contains(act) && act.closest('.card') ? act.closest('.card').dataset.key : null;
+  const scroll = grid.scrollTop;
+  // Сколько карточек нужно сразу: первая порция, при прокрутке - чтобы покрыть прежнее положение, при фокусе - до сфокусированной.
+  let need = FIRST_CHUNK;
+  const first = grid.firstElementChild;
+  if (scroll > 0 && first) {
+    const h = first.offsetHeight || 1;
+    need = Math.max(need, (Math.ceil((scroll + grid.clientHeight) / h) + 1) * gridCols());
+  }
+  const token = ++gridToken;
+  grid._list = list; grid._rg = c.ranges; grid._n = 0;
+  grid.replaceChildren(); // старые карточки уходят до смены класса: стили пересчитываются только для новых
+  grid.className = `grid${state.view === 'list' ? ' list' : ''}${c.q ? ' searching' : ''}`;
+  $('#viewGrid').classList.toggle('active', state.view === 'grid');
+  $('#viewList').classList.toggle('active', state.view === 'list');
+  let keepIdx = -1;
+  if (keepKey) { keepIdx = list.findIndex((g) => keyOf(g) === keepKey); if (keepIdx >= 0) need = Math.max(need, keepIdx + 1); }
+  appendCards(grid, need);
+  if (grid._n < list.length) {
+    const more = () => {
+      if (token !== gridToken || grid._n >= list.length) return;
+      appendCards(grid, CHUNK);
+      if (grid._n < list.length) setTimeout(more, 0);
+    };
+    setTimeout(more, 0);
+  }
+  if (scroll) grid.scrollTop = scroll;
+  if (keepIdx >= 0) focusCard(keepIdx, false);
+  renderEmpty(c);
+}
+
+function activeChips(c) {
+  const f = state.filters;
+  const out = [];
+  if (c.q) out.push({ rm: 'q', label: `Запрос: ${c.q}` });
+  if (f.status !== 'all') out.push({ rm: 'status', label: STATUS_LABEL[f.status] });
+  for (const p of f.platforms) out.push({ rm: `platform:${p}`, label: pinfo(p).name });
+  for (const g of f.genres) out.push({ rm: `genre:${g}`, label: g === 'none' ? 'Без жанра' : (genreState.canon.find((x) => x.id === g) || { label: g }).label });
+  for (const g of f.features) out.push({ rm: `feature:${g}`, label: (genreState.features.find((x) => x.id === g) || { label: g }).label });
+  return out;
+}
+
+function renderEmpty(c) {
+  const empty = $('#empty');
+  const show = c.list.length === 0;
+  empty.classList.toggle('hidden', !show);
+  if (!show) return;
+  if (!state.games.length) {
+    empty.innerHTML = 'Библиотека пуста. Нажмите <b>⟳ Обновить</b>, чтобы найти игры на компьютере, и загляните в <b>⚙ Настройки</b>, чтобы подключить аккаунты Steam и Epic.';
+    return;
+  }
+  const f = state.filters;
+  const hasF = f.status !== 'all' || f.platforms.length || f.genres.length || f.features.length;
+  const layout = 'Проверьте раскладку или попробуйте часть названия.';
+  let title; let hint; let actions = '';
+  if (c.q && !hasF) {
+    title = `Ничего не найдено по запросу «${c.q}»`; hint = layout;
+    actions = '<button type="button" class="btn" id="emptyClearQ">Очистить поиск</button>';
+  } else if (!c.q) {
+    title = 'Нет игр, подходящих под выбранные фильтры'; hint = 'Снимите один из фильтров или сбросьте все.';
+  } else {
+    title = 'Ничего не найдено'; hint = `Нет игр по запросу «${c.q}» с выбранными фильтрами. ${layout}`;
+  }
+  if (hasF) actions = '<button type="button" class="btn primary" id="emptyResetAll">Сбросить всё</button>';
+  const chips = hasF ? activeChips(c).map((a) => `<button type="button" class="chip removable" data-rm="${esc(a.rm)}" aria-label="${esc(`Снять фильтр: ${a.label}`)}">${esc(a.label)} ✕</button>`).join('') : '';
+  empty.innerHTML = `<div class="empty-title">${esc(title)}</div><div class="empty-hint">${esc(hint)}</div>${chips ? `<div class="empty-chips">${chips}</div>` : ''}<div class="empty-actions">${actions}</div>`;
+}
+
+function syncSearchUi() {
+  document.querySelector('.search-box').classList.toggle('has-text', $('#search').value !== '');
+  const sel = $('#sort');
+  const rel = sel.querySelector('option[value="relevance"]');
+  rel.hidden = !hasQuery(); rel.disabled = !hasQuery();
+  sel.value = effectiveSort();
+}
+
+// chromeOnly: обновить только сайдбар, панель фильтров и строку результатов (счётчики), сетку не трогать.
+function render(chromeOnly) {
+  const keepFk = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.fk : null;
+  const c = compute();
+  renderSidebar(c); renderFilterbar(c); renderResultbar(c);
+  if (!chromeOnly) { renderGrid(c); syncSearchUi(); }
+  if (keepFk && (!document.activeElement || document.activeElement === document.body)) {
+    const el = [...document.querySelectorAll('[data-fk]')].find((x) => x.dataset.fk === keepFk);
+    if (el) el.focus();
+  }
+}
+// Пересчёт не чаще раза за кадр (быстрый набор не создаёт очередь перерисовок).
+let rafId = 0;
+function scheduleRender() {
+  if (rafId) return;
+  rafId = requestAnimationFrame(() => { rafId = 0; render(); });
+}
+// Если отрисовка отложена до следующего кадра, выполнить её сейчас: Enter и ↓ должны видеть выдачу по тому, что уже в поле.
+function flushPendingRender() {
+  if (!rafId) return;
+  cancelAnimationFrame(rafId); rafId = 0;
+  render();
+}
+function renderAll() { render(); renderNotes(); }
+
+// Roving tabindex и перемещение фокуса по карточкам.
+function focusCard(i, scrollIntoView = true) {
+  const grid = $('#grid');
+  if (!grid._list.length) return;
+  i = Math.max(0, Math.min(grid._list.length - 1, i));
+  ensureCards(i);
+  const prev = grid.querySelector('.card[tabindex="0"]');
+  if (prev) prev.tabIndex = -1;
+  const card = grid.children[i];
+  if (!card) return;
+  card.tabIndex = 0;
+  card.focus({ preventScroll: true });
+  if (scrollIntoView) card.scrollIntoView({ block: 'nearest' });
+}
+function gridCols() {
+  const cs = $('#grid').children;
+  if (state.view === 'list' || !cs.length) return 1;
+  const top = cs[0].offsetTop; let n = 0;
+  for (const c of cs) { if (c.offsetTop !== top) break; n++; }
+  return Math.max(1, n);
+}
+
+// Enter в поле и на карточке: установленная с launch запускается, иначе открывается карточка.
+function activate(g) {
+  if (g.installed && g.launch) run(g, 'launch'); else openDetail(g);
+}
+
 
 // Запасной запуск exe показываем, только если основной запуск — через URL лаунчера.
 const hasExeFallback = (g) => !!(g.installed && g.launch && g.launch.type === 'url' && g.launchExeFallback);
@@ -157,7 +509,10 @@ async function run(g, kind) {
   }
 }
 
+let detailOpener = null; // ключ карточки, с которой открыли подробности (для возврата фокуса)
 function openDetail(g) {
+  const op = document.activeElement && document.activeElement.closest ? document.activeElement.closest('.card') : null;
+  detailOpener = op ? op.dataset.key : null;
   const p = pinfo(g.platform);
   $('#dCover').innerHTML = coverHtml(g);
   $('#dTitle').textContent = g.title;
@@ -188,7 +543,7 @@ function openDetail(g) {
     box.appendChild(b);
   }
   if (!acts.length) box.innerHTML = `<span class="muted">Откройте ${esc(p.name)}, чтобы установить игру.</span>`;
-  $('#detail').classList.remove('hidden');
+  showModal($('#detail'), box.querySelector('button') || $('#detail .close'));
 }
 
 async function scan() {
@@ -213,8 +568,18 @@ function applyLibrary(lib) {
   state.notes = lib.notes || [];
   state.scannedAt = lib.scannedAt;
   if (lib.detectedSteamId) $('#sSteamId').placeholder = lib.detectedSteamId;
-  render();
+  renderAll();
   if (snap) bpAfterLibrary(snap);
+  warmSearchIndex();
+}
+// Индекс поиска строим в простое: первый символ запроса не платит за его построение.
+let warmT = 0;
+function warmSearchIndex() {
+  const games = state.games;
+  const run = () => { try { if (games === state.games && games.length) GLSearch.indexFor(games); } catch { /* индекс построится при первом запросе */ } };
+  clearTimeout(warmT);
+  if (typeof requestIdleCallback === 'function') requestIdleCallback(run, { timeout: 1500 });
+  else warmT = setTimeout(run, 50);
 }
 
 function applySettings(s) {
@@ -335,26 +700,282 @@ $('#btnInstallUpdate').onclick = installUpdate;
 $('#btnUpdateBadge').onclick = installUpdate;
 if (window.api.onUpdateStatus) window.api.onUpdateStatus(applyUpdateStatus);
 
-// Events
+// ---------- Жанры: состояние из main (get-genres-state, события genres-progress / genres-updated) ----------
+const fmtBytes = (b) => (b >= 1024 * 1024 ? `${(b / 1024 / 1024).toFixed(1).replace('.', ',')} МБ` : `${Math.max(b > 0 ? 1 : 0, Math.round(b / 1024))} КБ`);
+const validId = (x) => typeof x === 'string' && x.length > 0 && x.length <= 40;
+
+function renderGenreProgress() {
+  const p = genreState.progress;
+  const box = $('#genreProgress');
+  let text = null; let bar = false; let striped = false; let title = '';
+  if (genreState.api && genreState.enabled) {
+    if (p.state === 'running') { text = `Жанры: ${p.done} из ${p.total}`; bar = true; }
+    else if (p.state === 'paused') { text = 'Жанры: пауза'; bar = true; striped = true; title = 'Steam временно ограничил запросы. Загрузка продолжится позже.'; }
+    else if (p.state === 'offline') { text = 'Жанры: нет сети'; title = 'Загрузка продолжится при следующем запуске.'; }
+    else if (p.state === 'done' && Date.now() < genreState.doneUntil) text = 'Жанры загружены';
+  }
+  box.classList.toggle('hidden', text === null);
+  if (text === null) return;
+  box.title = title;
+  box.querySelector('.gp-text').textContent = text;
+  const barEl = box.querySelector('.gp-bar');
+  barEl.classList.toggle('hidden', !bar);
+  barEl.classList.toggle('paused', striped);
+  barEl.setAttribute('aria-valuemax', String(p.total || 0));
+  barEl.setAttribute('aria-valuenow', String(p.done || 0));
+  box.querySelector('.gp-fill').style.width = `${p.total ? Math.min(100, Math.round((p.done / p.total) * 100)) : 0}%`;
+}
+
+function genreStatusText() {
+  const p = genreState.progress;
+  if (!genreState.enabled || p.state === 'off') return 'Загрузка выключена. Показаны жанры только из GOG Galaxy.';
+  switch (p.state) {
+    case 'running': return `Загружаю: ${p.done} из ${p.total}`;
+    case 'paused': return 'Пауза: Steam ограничил число запросов. Продолжу автоматически.';
+    case 'offline': return 'Нет связи со Steam. Повторю при следующем запуске.';
+    case 'done': return `Загружено: ${p.done} из ${p.total}`;
+    default: return 'Данные актуальны';
+  }
+}
+
+function renderGenreSettings() {
+  $('#genreBlock').classList.toggle('hidden', !genreState.api);
+  if (!genreState.api) return;
+  const cb = $('#sGenreFetch');
+  cb.checked = genreState.enabled;
+  cb.disabled = genreState.busy;
+  $('#genreStatus').textContent = genreStatusText();
+  const c = genreState.cache;
+  $('#genreCache').textContent = c.count ? `В кеше: ${c.count.toLocaleString('ru-RU')} ${plural(c.count, 'игра', 'игры', 'игр')}, ${fmtBytes(c.bytes)}` : 'Кеш пуст';
+  const btn = $('#btnClearGenres');
+  btn.disabled = !c.count || genreState.busy;
+  if (!genreClear.armed) btn.textContent = 'Очистить кеш жанров';
+}
+
+function applyGenresState(s) {
+  if (!s || typeof s !== 'object') return;
+  genreState.api = true;
+  genreState.enabled = s.enabled !== false;
+  if (Array.isArray(s.canon) && s.canon.length) genreState.canon = s.canon.filter((x) => x && validId(x.id) && typeof x.label === 'string');
+  if (Array.isArray(s.features) && s.features.length) genreState.features = s.features.filter((x) => x && validId(x.id) && typeof x.label === 'string');
+  if (s.progress) applyGenresProgress(s.progress, true);
+  if (s.cache && Number.isFinite(s.cache.count)) genreState.cache = { count: s.cache.count, bytes: Number(s.cache.bytes) || 0 };
+  renderGenreSettings();
+  renderGenreProgress();
+  scheduleRender();
+}
+
+function applyGenresProgress(p, silent) {
+  if (!p || typeof p !== 'object') return;
+  const prev = genreState.progress.state;
+  const stt = ['off', 'idle', 'running', 'paused', 'offline', 'done'].includes(p.state) ? p.state : 'idle';
+  genreState.progress = { state: stt, done: Number(p.done) || 0, total: Number(p.total) || 0 };
+  if (stt === 'done' && prev !== 'done' && !silent) {
+    genreState.doneUntil = Date.now() + 5000;
+    setTimeout(renderGenreProgress, 5100);
+  }
+  if (silent) return;
+  renderGenreProgress();
+  renderGenreSettings();
+  if (prev === 'running' || stt === 'running') { if (!rafId) render(true); } // строка «Жанры загружаются» в панели фильтров
+}
+
+// Патчи [{ key, genres, features }] применяются к играм на месте: названия не меняются, индекс поиска остаётся действительным.
+function applyGenresUpdated(list) {
+  if (!Array.isArray(list) || !list.length) return;
+  const byKey = new Map(state.games.map((g) => [keyOf(g), g]));
+  let changed = false;
+  for (const p of list) {
+    if (!p || typeof p.key !== 'string') continue;
+    const g = byKey.get(p.key);
+    if (!g) continue;
+    if (Array.isArray(p.genres)) g.genres = p.genres.filter(validId).slice(0, 8);
+    if (Array.isArray(p.features)) g.features = p.features.filter(validId).slice(0, 8);
+    changed = true;
+  }
+  if (!changed) return;
+  state.gver++;
+  // Выдача зависит от жанров только при активных фильтрах по жанру/признаку; иначе обновляем лишь счётчики.
+  const f = state.filters;
+  if (f.genres.length || f.features.length) scheduleRender();
+  else if (!rafId) render(true);
+  if (typeof bpRefreshSearch === 'function') bpRefreshSearch();
+}
+
+async function loadGenres() {
+  if (!window.api.getGenresState) return;
+  try { applyGenresState(await window.api.getGenresState()); } catch { /* жанры недоступны: блок скрыт */ }
+}
+
+$('#sGenreFetch').onchange = async (e) => {
+  if (genreState.busy) return;
+  const enabled = e.target.checked;
+  genreState.busy = true; renderGenreSettings();
+  try { applyGenresState(await window.api.setGenreFetch({ enabled })); } catch (err) { toast(ipcMsg(err), true); }
+  genreState.busy = false; renderGenreSettings();
+};
+
+// «Очистить кеш жанров»: двухшаговое подтверждение на месте, 5 секунд, Esc/потеря фокуса — отмена.
+const genreClear = { armed: false, t: 0 };
+function disarmClear() {
+  clearTimeout(genreClear.t);
+  genreClear.armed = false;
+  const b = $('#btnClearGenres');
+  b.classList.remove('confirm');
+  b.textContent = 'Очистить кеш жанров';
+}
+$('#btnClearGenres').onclick = async () => {
+  const b = $('#btnClearGenres');
+  if (!genreClear.armed) {
+    genreClear.armed = true;
+    b.classList.add('confirm');
+    b.textContent = 'Точно очистить?';
+    genreClear.t = setTimeout(disarmClear, 5000);
+    return;
+  }
+  disarmClear();
+  genreState.busy = true; renderGenreSettings();
+  try {
+    applyGenresState(await window.api.clearGenreCache());
+    toast('Кеш жанров очищен');
+  } catch (err) { toast(ipcMsg(err), true); }
+  genreState.busy = false; renderGenreSettings();
+};
+$('#btnClearGenres').onblur = disarmClear;
+
+if (window.api.onGenresProgress) window.api.onGenresProgress((p) => applyGenresProgress(p));
+if (window.api.onGenresUpdated) window.api.onGenresUpdated(applyGenresUpdated);
+
+
+// ---------- События ----------
+const toggleIn = (arr, id) => { const i = arr.indexOf(id); if (i >= 0) arr.splice(i, 1); else arr.push(id); };
+const changed = () => { saveFilters(); render(); };
+
 $('#statusFilters').onclick = (e) => {
   const b = e.target.closest('[data-status]');
-  if (b) { state.status = b.dataset.status; render(); }
+  if (b) { state.filters.status = b.dataset.status; changed(); }
 };
 $('#platformFilters').onclick = (e) => {
   const b = e.target.closest('[data-platform]');
-  if (b) { state.platform = state.platform === b.dataset.platform ? null : b.dataset.platform; render(); }
+  if (b) { toggleIn(state.filters.platforms, b.dataset.platform); changed(); }
 };
-$('#search').oninput = (e) => { state.query = e.target.value; renderGrid(); };
+$('#filterBar').onclick = (e) => {
+  if (e.target.closest('.chip-more')) { state.fbExpanded = !state.fbExpanded; render(); return; }
+  const ch = e.target.closest('.chip[data-group]');
+  if (!ch) return;
+  toggleIn(ch.dataset.group === 'genre' ? state.filters.genres : state.filters.features, ch.dataset.id);
+  changed();
+};
+
+function setQuery(v, focus) {
+  const inp = $('#search');
+  inp.value = v;
+  state.query = v;
+  state.qSort = null;
+  if (focus) inp.focus();
+  scheduleRender();
+}
+function resetAllFilters() {
+  state.filters = { status: 'all', platforms: [], genres: [], features: [] };
+  saveFilters();
+  setQuery('', false);
+  render();
+}
+$('#btnResetFilters').onclick = resetAllFilters;
+$('#empty').onclick = (e) => {
+  if (e.target.closest('#emptyClearQ')) { setQuery('', true); return; }
+  if (e.target.closest('#emptyResetAll')) { resetAllFilters(); return; }
+  const rm = e.target.closest('[data-rm]');
+  if (!rm) return;
+  const [kind, id] = rm.dataset.rm.split(/:(.+)/);
+  const f = state.filters;
+  if (kind === 'q') { setQuery('', false); } else if (kind === 'status') f.status = 'all';
+  else if (kind === 'platform') f.platforms = f.platforms.filter((x) => x !== id);
+  else if (kind === 'genre') f.genres = f.genres.filter((x) => x !== id);
+  else if (kind === 'feature') f.features = f.features.filter((x) => x !== id);
+  changed();
+};
+
+const searchEl = $('#search');
+searchEl.oninput = (e) => {
+  const was = hasQuery();
+  state.query = e.target.value;
+  if (was !== hasQuery()) state.qSort = null; // новый запрос: снова «По релевантности»
+  document.querySelector('.search-box').classList.toggle('has-text', e.target.value !== '');
+  scheduleRender();
+};
+searchEl.onkeydown = (e) => {
+  if (e.isComposing) return;
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    flushPendingRender();
+    const first = $('#grid')._list[0];
+    if (first && hasQuery()) activate(first);
+  } else if (e.key === 'ArrowDown') {
+    flushPendingRender();
+    if ($('#grid')._list.length) { e.preventDefault(); focusCard(0); }
+  }
+};
+$('#searchClear').onclick = () => setQuery('', true);
+
 $('#sort').value = state.sort;
-$('#sort').onchange = (e) => { state.sort = e.target.value; localStorage.setItem('sort', state.sort); renderGrid(); };
-$('#viewGrid').onclick = () => { state.view = 'grid'; localStorage.setItem('view', 'grid'); renderGrid(); };
-$('#viewList').onclick = () => { state.view = 'list'; localStorage.setItem('view', 'list'); renderGrid(); };
+$('#sort').onchange = (e) => {
+  const v = e.target.value;
+  if (hasQuery()) {
+    state.qSort = v;
+    if (v === 'relevance') { render(); return; }
+  }
+  state.sort = v;
+  localStorage.setItem('sort', v);
+  render();
+};
+$('#viewGrid').onclick = () => { state.view = 'grid'; localStorage.setItem('view', 'grid'); render(); };
+$('#viewList').onclick = () => { state.view = 'list'; localStorage.setItem('view', 'list'); render(); };
+
 $('#grid').onclick = (e) => {
   const card = e.target.closest('.card');
   if (!card) return;
   const g = $('#grid')._list[Number(card.dataset.i)];
+  if (!g) return;
   if (e.target.closest('[data-play]')) run(g, 'launch');
   else openDetail(g);
+};
+$('#grid').onkeydown = (e) => {
+  const card = e.target.closest('.card');
+  if (!card || e.target !== card) return;
+  if (document.querySelector('.modal:not(.hidden)')) return; // за открытым окном клавиши сетки не работают
+  const grid = $('#grid');
+  const i = Number(card.dataset.i);
+  const cols = gridCols();
+  const rows3 = cols * 3;
+  const list = state.view === 'list';
+  let to = null;
+  switch (e.key) {
+    case 'ArrowRight': if (!list) to = i + 1; break;
+    case 'ArrowLeft': if (!list) to = i - 1; break;
+    case 'ArrowDown': to = i + cols; break;
+    case 'ArrowUp':
+      if (i - cols < 0) { e.preventDefault(); searchEl.focus(); return; }
+      to = i - cols; break;
+    case 'Home': to = 0; break;
+    case 'End': to = grid._list.length - 1; break;
+    case 'PageDown': to = Math.min(i + rows3, grid._list.length - 1); break;
+    case 'PageUp': to = Math.max(i - rows3, 0); break;
+    case 'Enter': e.preventDefault(); activate(grid._list[i]); return;
+    case ' ': e.preventDefault(); openDetail(grid._list[i]); return;
+    default:
+      if (e.key === '/' && !e.ctrlKey && !e.altKey && !e.metaKey) { // как «Ctrl+F»: в поле с выделением, символ в запрос не попадает
+        e.preventDefault();
+        searchEl.focus(); searchEl.select();
+      } else if (e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey) { // печатаем где угодно: символ уходит в поле поиска
+        e.preventDefault();
+        searchEl.focus();
+        setQuery((searchEl.value + e.key).slice(0, searchEl.maxLength > 0 ? searchEl.maxLength : 60), false);
+      }
+      return;
+  }
+  e.preventDefault();
+  if (to !== null && to >= 0) focusCard(to);
 };
 $('#notes').onclick = (e) => {
   const b = e.target.closest('[data-dismiss]');
@@ -363,14 +984,66 @@ $('#notes').onclick = (e) => {
   localStorage.setItem('dismissedNotes', JSON.stringify([...state.dismissed]));
   renderNotes();
 };
-document.querySelectorAll('.modal').forEach((m) => {
-  m.addEventListener('click', (e) => { if (e.target === m || e.target.closest('[data-close]')) m.classList.add('hidden'); });
+
+// Закрытие модалок: из карточки игры фокус возвращается на ту же карточку.
+function closeModal(m) {
+  if (m.classList.contains('hidden')) return;
+  m.classList.add('hidden');
+  let back = null;
+  if (m.id === 'detail' && detailOpener) {
+    const key = detailOpener; detailOpener = null;
+    const i = $('#grid')._list.findIndex((g) => keyOf(g) === key);
+    if (i >= 0) { focusCard(i, false); back = document.activeElement; }
+  }
+  if (!back || back === document.body) {
+    const r = m._returnTo; // иначе - туда, где был фокус до открытия (поле поиска, кнопка «Настройки»)
+    if (r && r.isConnected && typeof r.focus === 'function') r.focus();
+  }
+  m._returnTo = null;
+  if (m.id === 'settings') disarmClear();
+}
+// Модальное окно: фокус внутрь, role=dialog, Tab не уходит за окно (ловушка фокуса в keydown/focusin ниже).
+const FOCUSABLE = 'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])';
+const modalFocusables = (m) => [...m.querySelectorAll(FOCUSABLE)].filter((x) => !x.disabled && x.offsetParent !== null);
+function showModal(m, focusEl) {
+  if (!m.getAttribute('role')) { m.setAttribute('role', 'dialog'); m.setAttribute('aria-modal', 'true'); }
+  const a = document.activeElement;
+  m._returnTo = a && a !== document.body && !m.contains(a) ? a : (m._returnTo || null);
+  m.classList.remove('hidden');
+  const t = focusEl || modalFocusables(m)[0] || m.querySelector('.modal-card');
+  if (t) { if (!t.matches(FOCUSABLE)) t.tabIndex = -1; t.focus({ preventScroll: true }); }
+}
+document.addEventListener('focusin', (e) => {
+  const m = [...document.querySelectorAll('.modal:not(.hidden)')].pop();
+  if (m && !m.contains(e.target)) { const t = modalFocusables(m)[0]; if (t) t.focus({ preventScroll: true }); }
 });
+document.querySelectorAll('.modal').forEach((m) => {
+  m.addEventListener('click', (e) => { if (e.target === m || e.target.closest('[data-close]')) closeModal(m); });
+});
+const isTextField = (el) => !!el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable);
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape') document.querySelectorAll('.modal').forEach((m) => m.classList.add('hidden'));
+  const open = [...document.querySelectorAll('.modal')].filter((m) => !m.classList.contains('hidden'));
+  if (e.key === 'Escape') {
+    if (genreClear.armed) { disarmClear(); return; } // Esc отменяет подтверждение очистки кеша
+    if (open.length) { open.forEach(closeModal); return; }
+    if (typeof bp !== 'undefined' && bp.active) return;
+    const a = document.activeElement;
+    if (a === searchEl) { if (searchEl.value) setQuery('', false); else searchEl.blur(); } else if (a && a.classList && a.classList.contains('card')) searchEl.focus();
+  }
+  if (e.key === 'Tab' && open.length) {
+    const m = open[open.length - 1];
+    const f = modalFocusables(m);
+    const a = document.activeElement;
+    if (!f.length) e.preventDefault();
+    else if (!m.contains(a)) { e.preventDefault(); f[0].focus(); }
+    else if (e.shiftKey && a === f[0]) { e.preventDefault(); f[f.length - 1].focus(); }
+    else if (!e.shiftKey && a === f[f.length - 1]) { e.preventDefault(); f[0].focus(); }
+  }
   if (e.key === 'F5') { e.preventDefault(); scan(); }
-  if (typeof bp !== 'undefined' && bp.active) return; // в Big Picture поиска нет
-  if ((e.ctrlKey && e.key === 'f') || (e.key === '/' && document.activeElement.tagName !== 'INPUT')) { e.preventDefault(); $('#search').focus(); }
+  if (typeof bp !== 'undefined' && bp.active) return; // поиск Big Picture обрабатывает bigpicture.js
+  if (!open.length && ((e.ctrlKey && !e.shiftKey && !e.altKey && (e.key === 'f' || e.key === 'F' || e.code === 'KeyF')) || (e.key === '/' && !e.ctrlKey && !e.altKey && !e.metaKey && !isTextField(document.activeElement)))) {
+    e.preventDefault(); searchEl.focus(); searchEl.select();
+  }
 });
 document.addEventListener('click', (e) => {
   const a = e.target.closest('[data-help]');
@@ -380,8 +1053,11 @@ document.addEventListener('click', (e) => {
   }
 });
 
+let resizeT = 0;
+window.addEventListener('resize', () => { clearTimeout(resizeT); resizeT = setTimeout(() => { if (!$('#filterBar').classList.contains('hidden')) fitGenreChips(); }, 120); });
+
 $('#btnScan').onclick = scan;
-$('#btnSettings').onclick = () => { $('#settings').classList.remove('hidden'); loadAutostart(); loadUpdate(); };
+$('#btnSettings').onclick = () => { showModal($('#settings')); loadAutostart(); loadUpdate(); loadGenres(); };
 $('#btnSaveSettings').onclick = async () => {
   const patch = { steamId: $('#sSteamId').value, extraGameDirs: $('#sGameDirs').value.split(/\r?\n/) };
   if ($('#sApiKey').value.trim()) patch.steamApiKey = $('#sApiKey').value;
@@ -390,7 +1066,7 @@ $('#btnSaveSettings').onclick = async () => {
   } catch (e) {
     return toast(ipcMsg(e), true);
   }
-  $('#settings').classList.add('hidden');
+  closeModal($('#settings'));
   scan();
 };
 $('#btnEpicLogin').onclick = async () => {
@@ -411,7 +1087,8 @@ window.api.onProgress((m) => { $('#progressText').textContent = m; });
   applySettings(settings);
   loadAutostart();
   loadUpdate();
+  loadGenres();
   applyLibrary(library);
-  render();
+  renderAll();
   scan(); // refresh in the background on every start
 })();

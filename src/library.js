@@ -4,6 +4,7 @@ const steam = require('./scanners/steam');
 const epic = require('./scanners/epic');
 const gog = require('./scanners/gog');
 const others = require('./scanners/others');
+const { annotate } = require('./genres');
 
 const norm = (s) => String(s || '').toLowerCase().replace(/[™®©:’'`".,!?\-–—_]/g, ' ').replace(/\s+/g, ' ').trim();
 
@@ -38,11 +39,19 @@ function merge(groups, extra = []) {
     const key = `${g.platform}:${norm(g.title)}`;
     byTitle.set(key, byTitle.has(key) ? mergeInto(byTitle.get(key), g) : g);
   }
+  // Игра из Galaxy-дубликата пропускается, но её сырые жанры переносим на существующую запись.
+  const inheritGenres = (target, x) => { if (target && x.rawGenres && !target.rawGenres) target.rawGenres = x.rawGenres; };
   // Games known only from GOG Galaxy integrations.
   for (const x of extra) {
-    if (x.platform === 'steam' && /^\d+$/.test(x.id) && byId.has(`steam:${x.id}`)) continue;
     const tkey = `${x.platform}:${norm(x.title)}`;
-    if (byTitle.has(tkey)) continue;
+    if (x.platform === 'steam' && /^\d+$/.test(x.id) && byId.has(`steam:${x.id}`)) {
+      const e = byId.get(`steam:${x.id}`);
+      inheritGenres(e, x);
+      // запись по id могла быть слита с другой по названию — тогда живая запись в byTitle
+      inheritGenres(byTitle.get(`${e.platform}:${norm(e.title)}`), x);
+      continue;
+    }
+    if (byTitle.has(tkey)) { inheritGenres(byTitle.get(tkey), x); continue; }
     const g = { ...x, id: `galaxy-${x.id}` };
     if (x.platform === 'steam' && /^\d+$/.test(x.id)) Object.assign(g, { id: x.id }, steam.cover(x.id), steam.launchInfo(x.id), x.cover ? { cover: x.cover } : {});
     byTitle.set(tkey, g);
@@ -51,7 +60,8 @@ function merge(groups, extra = []) {
   return [...byTitle.values()].sort((a, b) => a.title.localeCompare(b.title, 'ru'));
 }
 
-async function scanAll(settings, { catalogCache, saveEpicAuth, log = () => {} }) {
+// steamCache — кеш жанров Steam (см. src/genres/index.js); по умолчанию пустой: жанры только из Galaxy.
+async function scanAll(settings, { catalogCache, saveEpicAuth, log = () => {}, steamCache } = {}) {
   log('Читаю реестр Windows…');
   const registry = await readRegistry();
   const rockstarDirs = (registry.rockstar || []).map((r) => r.InstallFolderEpic).filter((p) => typeof p === 'string' && /^[A-Za-z]:[\\/]/.test(p));
@@ -66,7 +76,7 @@ async function scanAll(settings, { catalogCache, saveEpicAuth, log = () => {} })
   ]);
   const o = others.scan({ registry });
   const groups = [s, e, g, ...o];
-  const games = merge(groups, g.extra);
+  const games = annotate(merge(groups, g.extra), { steamCache });
   return {
     games,
     notes: groups.flatMap((x) => x.notes.map((n) => ({ platform: x.platform, text: n }))),

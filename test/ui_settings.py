@@ -353,6 +353,28 @@ async def t_update_startup_downloaded(b, errs):
     pg = await page(b, errs, [], pre="window.__updInit={state:'downloaded',version:'0.3.0'};")
     check(await pg.is_visible('#btnUpdateBadge') and '0.3.0' in await pg.text_content('#btnUpdateBadge'), 'бейдж при старте с готовым обновлением')
 
+async def t_search_field(b, errs):
+    pg = await page(b, errs, [])
+    check(await pg.get_attribute('#search', 'type') == 'text' and await pg.get_attribute('#search', 'role') == 'searchbox', 'поле поиска: type=text, role=searchbox')
+    await pg.fill('#search', 'grand'); await pg.wait_for_timeout(150)
+    check(await pg.evaluate("[...document.querySelectorAll('#grid .name')].map(n=>n.textContent)") == ['Grand Theft Auto V'], 'поиск в окне настроек-теста')
+    check(await pg.evaluate("document.querySelectorAll('#grid .name mark.hl').length") == 1, 'подсветка')
+
+async def t_genre_block_hidden_without_ipc(b, errs):
+    pg = await page(b, errs, [])
+    await pg.click('#btnSettings'); await pg.wait_for_timeout(120)
+    check(await pg.is_hidden('#genreBlock'), 'без IPC жанров блок «Жанры игр» скрыт')
+
+async def t_genre_block_with_ipc(b, errs):
+    pre = """window.__gs={enabled:true,canon:[{id:'action',label:'Экшен'}],features:[],progress:{state:'idle',done:0,total:0},cache:{count:0,bytes:0}};
+    Object.defineProperty(window,'api',{configurable:true,set(v){ v.getGenresState=async()=>window.__gs; v.setGenreFetch=async r=>{window.__gs={...window.__gs,enabled:r.enabled};return window.__gs}; v.clearGenreCache=async()=>window.__gs; Object.defineProperty(window,'api',{value:v,writable:true,configurable:true}); }});"""
+    pg = await page(b, errs, [], pre=pre)
+    await pg.click('#btnSettings'); await pg.wait_for_timeout(150)
+    check(await pg.is_visible('#genreBlock') and await pg.is_checked('#sGenreFetch'), 'блок виден, выключатель включён')
+    check(await pg.is_disabled('#btnClearGenres') and 'Кеш пуст' in await pg.text_content('#genreCache'), 'пустой кеш: кнопка заблокирована')
+    await pg.uncheck('#sGenreFetch'); await pg.wait_for_timeout(100)
+    check(not await pg.is_checked('#sGenreFetch'), 'выключатель выключился')
+
 TESTS = [('1', 'Загрузка списка папок в textarea', t_load), ('2', 'Пустой список сохраняется и запускает скан', t_empty),
  ('3', 'Сохранение: CRLF, кириллица, пробелы; повторное открытие', t_save_ok), ('4', 'Ошибка валидации: окно открыто, тост без префикса IPC, текст сохранён', t_reject),
  ('5', 'HTML в пути не исполняется', t_xss), ('6', '20 папок ок, 21 — отказ с сообщением', t_many), ('7', 'Вёрстка блока на узких окнах', t_layout),
@@ -371,7 +393,10 @@ TESTS = [('1', 'Загрузка списка папок в textarea', t_load), 
  ('16', 'Обновления: ошибки (тост только при ручной проверке)', t_update_error_toast),
  ('16b', 'Обновления: нет опубликованных версий — статус, без красного тоста, переход к available', t_update_no_releases),
  ('17', 'Обновления: portable/dev — пояснение, без кнопок', t_update_unsupported),
- ('18', 'Обновления: бейдж при старте с загруженным обновлением', t_update_startup_downloaded)]
+ ('18', 'Обновления: бейдж при старте с загруженным обновлением', t_update_startup_downloaded),
+ ('19', 'Поиск: поле type=text, подсветка', t_search_field),
+ ('20', 'Жанры: без IPC блок настроек скрыт', t_genre_block_hidden_without_ipc),
+ ('21', 'Жанры: блок настроек с IPC, выключатель, пустой кеш', t_genre_block_with_ipc)]
 
 async def main():
     fails = 0

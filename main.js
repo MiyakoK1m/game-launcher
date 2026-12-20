@@ -8,6 +8,11 @@ const epic = require('./src/scanners/epic');
 const actions = require('./src/actions');
 const autostart = require('./src/autostart');
 const updaterLib = require('./src/updater');
+const genresSteam = require('./src/genres/steam');
+const { GenreCache, writeFileAtomic, cleanStaleTmp } = require('./src/genres/cache');
+const { createQueue } = require('./src/genres/queue');
+const { annotate } = require('./src/genres');
+const canon = require('./src/genres/canon');
 
 // Один экземпляр: второй запуск только показывает уже открытое окно.
 const gotLock = app.requestSingleInstanceLock();
@@ -22,9 +27,9 @@ const file = (n) => path.join(dataDir(), n);
 function readJson(name, def) {
   try { return JSON.parse(fs.readFileSync(file(name), 'utf8')); } catch { return def; }
 }
-function writeJson(name, data) {
-  fs.mkdirSync(dataDir(), { recursive: true });
-  fs.writeFileSync(file(name), JSON.stringify(data, null, 2));
+// Атомарная запись (tmp + fsync + rename): сбой посреди записи не портит прежний файл. compact — без отступов (большие кеши).
+function writeJson(name, data, { compact = false } = {}) {
+  writeFileAtomic(file(name), compact ? JSON.stringify(data) : JSON.stringify(data, null, 2));
 }
 
 // Secrets (Steam key, Epic token) are encrypted with Windows DPAPI via safeStorage.
@@ -52,6 +57,7 @@ function loadSettings() {
     epicAuth: epicAuth ? JSON.parse(epicAuth) : null,
     extraGameDirs: safeDirs(raw.extraGameDirs),
     autoUpdate: raw.autoUpdate !== false, // по умолчанию автопроверка обновлений включена
+    genreFetch: raw.genreFetch !== false, // по умолчанию загрузка жанров Steam включена
   };
 }
 function saveSettings(s) {
@@ -61,6 +67,7 @@ function saveSettings(s) {
     epicAuth: enc(s.epicAuth ? JSON.stringify(s.epicAuth) : null),
     extraGameDirs: s.extraGameDirs || [], // не секрет — хранится открыто
     autoUpdate: s.autoUpdate !== false,
+    genreFetch: s.genreFetch !== false,
     autostartHidden: (readJson('settings.json', {}) || {}).autostartHidden === true, // не теряем при пересохранении
   });
 }
@@ -226,6 +233,7 @@ function createWindow() {
   const trayOk = startHidden ? ensureTray() : true;
   win.once('ready-to-show', () => {
     if (!startHidden || !trayOk) win.show();
+    scheduleGenreFetch(startHidden && trayOk ? GENRES_HIDDEN_DELAY_MS : GENRES_START_DELAY_MS);
     if (updater) updater.start({ initialDelayMs: startHidden && trayOk ? updaterLib.HIDDEN_START_DELAY_MS : updaterLib.START_DELAY_MS }); // при --hidden через 60 с, чтобы не мешать сканированию
   });
   win.on('show', () => {
@@ -293,6 +301,7 @@ async function runScan() {
     const catalogCache = readJson('epic-catalog.json', {});
     const result = await scanAll(settings, {
       catalogCache,
+      steamCache: genresCache ? genresCache.asFile() : undefined,
       saveEpicAuth: async (auth) => {
         const s = loadSettings();
         s.epicAuth = auth ? { ...s.epicAuth, ...auth } : null;
@@ -301,11 +310,121 @@ async function runScan() {
       log: (m) => win && win.webContents.send('scan-progress', m),
     });
     writeJson('epic-catalog.json', catalogCache);
-    writeJson('library-cache.json', result);
+    if (genresCache) annotate(result.games, { steamCache: genresCache.asFile() }); // кеш мог пополниться за время скана
     library = result;
+    saveLibraryNow();
     return result;
   })();
-  try { return await scanning; } finally { scanning = null; }
+  try { const r = await scanning; startGenreFetch(); return r; } finally { scanning = null; }
+}
+
+// ---- Жанры Steam: фоновая загрузка, кеш, события для renderer ----
+const GENRES_START_DELAY_MS = 10000;
+const GENRES_HIDDEN_DELAY_MS = 60000;
+const GENRES_SEND_CHUNK = 500;
+const readGenreFetch = () => (readJson('settings.json', {}) || {}).genreFetch !== false; // как autoUpdate: без расшифровки секретов
+let genresCache = null;
+let genresStartAllowed = false; // true через 10 с (60 с при --hidden) после показа окна
+let genresStartTimer = null;
+let progressTimer = null;
+let progressLastSent = 0;
+let lastProgress = null;
+// library-cache.json во время загрузки жанров пишем не чаще раза в 60 с (и принудительно при завершении/остановке очереди и выходе).
+const LIBRARY_SAVE_MIN_MS = 60000;
+let libraryDirty = false;
+let librarySaveTimer = null;
+let librarySavedAt = 0;
+function saveLibraryNow() {
+  if (librarySaveTimer) { clearTimeout(librarySaveTimer); librarySaveTimer = null; }
+  libraryDirty = false;
+  librarySavedAt = Date.now();
+  writeJson('library-cache.json', library, { compact: true });
+}
+function saveLibrarySoon() {
+  libraryDirty = true;
+  if (librarySaveTimer) return;
+  const wait = Math.max(0, librarySavedAt + LIBRARY_SAVE_MIN_MS - Date.now());
+  librarySaveTimer = setTimeout(() => { librarySaveTimer = null; flushLibrarySave(); }, wait);
+}
+function flushLibrarySave() {
+  if (!libraryDirty || !library) return;
+  try { saveLibraryNow(); } catch (e) { libraryDirty = true; console.error('Кеш библиотеки:', e); }
+}
+
+const send = (channel, payload) => { if (win && !win.isDestroyed()) win.webContents.send(channel, payload); };
+const keyOfGame = (g) => `${g.platform}:${g.id}`;
+
+// genres-progress не чаще 2 раз в секунду (последнее значение не теряется).
+function sendProgress(p) {
+  lastProgress = p;
+  const wait = progressLastSent + 500 - Date.now();
+  if (wait <= 0) { progressLastSent = Date.now(); send('genres-progress', publicProgress()); return; }
+  if (progressTimer) return;
+  progressTimer = setTimeout(() => { progressTimer = null; progressLastSent = Date.now(); send('genres-progress', publicProgress()); }, wait);
+}
+function publicProgress() {
+  if (!readGenreFetch()) return { state: 'off', done: 0, total: 0, paused: false, stopped: false, error: null };
+  const p = genresQueue.getProgress();
+  return p.state === 'off' ? { ...p, state: 'idle' } : p;
+}
+
+// Пересчитывает жанры в памяти и возвращает патч изменившихся игр.
+function reannotate() {
+  if (!library || !Array.isArray(library.games)) return [];
+  const before = new Map(library.games.map((g) => [keyOfGame(g), JSON.stringify([g.genres, g.features])]));
+  annotate(library.games, { steamCache: genresCache.asFile() });
+  const patch = [];
+  for (const g of library.games) {
+    const k = keyOfGame(g);
+    if (before.get(k) !== JSON.stringify([g.genres, g.features])) patch.push({ key: k, genres: g.genres || [], features: g.features || [] });
+  }
+  return patch;
+}
+function publishPatch(patch) {
+  if (!patch.length) return;
+  saveLibrarySoon();
+  for (let i = 0; i < patch.length; i += GENRES_SEND_CHUNK) send('genres-updated', patch.slice(i, i + GENRES_SEND_CHUNK));
+}
+
+const genresQueue = createQueue({
+  fetchOne: (appid, { signal }) => genresSteam.fetchAppGenres(appid, { signal, appVersion: app.getVersion() }),
+  store: (appid, result) => { if (!genresCache.set(appid, result)) throw new Error('bad entry'); },
+  flush: () => genresCache.flush(),
+  onBatch: () => publishPatch(reannotate()),
+  onProgress: (p) => { if (p.state !== 'running') flushLibrarySave(); sendProgress(p); }, // завершение, пауза, остановка, отмена
+  onRateUntil: (ts) => { if (genresCache) { genresCache.setRateUntil(ts); try { genresCache.flush(); } catch (e) { console.error('Кеш жанров:', e); } } },
+});
+
+// Игры Steam без свежего кеша: сначала установленные без жанров, затем установленные, затем остальные.
+function steamQueueIds() {
+  if (!library || !Array.isArray(library.games) || !genresCache) return [];
+  const rank = (g) => (g.installed ? 0 : 2) + (g.genres && g.genres.length ? 1 : 0);
+  return library.games
+    .filter((g) => g.platform === 'steam' && genresSteam.APPID_RE.test(String(g.id)) && !genresCache.has(g.id))
+    .sort((a, b) => rank(a) - rank(b) || (b.lastPlayed || 0) - (a.lastPlayed || 0) || (b.playtime || 0) - (a.playtime || 0))
+    .map((g) => String(g.id));
+}
+function startGenreFetch() {
+  if (!genresStartAllowed || !readGenreFetch()) return;
+  if (genresCache && genresCache.rateUntil > Date.now()) genresQueue.setPausedUntil(genresCache.rateUntil); // пауза после 429 пережила перезапуск
+  const ids = steamQueueIds();
+  if (ids.length) genresQueue.start(ids);
+}
+function scheduleGenreFetch(delayMs) {
+  if (genresStartTimer || genresStartAllowed) return;
+  genresStartTimer = setTimeout(() => { genresStartTimer = null; genresStartAllowed = true; startGenreFetch(); }, delayMs);
+}
+function genresState() {
+  const steamGames = library && Array.isArray(library.games) ? library.games.filter((g) => g.platform === 'steam') : [];
+  return {
+    enabled: readGenreFetch(),
+    canon: canon.CANON.map(({ id, label }) => ({ id, label })),
+    features: canon.FEATURES.map(({ id, label }) => ({ id, label })),
+    progress: publicProgress(),
+    cache: { count: genresCache ? genresCache.count : 0, bytes: genresCache ? genresCache.bytes() : 0 },
+    cached: genresCache ? steamGames.filter((g) => genresCache.has(g.id)).length : 0, // игр Steam с жанрами в кеше
+    total: steamGames.length,
+  };
 }
 
 handle('get-state', () => ({ library, settings: publicSettings(loadSettings()) }));
@@ -394,6 +513,26 @@ handle('set-auto-update', (_e, req) => {
   updater.setAutoUpdate(enabled);
   return updater.getInfo();
 });
+handle('get-genres-state', () => genresState());
+handle('set-genre-fetch', (_e, req) => {
+  const { enabled } = genresSteam.validateFetchRequest(req);
+  writeJson('settings.json', { ...(readJson('settings.json', {}) || {}), genreFetch: enabled }); // только этот ключ, секреты не перешифровываем
+  if (!enabled) {
+    genresQueue.cancel(); // немедленная отмена запросов
+    if (genresStartTimer) { clearTimeout(genresStartTimer); genresStartTimer = null; }
+  } else { genresStartAllowed = true; startGenreFetch(); }
+  sendProgress(genresQueue.getProgress());
+  return genresState();
+});
+handle('clear-genre-cache', () => {
+  genresQueue.cancel();
+  genresCache.clear();
+  publishPatch(reannotate()); // жанры Steam сняты, Galaxy остаются
+  flushLibrarySave();
+  if (readGenreFetch()) startGenreFetch(); // загрузка включена — сразу заново, не дожидаясь скана
+  sendProgress(genresQueue.getProgress());
+  return genresState();
+});
 handle('quit-app', () => { quitting = true; app.quit(); return true; });
 
 handle('is-window-visible', () => !!win && !win.isDestroyed() && win.isVisible());
@@ -415,6 +554,8 @@ app.on('second-instance', (_e, argv) => {
 let quitInstallTried = false; // попытка установки при выходе делается один раз за запуск
 app.on('before-quit', (event) => {
   quitting = true;
+  try { if (genresCache) genresCache.flush(); } catch (e) { console.error('Кеш жанров:', e); }
+  flushLibrarySave();
   if (sessionEnding || quitInstallTried || !updater || !updater.canInstallOnQuit()) return;
   quitInstallTried = true;
   event.preventDefault(); // отложить выход до проверки файла (обычно доли секунды)
@@ -428,6 +569,6 @@ app.on('before-quit', (event) => {
     });
 });
 if (gotLock) {
-  app.whenReady().then(() => { library = readJson('library-cache.json', null); createAppUpdater(); createWindow(); });
+  app.whenReady().then(() => { cleanStaleTmp(dataDir()); library = readJson('library-cache.json', null); genresCache = new GenreCache(file('genres-cache.json')).load(); createAppUpdater(); createWindow(); });
   app.on('window-all-closed', () => app.quit());
 }

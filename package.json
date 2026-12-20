@@ -8,7 +8,7 @@
   "license": "MIT",
   "scripts": {
     "start": "electron .",
-    "test": "node test/run.js && node test/egstore.test.js && node test/updater.edge.test.js && node test/update-info.test.js",
+    "test": "node test/run.js && node test/egstore.test.js && node test/updater.edge.test.js && node test/update-info.test.js && node test/search.test.js && node test/main.genres.test.js && node test/docs.search.test.js",
     "dist": "electron-builder --win --publish never"
   },
   "dependencies": {

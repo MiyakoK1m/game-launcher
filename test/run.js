@@ -771,5 +771,579 @@ const test = async (name, fn) => {
     assert.ok(!/setFeedURL/.test(src.replace(/\/\/.*$/gm, '')), 'setFeedURL не должен вызываться');
   });
 
+  // ---- Жанры (D1/D2): Galaxy meta, canon, merge, annotate ----
+  await test('Жанры: парсер Galaxy meta устойчив к форматам', () => {
+    const { parseMeta } = require('../src/scanners/gog');
+    assert.deepStrictEqual(parseMeta('{"genres":["Shooter"," Adventure "],"themes":["Action"]}'), { genres: ['Shooter', 'Adventure'], themes: ['Action'] });
+    assert.deepStrictEqual(parseMeta('{"genres":[{"name":"Shooter"},{"name":{"*":"Puzzle"}},{"name":{"en-US":"Racing","*":"x"}},{"slug":"platform"},{"name":{"ru-RU":"Файтинг"}}]}').genres,
+      ['Shooter', 'Puzzle', 'Racing', 'platform', 'Файтинг']);
+    assert.deepStrictEqual(parseMeta('{"genres":null,"themes":null}'), { genres: [], themes: [] });
+    assert.deepStrictEqual(parseMeta('{"genres":[null,1,"",{},{"name":null},["x"],"RPG","rpg"]}').genres, ['RPG']);
+    assert.deepStrictEqual(parseMeta('{"genres":"Racing"}').genres, ['Racing']);
+    assert.deepStrictEqual(parseMeta('{"genres":{"a":1}}').genres, []);
+    for (const bad of ['{oops', '', 'null', '[]', '5', null, undefined]) assert.strictEqual(parseMeta(bad), null);
+    const many = parseMeta(JSON.stringify({ genres: Array.from({ length: 50 }, (_, i) => `G${i}`), themes: ['x'.repeat(200)] }));
+    assert.strictEqual(many.genres.length, 20); assert.strictEqual(many.themes[0].length, 64);
+  });
+
+  await test('Жанры: Galaxy БД — meta, запасной originalMeta, битый JSON; перенос на запись Steam при merge', async () => {
+    const initSqlJs = require('sql.js');
+    const SQL = await initSqlJs();
+    const db = new SQL.Database();
+    db.run(`CREATE TABLE LibraryReleases (releaseKey TEXT, userId INT);
+            CREATE TABLE GamePieceTypes (id INT, type TEXT);
+            CREATE TABLE GamePieces (releaseKey TEXT, gamePieceTypeId INT, userId INT, value TEXT);
+            INSERT INTO GamePieceTypes VALUES (1,'title'),(3,'meta'),(4,'originalMeta');
+            INSERT INTO LibraryReleases VALUES ('gog_1',1),('gog_2',1),('gog_3',1),('steam_570',1),('uplay_635',1),('gog_5',1);
+            INSERT INTO GamePieces VALUES
+              ('gog_1',1,1,'{"title":"The Witcher 3"}'),
+              ('gog_1',3,1,'{"genres":["Role-playing (RPG)","Adventure"],"themes":["Action","Fantasy"]}'),
+              ('gog_1',4,1,'{"genres":["Racing"]}'),
+              ('gog_2',1,1,'{"title":"Fallback"}'),
+              ('gog_2',3,1,'{"genres":[],"themes":null}'),
+              ('gog_2',4,1,'{"genres":[{"name":{"*":"Puzzle"}}]}'),
+              ('gog_3',1,1,'{"title":"Broken"}'),
+              ('gog_3',3,1,'{broken'),
+              ('gog_5',1,1,'{"title":"No meta"}'),
+              ('steam_570',1,1,'{"title":"Dota 2"}'),
+              ('steam_570',3,1,'{"genres":["Strategy"],"themes":["Action"]}'),
+              ('uplay_635',1,1,'{"title":"Far Cry 6"}'),
+              ('uplay_635',3,1,'{"genres":["Shooter"],"themes":["Horror"]}');`);
+    const dir = mkTmp('pd2-');
+    const dbPath = path.join(dir, 'galaxy-2.0.db');
+    fs.writeFileSync(dbPath, Buffer.from(db.export()));
+    const gog = require('../src/scanners/gog');
+    const r = await gog.scan({ galaxyDb: dbPath, regGames: [] });
+    assert.deepStrictEqual(r.notes, []);
+    const byId = Object.fromEntries(r.games.map((g) => [g.id, g]));
+    assert.deepStrictEqual(byId['1'].rawGenres, { source: 'gog', genres: ['Role-playing (RPG)', 'Adventure'], themes: ['Action', 'Fantasy'] });
+    assert.deepStrictEqual(byId['2'].rawGenres, { source: 'gog', genres: ['Puzzle'], themes: [] });
+    assert.strictEqual(byId['3'].rawGenres, undefined);
+    assert.strictEqual(byId['5'].rawGenres, undefined);
+    assert.deepStrictEqual(r.extra.find((x) => x.id === '570').rawGenres.genres, ['Strategy']);
+    // Установленная Steam-игра есть у Steam-сканера: Galaxy-дубликат пропускается, но жанры переносятся.
+    const all = merge([{ games: [{ platform: 'steam', id: '570', title: 'Dota 2', installed: true, owned: true }] }, r], r.extra);
+    assert.strictEqual(all.filter((g) => g.platform === 'steam').length, 1);
+    assert.deepStrictEqual(all.find((g) => g.platform === 'steam').rawGenres, { source: 'gog', genres: ['Strategy'], themes: ['Action'] });
+    assert.deepStrictEqual(all.find((g) => g.platform === 'ubisoft').rawGenres.themes, ['Horror']);
+    // Дубликат по названию (другой id) тоже переносит жанры; свои жанры записи не перезаписываются.
+    const m2 = merge([{ games: [{ platform: 'epic', id: 'a', title: 'Far Cry 6', installed: true, owned: true }, { platform: 'epic', id: 'b', title: 'Own', rawGenres: { source: 'gog', genres: ['Racing'], themes: [] } }] }],
+      [{ platform: 'epic', id: 'x', title: 'Far Cry 6', rawGenres: { source: 'gog', genres: ['Shooter'], themes: [] } }, { platform: 'epic', id: 'y', title: 'Own', rawGenres: { source: 'gog', genres: ['Puzzle'], themes: [] } }]);
+    assert.strictEqual(m2.length, 2);
+    assert.deepStrictEqual(m2.find((g) => g.title === 'Far Cry 6').rawGenres.genres, ['Shooter']);
+    assert.deepStrictEqual(m2.find((g) => g.title === 'Own').rawGenres.genres, ['Racing']);
+    // Установленная GOG-игра из реестра получает жанры своей записи Galaxy.
+    const r2 = await gog.scan({ galaxyDb: dbPath, regGames: [{ _key: '1', gameID: '1', gameName: 'The Witcher 3', path: 'C:\\W3', exe: 'C:\\W3\\w.exe' }] });
+    const w3 = merge([r2], r2.extra).find((g) => g.platform === 'gog' && g.id === '1');
+    assert.ok(w3.installed && w3.rawGenres.genres.length === 2);
+  });
+
+  await test('Жанры: canon — таблицы сопоставления', () => {
+    const c = require('../src/genres/canon');
+    assert.deepStrictEqual(c.CANON_IDS, ['action', 'shooter', 'rpg', 'adventure', 'strategy', 'simulation', 'racing', 'sports', 'platformer', 'puzzle', 'fighting', 'horror', 'casual', 'indie', 'mmo', 'other']);
+    assert.ok(c.CANON.every((x) => x.id && x.label));
+    const gogCases = { 'Shooter': 'shooter', 'Role-playing (RPG)': 'rpg', 'role-playing-rpg': 'rpg', 'Role-playing': 'rpg', 'Adventure': 'adventure', 'Point-and-click': 'adventure', 'Visual Novel': 'adventure',
+      'Strategy': 'strategy', 'Real Time Strategy (RTS)': 'strategy', 'Turn-based strategy (TBS)': 'strategy', 'Tactical': 'strategy', 'MOBA': 'strategy', 'Simulator': 'simulation', 'Simulation': 'simulation',
+      'Racing': 'racing', 'Sport': 'sports', 'Sports': 'sports', 'Puzzle': 'puzzle', 'Quiz/Trivia': 'puzzle', 'Platform': 'platformer', 'Platformer': 'platformer', 'Fighting': 'fighting',
+      "Hack and slash/Beat 'em up": 'fighting', 'Indie': 'indie', 'Arcade': 'casual', 'Card & Board Game': 'casual', 'Pinball': 'casual', 'Music': 'casual', 'ACTION': 'action' };
+    for (const [k, v] of Object.entries(gogCases)) assert.strictEqual(c.mapGogGenre(k), v, k);
+    assert.strictEqual(c.mapGogGenre('Unknown thing'), null);
+    assert.strictEqual(c.mapGogTheme('action'), 'action'); assert.strictEqual(c.mapGogTheme('Horror'), 'horror'); assert.strictEqual(c.mapGogTheme('Survival horror'), 'horror');
+    assert.strictEqual(c.mapGogTheme('Fantasy'), null); assert.strictEqual(c.mapGogTheme('Open world'), null);
+    const st = { 1: 'action', 2: 'strategy', 3: 'rpg', 4: 'casual', 9: 'racing', 18: 'sports', 23: 'indie', 25: 'adventure', 28: 'simulation', 29: 'mmo', 51: 'other', 60: 'other' };
+    for (const [k, v] of Object.entries(st)) { assert.strictEqual(c.mapSteamGenre(k), v); assert.strictEqual(c.mapSteamGenre(String(k)), v, 'id-строка'); }
+    for (const k of [37, 70, 71, 72, 73, 74]) { assert.strictEqual(c.mapSteamGenre(k), null); assert.ok(c.isSteamGenreIgnored(k)); }
+    assert.strictEqual(c.mapSteamGenre(9999), null); assert.strictEqual(c.mapSteamGenre('abc'), null);
+    const cat = { 2: 'single', 1: 'multi', 36: 'multi', 49: 'multi', 20: 'multi', 37: 'multi', 47: 'multi', 9: 'coop', 38: 'coop', 39: 'coop', 48: 'coop', 28: 'controller', 18: 'controller' };
+    for (const [k, v] of Object.entries(cat)) assert.strictEqual(c.mapSteamCategory(k), v);
+    assert.strictEqual(c.mapSteamCategory(999), null);
+  });
+
+  await test('Жанры: annotate — порядок, лимит 4, other, features, пустые', () => {
+    const { annotate } = require('../src/genres');
+    const raw = (genres, themes = []) => ({ source: 'gog', genres, themes });
+    const cache = { 570: { t: 1, g: [1, 2, 37], c: [1, 9, 2] }, 10: { t: 1, miss: true }, 20: { t: 1, g: [70, 71, 37], c: [] }, 30: { t: 1, g: [58], c: [28] }, 40: { t: 1, g: [999], c: [] } };
+    const games = annotate([
+      { platform: 'steam', id: '570', title: 'Dota 2' },
+      { platform: 'steam', id: '10', title: 'CS' },
+      { platform: 'steam', id: '20', title: 'Ign' },
+      { platform: 'steam', id: '30', title: 'Soft' },
+      { platform: 'steam', id: '40', title: 'Unknown' },
+      { platform: 'steam', id: '99', title: 'NotInCache' },
+      { platform: 'gog', id: '1', title: 'W3', rawGenres: raw(['Role-playing (RPG)', 'Adventure'], ['Action', 'Fantasy']) },
+      { platform: 'gog', id: '2', title: 'Odd', rawGenres: raw(['Weird genre'], ['Fantasy']) },
+      { platform: 'gog', id: '3', title: 'ThemesOnly', rawGenres: raw([], ['Fantasy', 'Horror']) },
+      { platform: 'gog', id: '4', title: 'Many', rawGenres: raw(['Shooter', 'Racing', 'Puzzle', 'Fighting', 'Indie', 'Sport']) },
+      { platform: 'epic', id: 'e', title: 'Epic' },
+      { platform: 'steam', id: 'galaxy-xyz', title: 'BadId' },
+      { platform: 'gog', id: '5', title: 'BadRaw', rawGenres: 'oops' },
+    ], { steamCache: cache });
+    const by = Object.fromEntries(games.map((g) => [g.title, g]));
+    assert.deepStrictEqual(by['Dota 2'].genres, ['action', 'strategy']);
+    assert.deepStrictEqual(by['Dota 2'].features, ['single', 'coop', 'multi']);
+    assert.deepStrictEqual(by.CS.genres, []); assert.deepStrictEqual(by.CS.features, []);
+    assert.deepStrictEqual(by.Ign.genres, [], 'только не-жанры Steam = без жанра');
+    assert.deepStrictEqual(by.Soft.genres, ['other']); assert.deepStrictEqual(by.Soft.features, ['controller']);
+    assert.deepStrictEqual(by.Unknown.genres, ['other'], 'AC40: несопоставленное -> other');
+    assert.deepStrictEqual(by.NotInCache.genres, []);
+    assert.deepStrictEqual(by.W3.genres, ['action', 'rpg', 'adventure'], 'порядок канона');
+    assert.deepStrictEqual(by.Odd.genres, ['other']);
+    assert.deepStrictEqual(by.ThemesOnly.genres, ['horror']);
+    assert.strictEqual(by.Many.genres.length, 4);
+    assert.deepStrictEqual(by.Many.genres, ['shooter', 'racing', 'puzzle', 'fighting'], 'в 4 попадают первые по приоритету, выводятся в порядке канона');
+    assert.deepStrictEqual(by.Epic.genres, []); assert.deepStrictEqual(by.BadId.genres, []); assert.deepStrictEqual(by.BadRaw.genres, []);
+    // Galaxy раньше Steam, без повторов, other не добавляется к реальным жанрам.
+    const mix = annotate([{ platform: 'steam', id: '570', title: 'M', rawGenres: raw(['Shooter', 'Strategy']) }], { steamCache: { v: 1, steam: { 570: { t: 1, g: [1, 2, 51, 3], c: [] } } } })[0];
+    assert.deepStrictEqual(mix.genres, ['action', 'rpg', 'strategy', 'shooter'].sort((a, b) => ['action', 'shooter', 'rpg', 'adventure', 'strategy', 'simulation'].indexOf(a) - ['action', 'shooter', 'rpg', 'adventure', 'strategy', 'simulation'].indexOf(b)));
+    // Кеш пустой/отсутствует/мусор: жанры только из Galaxy, без исключений.
+    for (const sc of [undefined, null, {}, 'x', 5]) {
+      const [a, b] = annotate([{ platform: 'steam', id: '570', title: 'a', rawGenres: raw(['Racing']) }, { platform: 'steam', id: '571', title: 'b' }], { steamCache: sc });
+      assert.deepStrictEqual(a.genres, ['racing']); assert.deepStrictEqual(b.genres, []);
+    }
+    assert.deepStrictEqual(annotate([]), []); assert.doesNotThrow(() => annotate([{ title: 'no platform' }]));
+    assert.deepStrictEqual(annotate([{ platform: 'steam', id: '1', title: 'p' }])[0].genres, [], 'без опций');
+  });
+
+  // ---- E1: Steam-жанры (steam.js, cache.js, queue.js) ----
+  const gsteam = require('../src/genres/steam');
+  const { GenreCache, TTL_MS } = require('../src/genres/cache');
+  const { createQueue } = require('../src/genres/queue');
+  const stream = (text, chunk = 1000) => {
+    const buf = Buffer.from(text); let off = 0; let cancelled = false;
+    return { cancelled: () => cancelled, getReader: () => ({
+      read: async () => { if (off >= buf.length) return { done: true }; const v = new Uint8Array(buf.subarray(off, off + chunk)); off += v.length; return { done: false, value: v }; },
+      cancel: async () => { cancelled = true; }, releaseLock() {},
+    }) };
+  };
+  const resp = (status, body, extra = {}) => ({ status, ok: status >= 200 && status < 300, headers: { get: () => null }, body: stream(typeof body === 'string' ? body : JSON.stringify(body)), ...extra });
+  const okBody = (id, data) => ({ [id]: { success: true, data } });
+
+  await test('Steam genres: успешный ответ, URL без языка/ключа/cookies', async () => {
+    let seen;
+    const r = await gsteam.fetchAppGenres('570', { fetch: async (url, init) => { seen = { url, init }; return resp(200, okBody('570', { genres: [{ id: '1', description: 'Экшены' }, { id: '37', description: 'x' }], categories: [{ id: 2, description: 's' }, { id: 9, description: 'c' }] })); } });
+    assert.deepStrictEqual(r, { g: ['1', '37'], c: [2, 9] });
+    assert.strictEqual(seen.url, 'https://store.steampowered.com/api/appdetails?appids=570&filters=genres,categories');
+    assert.ok(!/[?&]l=|key=|steamid|cookie/i.test(seen.url));
+    assert.strictEqual(seen.init.redirect, 'error');
+    assert.ok(!seen.init.headers.Cookie && !seen.init.headers.cookie);
+    assert.ok(!JSON.stringify(r).includes('description'));
+  });
+  await test('Steam genres: success:false -> miss; data=[] -> пусто; нет жанров', async () => {
+    assert.deepStrictEqual(await gsteam.fetchAppGenres('1', { fetch: async () => resp(200, { 1: { success: false } }) }), { miss: true });
+    assert.deepStrictEqual(await gsteam.fetchAppGenres('2', { fetch: async () => resp(200, okBody('2', [])) }), { g: [], c: [] });
+    assert.deepStrictEqual(await gsteam.fetchAppGenres('3', { fetch: async () => resp(200, okBody('3', {})) }), { g: [], c: [] });
+  });
+  await test('Steam genres: 429/403 -> rate, 400/500/сеть/таймаут -> net, редирект -> net', async () => {
+    const kind = async (f, opts = {}) => { try { await gsteam.fetchAppGenres('570', { fetch: f, ...opts }); } catch (e) { assert.ok(e instanceof gsteam.GenreFetchError); return e.kind; } return 'none'; };
+    assert.strictEqual(await kind(async () => resp(429, '')), 'rate');
+    assert.strictEqual(await kind(async () => resp(403, '')), 'rate');
+    assert.strictEqual(await kind(async () => resp(400, '')), 'net');
+    assert.strictEqual(await kind(async () => resp(503, '')), 'net');
+    assert.strictEqual(await kind(async () => { throw new TypeError('fetch failed'); }), 'net');
+    assert.strictEqual(await kind(async (u, init) => { assert.strictEqual(init.redirect, 'error'); throw new TypeError('redirect mode is set to error'); }), 'net');
+    assert.strictEqual(await kind((u, init) => new Promise((_, rej) => init.signal.addEventListener('abort', () => rej(new Error('aborted')))), { timeoutMs: 20 }), 'net');
+    const ac = new AbortController(); ac.abort();
+    assert.strictEqual(await kind(async () => resp(200, '{}'), { signal: ac.signal }), 'abort');
+  });
+  await test('Steam genres: внешняя отмена прерывает запрос', async () => {
+    const ac = new AbortController();
+    const p = gsteam.fetchAppGenres('570', { signal: ac.signal, fetch: (u, init) => new Promise((_, rej) => init.signal.addEventListener('abort', () => rej(new Error('x')))) });
+    ac.abort();
+    await assert.rejects(p, (e) => e.kind === 'abort');
+  });
+  await test('Steam genres: большой ответ обрывается, мусор отвергается', async () => {
+    const big = resp(200, 'x'.repeat(gsteam.MAX_BODY + 10));
+    await assert.rejects(gsteam.fetchAppGenres('570', { fetch: async () => big }), (e) => e.kind === 'net');
+    const hdr = resp(200, '{}', { headers: { get: (h) => (h === 'content-length' ? String(gsteam.MAX_BODY + 1) : null) } });
+    await assert.rejects(gsteam.fetchAppGenres('570', { fetch: async () => hdr }), (e) => e.kind === 'net');
+    for (const body of ['not json', '[]', 'null', '{}', '{"570":null}', '{"570":{"success":"yes"}}', '{"570":{"success":true,"data":"x"}}', '{"571":{"success":true,"data":{}}}']) {
+      await assert.rejects(gsteam.fetchAppGenres('570', { fetch: async () => resp(200, body) }), (e) => e.kind === 'net', body);
+    }
+    // мусорные id отбрасываются, не больше 20
+    const r = await gsteam.fetchAppGenres('570', { fetch: async () => resp(200, okBody('570', { genres: [{ id: 'abc' }, { id: '3' }, null, { id: 1e9 }], categories: Array.from({ length: 30 }, (_, i) => ({ id: i })) })) });
+    assert.deepStrictEqual(r.g, ['3']); assert.strictEqual(r.c.length, 20);
+  });
+  await test('Steam genres: неверный appid не доходит до fetch', async () => {
+    let called = 0;
+    for (const bad of ['', 'abc', '12345678901', '570&x=1', '570/../', '-1', '5.5', null, undefined, {}]) {
+      await assert.rejects(gsteam.fetchAppGenres(bad, { fetch: async () => { called++; return resp(200, '{}'); } }), TypeError);
+    }
+    assert.strictEqual(called, 0);
+    assert.throws(() => gsteam.buildUrl('1 2'), TypeError);
+  });
+  await test('set-genre-fetch: строгая валидация запроса', () => {
+    assert.deepStrictEqual(gsteam.validateFetchRequest({ enabled: false }), { enabled: false });
+    for (const bad of [null, undefined, 1, 'true', [], {}, { enabled: 1 }, { enabled: 'true' }, { enabled: true, extra: 1 }, { Enabled: true }, Object.create({ enabled: true })]) {
+      assert.throws(() => gsteam.validateFetchRequest(bad), undefined, JSON.stringify(bad));
+    }
+  });
+
+  await test('GenreCache: запись/чтение, TTL, miss, чистка', () => {
+    const dir = mkTmp('gcache-'); const f = path.join(dir, 'sub', 'genres-cache.json');
+    let t = 1_000_000_000_000;
+    const c = new GenreCache(f, { now: () => t }).load();
+    assert.strictEqual(c.count, 0);
+    assert.ok(c.set('570', { g: ['1', '37'], c: [2] })); assert.ok(c.set('1', { miss: true }));
+    assert.ok(!c.set('bad', { g: [], c: [] })); assert.ok(!c.set('5', { g: 'x', c: [] }));
+    assert.ok(c.flush()); assert.ok(!c.flush(), 'без изменений не пишем');
+    assert.deepStrictEqual(fs.readdirSync(path.join(dir, 'sub')), ['genres-cache.json'], 'временных файлов не осталось');
+    const raw = JSON.parse(fs.readFileSync(f, 'utf8'));
+    assert.strictEqual(raw.v, 1); assert.deepStrictEqual(raw.steam['570'], { t, g: [1, 37], c: [2] }); assert.deepStrictEqual(raw.steam['1'], { t, miss: true });
+    t += TTL_MS - 1000;
+    const c2 = new GenreCache(f, { now: () => t }).load();
+    assert.ok(c2.has('570') && c2.has('1'));
+    t += 2000;
+    const c3 = new GenreCache(f, { now: () => t }).load();
+    assert.strictEqual(c3.count, 0, 'после 30 дней записи устарели');
+    assert.ok(!c2.has('570'), 'get сам проверяет TTL');
+    c2.clear(); assert.ok(!fs.existsSync(f)); assert.strictEqual(c2.count, 0);
+    assert.doesNotThrow(() => c2.clear());
+  });
+  await test('GenreCache: мусор в файле отбрасывается', () => {
+    const dir = mkTmp('gcache2-'); const f = path.join(dir, 'g.json');
+    const now = 2_000_000_000_000;
+    const load = (txt) => { fs.writeFileSync(f, txt); return new GenreCache(f, { now: () => now }).load(); };
+    for (const txt of ['', '{', 'null', '[]', '"x"', '{"v":2,"steam":{}}', '{"v":1}', '{"v":1,"steam":[]}']) assert.strictEqual(load(txt).count, 0, txt);
+    const c = load(JSON.stringify({ v: 1, steam: {
+      '570': { t: now, g: [1], c: [2] }, 'x': { t: now, g: [], c: [] }, '123456789012': { t: now, g: [], c: [] },
+      '2': { t: 'now', g: [], c: [] }, '3': { t: now, g: 'a', c: [] }, '4': { t: now, g: [1.5], c: [] }, '5': { t: now, g: Array(21).fill(1), c: [] },
+      '6': { t: now + 10 * 24 * 3600 * 1000, g: [], c: [] }, '7': null, '8': 5, '9': { t: now, miss: true }, '10': { t: now, g: ['3'], c: [] },
+      __proto__: { t: now, g: [], c: [] },
+    } }));
+    assert.deepStrictEqual(Object.keys(c.steam).sort(), ['10', '570', '9']);
+    assert.deepStrictEqual(c.get('10').g, [3]);
+    assert.strictEqual(c.get('toString'), null); assert.strictEqual(c.get('constructor'), null);
+  });
+  await test('GenreCache: ошибка записи не ломает старый файл', () => {
+    const dir = mkTmp('gcache3-'); const f = path.join(dir, 'g.json');
+    const c = new GenreCache(f).load(); c.set('1', { g: [], c: [] }); c.flush();
+    const before = fs.readFileSync(f, 'utf8');
+    const c2 = new GenreCache(f).load(); c2.set('2', { g: [], c: [] });
+    const orig = fs.renameSync; fs.renameSync = () => { throw new Error('boom'); };
+    try { assert.throws(() => c2.flush(), /boom/); } finally { fs.renameSync = orig; }
+    assert.strictEqual(fs.readFileSync(f, 'utf8'), before, 'исходный файл цел');
+    assert.deepStrictEqual(fs.readdirSync(dir), ['g.json'], 'временный файл удалён');
+    assert.ok(c2.dirty, 'повторим запись позже');
+  });
+
+  // Фейковые часы и таймеры: advance(ms) двигает время и выполняет сработавшие таймеры.
+  const fakeClock = () => {
+    let t = 0; let seq = 0; const timers = new Map();
+    const tick = () => new Promise((r) => setImmediate(r));
+    return {
+      now: () => t,
+      setTimer: (fn, ms) => { const id = ++seq; timers.set(id, { at: t + ms, fn }); return id; },
+      clearTimer: (id) => timers.delete(id),
+      pending: () => timers.size,
+      async advance(ms) {
+        const end = t + ms;
+        for (;;) {
+          await tick();
+          const due = [...timers.entries()].filter(([, x]) => x.at <= end).sort((a, b) => a[1].at - b[1].at)[0];
+          if (!due) break;
+          timers.delete(due[0]); t = Math.max(t, due[1].at); due[1].fn();
+        }
+        t = end; await tick();
+      },
+    };
+  };
+  const rateErr = () => Object.assign(new Error('429'), { kind: 'rate' });
+  const netErr = () => Object.assign(new Error('net'), { kind: 'net' });
+  const mkQueue = (clock, fetchOne, extra = {}) => {
+    const stored = []; const batches = []; const progress = [];
+    const q = createQueue({ fetchOne, store: (id, r) => stored.push([id, r]), onBatch: (ids) => batches.push(ids), onProgress: (p) => progress.push(p), now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer, ...extra });
+    return { q, stored, batches, progress };
+  };
+
+  await test('Queue: по умолчанию 1 запрос за раз и старты не чаще 1 раза в 3 с', async () => {
+    assert.strictEqual(require('../src/genres/queue').DEFAULTS.concurrency, 1);
+    assert.strictEqual(require('../src/genres/queue').DEFAULTS.intervalMs, 3000);
+    const clock = fakeClock(); const starts = []; let active = 0; let maxActive = 0;
+    const { q, stored } = mkQueue(clock, async (id) => {
+      starts.push([id, clock.now()]); active++; maxActive = Math.max(maxActive, active);
+      await new Promise((r) => clock.setTimer(r, 500)); active--; return { g: ['1'], c: [] };
+    });
+    q.start(['1', '2', '3', '4', '5']);
+    await clock.advance(0);
+    assert.deepStrictEqual(starts.map((s) => s[0]), ['1']);
+    await clock.advance(2900); assert.strictEqual(starts.length, 1, 'до 3 с второго запроса нет');
+    await clock.advance(200); assert.deepStrictEqual(starts.map((s) => s[0]), ['1', '2']);
+    await clock.advance(60000);
+    assert.strictEqual(starts.length, 5); assert.strictEqual(maxActive, 1);
+    for (let i = 1; i < starts.length; i++) assert.ok(starts[i][1] - starts[i - 1][1] >= 3000, 'интервал между стартами');
+    assert.strictEqual(stored.length, 5);
+    const p = q.getProgress(); assert.strictEqual(p.state, 'done'); assert.strictEqual(p.done, 5); assert.strictEqual(p.total, 5);
+  });
+  await test('Queue: параметры concurrency/intervalMs переопределяются (2 параллельно, интервал 1.5 с)', async () => {
+    const clock = fakeClock(); const starts = []; let active = 0; let maxActive = 0;
+    const { q } = mkQueue(clock, async (id) => {
+      starts.push([id, clock.now()]); active++; maxActive = Math.max(maxActive, active);
+      await new Promise((r) => clock.setTimer(r, 4000)); active--; return { g: ['1'], c: [] };
+    }, { concurrency: 2, intervalMs: 1500 });
+    q.start(['1', '2', '3', '4', '5']);
+    await clock.advance(0);
+    assert.deepStrictEqual(starts.map((s) => s[0]), ['1']);
+    await clock.advance(1500); assert.deepStrictEqual(starts.map((s) => s[0]), ['1', '2']);
+    await clock.advance(1500); assert.strictEqual(starts.length, 2, '3 активных быть не может');
+    await clock.advance(60000);
+    assert.strictEqual(starts.length, 5); assert.ok(maxActive <= 2);
+  });
+  await test('Queue: дубли appid не добавляются, прогресс и пачки', async () => {
+    const clock = fakeClock();
+    const { q, batches, progress } = mkQueue(clock, async () => ({ miss: true }), { batchSize: 2, intervalMs: 10 });
+    assert.strictEqual(q.start(['1', '2', '1', '3']), 3);
+    assert.strictEqual(q.getProgress().total, 3);
+    await clock.advance(1000);
+    assert.deepStrictEqual(batches.flat().sort(), ['1', '2', '3'], 'все appid переданы колбэку');
+    assert.ok(batches.length >= 2, 'пачки, а не одним вызовом');
+    assert.strictEqual(progress.at(-1).state, 'done'); assert.strictEqual(progress.at(-1).done, 3);
+    assert.ok(progress.some((p) => p.state === 'running'));
+  });
+  await test('Queue: 429 -> пауза 5 мин, затем 10 мин, повтор того же appid; успех сбрасывает счётчик', async () => {
+    const clock = fakeClock(); const calls = []; let n = 0;
+    const { q, stored } = mkQueue(clock, async (id) => { calls.push([id, clock.now()]); if (++n <= 2) throw rateErr(); return { g: [], c: [] }; }, { intervalMs: 1500 });
+    q.start(['10', '20']);
+    await clock.advance(1);
+    assert.strictEqual(q.getProgress().paused, true); assert.strictEqual(q.getProgress().state, 'paused');
+    await clock.advance(5 * 60 * 1000 - 100); assert.strictEqual(calls.length, 1, 'до конца паузы нет запросов');
+    await clock.advance(200);
+    assert.strictEqual(calls[1][0], '10', 'повтор того же appid'); assert.ok(calls[1][1] >= 5 * 60 * 1000);
+    assert.strictEqual(q.getProgress().paused, true, 'вторая пауза');
+    await clock.advance(10 * 60 * 1000 - 1000); assert.strictEqual(calls.length, 2);
+    await clock.advance(5000 + 10 * 60 * 1000);
+    assert.deepStrictEqual(stored.map((s) => s[0]), ['10', '20']);
+    assert.strictEqual(q.getProgress().state, 'done');
+  });
+  await test('Queue: пауза удваивается до 30 минут', async () => {
+    const clock = fakeClock(); const calls = [];
+    const { q } = mkQueue(clock, async () => { calls.push(clock.now()); throw rateErr(); }, { maxFailures: 99 });
+    q.start(['1']);
+    const MIN = 60000;
+    await clock.advance(0);
+    for (const gap of [5, 10, 20, 30, 30]) {
+      const before = calls.length;
+      await clock.advance(gap * MIN - 2000); assert.strictEqual(calls.length, before, `в паузе ${gap} мин`);
+      await clock.advance(2000); assert.strictEqual(calls.length, before + 1, `после паузы ${gap} мин`);
+    }
+    q.cancel();
+  });
+  await test('Queue: 3 неудачи подряд -> стоп до следующего запуска (rate и net)', async () => {
+    let clock = fakeClock(); let calls = 0;
+    let h = mkQueue(clock, async () => { calls++; throw rateErr(); });
+    h.q.start(['1', '2', '3']);
+    await clock.advance(60 * 60 * 1000);
+    let p = h.q.getProgress();
+    assert.strictEqual(calls, 3); assert.strictEqual(p.stopped, true); assert.strictEqual(p.error, 'rate'); assert.strictEqual(p.state, 'paused');
+    assert.strictEqual(h.q.start(['4']), 0, 'после стопа новые appid не принимаются');
+    assert.strictEqual(clock.pending(), 0, 'таймеров не осталось');
+    assert.strictEqual(h.stored.length, 0, 'ошибки в кеш не пишутся');
+    // сеть
+    clock = fakeClock(); calls = 0;
+    h = mkQueue(clock, async () => { calls++; throw netErr(); });
+    h.q.start(['1', '2', '3', '4', '5']);
+    await clock.advance(60000);
+    p = h.q.getProgress();
+    assert.strictEqual(calls, 3); assert.strictEqual(p.state, 'offline'); assert.strictEqual(p.error, 'net'); assert.strictEqual(h.stored.length, 0);
+    // успех между неудачами обнуляет счётчик
+    clock = fakeClock(); let k = 0;
+    h = mkQueue(clock, async () => { k++; if (k % 3 !== 0) throw netErr(); return { miss: true }; });
+    h.q.start(['1', '2', '3', '4', '5', '6', '7', '8', '9']);
+    await clock.advance(60000);
+    assert.ok(!h.q.getProgress().stopped, 'две неудачи, успех, две неудачи... не стоп');
+    assert.strictEqual(h.q.getProgress().done, 3);
+  });
+  await test('Queue: cancel() прерывает запросы, очищает очередь, поздние результаты игнорируются', async () => {
+    const clock = fakeClock(); let aborted = 0; const finish = [];
+    const { q, stored, progress } = mkQueue(clock, (id, { signal }) => new Promise((res, rej) => {
+      signal.addEventListener('abort', () => { aborted++; rej(Object.assign(new Error('abort'), { kind: 'abort' })); });
+      finish.push(() => res({ g: [], c: [] }));
+    }), { concurrency: 2, intervalMs: 1500 });
+    q.start(['1', '2', '3', '4']);
+    await clock.advance(1500);
+    assert.strictEqual(finish.length, 2);
+    q.cancel();
+    assert.strictEqual(aborted, 2); assert.strictEqual(q.getProgress().state, 'off'); assert.strictEqual(q.getProgress().total, 0);
+    finish.forEach((f) => f());
+    await clock.advance(60000);
+    assert.strictEqual(stored.length, 0); assert.strictEqual(finish.length, 2, 'новых запросов нет'); assert.strictEqual(clock.pending(), 0);
+    assert.strictEqual(progress.at(-1).state, 'off');
+    // после отмены можно запустить снова
+    assert.strictEqual(q.start(['9']), 1);
+    await clock.advance(10); assert.strictEqual(finish.length, 3);
+    q.cancel();
+  });
+  await test('Queue: cancel() снимает стоп; cancel отдаёт накопленные результаты пачкой', async () => {
+    const clock = fakeClock();
+    const h = mkQueue(clock, async () => ({ miss: true }), { batchSize: 100, intervalMs: 10 });
+    h.q.start(['1', '2', '3']);
+    await clock.advance(25);
+    assert.ok(h.stored.length >= 1);
+    h.q.cancel();
+    assert.deepStrictEqual(h.batches.flat(), h.stored.map((s) => s[0]), 'ничего не потеряно');
+    const clock2 = fakeClock();
+    const h2 = mkQueue(clock2, async () => { throw netErr(); });
+    h2.q.start(['1', '2', '3']); await clock2.advance(10000);
+    assert.ok(h2.q.getProgress().stopped); h2.q.cancel(); assert.ok(!h2.q.getProgress().stopped);
+    assert.strictEqual(h2.q.start(['5']), 1);
+    h2.q.cancel();
+  });
+  await test('Queue: start во время работы добавляет appid, после done — новый цикл', async () => {
+    const clock = fakeClock();
+    const { q, stored } = mkQueue(clock, async () => ({ g: [], c: [] }), { intervalMs: 10 });
+    q.start(['1', '2']); q.start(['2', '3']);
+    assert.strictEqual(q.getProgress().total, 3);
+    await clock.advance(1000); assert.strictEqual(q.getProgress().state, 'done');
+    q.start(['4']); await clock.advance(1000);
+    assert.deepStrictEqual(stored.map((s) => s[0]), ['1', '2', '3', '4']);
+    assert.strictEqual(q.getProgress().total, 1);
+  });
+
+
+  // ---- G2/G8: Retry-After, rateUntil, User-Agent ----
+  const MIN = 60000;
+  await test('Steam: parseRetryAfter — секунды, HTTP-дата, мусор, прошлое', () => {
+    const now = Date.UTC(2026, 11, 20, 12, 0, 0);
+    assert.strictEqual(gsteam.parseRetryAfter('120', now), 120000);
+    assert.strictEqual(gsteam.parseRetryAfter(' 7 ', now), 7000);
+    assert.strictEqual(gsteam.parseRetryAfter('Sun, 20 Dec 2026 12:10:00 GMT', now), 10 * MIN);
+    assert.strictEqual(gsteam.parseRetryAfter('Sun, 20 Dec 2026 11:00:00 GMT', now), 0, 'дата в прошлом');
+    for (const bad of [null, undefined, '', '-5', '1e3', '0', 'abc', '12 34', 'x'.repeat(100), 42]) assert.strictEqual(gsteam.parseRetryAfter(bad, now), 0, String(bad));
+    assert.ok(gsteam.parseRetryAfter('999999999', now) <= 24 * 3600 * 1000, 'верхняя граница');
+  });
+  await test('Steam: 429/403 несёт retryAfterMs из Retry-After (секунды и дата); без заголовка поля нет', async () => {
+    const now = () => Date.UTC(2026, 11, 20, 12, 0, 0);
+    const hdr = (v) => ({ get: (h) => (h === 'retry-after' ? v : null) });
+    for (const [status, v, ms] of [[429, '90', 90000], [403, '30', 30000], [429, 'Sun, 20 Dec 2026 12:20:00 GMT', 20 * MIN]]) {
+      const e = await gsteam.fetchAppGenres('570', { now, fetch: async () => resp(status, '', { headers: hdr(v) }) }).then(() => null, (x) => x);
+      assert.strictEqual(e.kind, 'rate'); assert.strictEqual(e.retryAfterMs, ms, `${status} ${v}`);
+    }
+    const e2 = await gsteam.fetchAppGenres('570', { fetch: async () => resp(429, '') }).then(() => null, (x) => x);
+    assert.strictEqual(e2.kind, 'rate'); assert.ok(!('retryAfterMs' in e2));
+    const e3 = await gsteam.fetchAppGenres('570', { fetch: async () => resp(429, '', { headers: hdr('мусор') }) }).then(() => null, (x) => x);
+    assert.ok(!('retryAfterMs' in e3));
+  });
+  await test('Steam: заголовок User-Agent GameLauncher/<версия>; небезопасная версия не попадает в заголовок', async () => {
+    let init;
+    await gsteam.fetchAppGenres('570', { appVersion: '1.2.3', fetch: async (_u, i) => { init = i; return resp(200, okBody('570', { genres: [], categories: [] })); } });
+    assert.strictEqual(init.headers['User-Agent'], 'GameLauncher/1.2.3');
+    assert.strictEqual(gsteam.buildUserAgent('1.0.0-beta.1+5'), 'GameLauncher/1.0.0-beta.1+5');
+    for (const bad of ['1.0\r\nX: y', 'a b', '', 'x'.repeat(40), null, 5]) assert.strictEqual(gsteam.buildUserAgent(bad), 'GameLauncher', String(bad));
+  });
+  await test('Queue: пауза = max(Retry-After, бэкофф), не больше 60 мин; onRateUntil получает время окончания', async () => {
+    const withRa = (ms) => Object.assign(new Error('429'), { kind: 'rate', retryAfterMs: ms });
+    // Retry-After больше бэкоффа (5 мин)
+    let clock = fakeClock(); let calls = []; const untils = [];
+    let h = mkQueue(clock, async () => { calls.push(clock.now()); throw withRa(12 * MIN); }, { maxFailures: 99, onRateUntil: (t) => untils.push(t) });
+    h.q.start(['1']); await clock.advance(0);
+    assert.strictEqual(calls.length, 1); assert.deepStrictEqual(untils, [12 * MIN]);
+    await clock.advance(12 * MIN - 2000); assert.strictEqual(calls.length, 1, 'ждём полные 12 мин');
+    await clock.advance(2000); assert.strictEqual(calls.length, 2);
+    h.q.cancel();
+    // Retry-After меньше бэкоффа: действует бэкофф
+    clock = fakeClock(); calls = [];
+    h = mkQueue(clock, async () => { calls.push(clock.now()); throw withRa(30000); }, { maxFailures: 99 });
+    h.q.start(['1']); await clock.advance(0);
+    await clock.advance(5 * MIN - 2000); assert.strictEqual(calls.length, 1);
+    await clock.advance(2000); assert.strictEqual(calls.length, 2);
+    await clock.advance(10 * MIN - 2000); assert.strictEqual(calls.length, 2, 'вторая пауза 10 мин');
+    await clock.advance(2000); assert.strictEqual(calls.length, 3);
+    h.q.cancel();
+    // потолок 60 мин
+    clock = fakeClock(); calls = [];
+    h = mkQueue(clock, async () => { calls.push(clock.now()); throw withRa(5 * 3600 * 1000); }, { maxFailures: 99 });
+    h.q.start(['1']); await clock.advance(0);
+    await clock.advance(60 * MIN - 2000); assert.strictEqual(calls.length, 1);
+    await clock.advance(2000); assert.strictEqual(calls.length, 2, 'не дольше 60 мин');
+    h.q.cancel();
+  });
+  await test('Queue: пауза не сбрасывается выключением (cancel) и повторным запуском; setPausedUntil только продлевает', async () => {
+    const clock = fakeClock(); let n = 0;
+    const { q } = mkQueue(clock, async () => { n++; throw rateErr(); }, { maxFailures: 99 });
+    q.start(['1']); await clock.advance(0);
+    assert.strictEqual(n, 1);
+    q.cancel();
+    assert.strictEqual(q.getPausedUntil(), 5 * MIN);
+    await clock.advance(1000);
+    assert.strictEqual(q.start(['1']), 1);
+    await clock.advance(4 * MIN); assert.strictEqual(n, 1, 'после выключения/включения запроса нет, пока идёт пауза');
+    assert.strictEqual(q.getProgress().state, 'paused'); assert.strictEqual(q.getProgress().paused, true);
+    q.setPausedUntil(1000); assert.strictEqual(q.getPausedUntil(), 5 * MIN, 'не сокращает');
+    q.setPausedUntil(8 * MIN); assert.strictEqual(q.getPausedUntil(), 8 * MIN);
+    await clock.advance(MIN + 1000); assert.strictEqual(n, 1, 'продлено до 8 мин');
+    await clock.advance(3 * MIN); assert.strictEqual(n, 2, 'после паузы запрос идёт');
+    q.cancel();
+  });
+  await test('Queue: восстановленная пауза (setPausedUntil до start) откладывает первый запрос', async () => {
+    const clock = fakeClock(); let n = 0;
+    const { q } = mkQueue(clock, async () => { n++; return { miss: true }; });
+    q.setPausedUntil(20 * MIN);
+    q.start(['1', '2']);
+    assert.strictEqual(q.getProgress().state, 'paused');
+    await clock.advance(20 * MIN - 1000); assert.strictEqual(n, 0);
+    await clock.advance(2000); assert.strictEqual(n, 1);
+    await clock.advance(10000); assert.strictEqual(q.getProgress().state, 'done');
+  });
+
+  // ---- G5/G6: кеш — rateUntil, лимиты, атомарная запись, чистка tmp ----
+  const { writeFileAtomic, cleanStaleTmp, MAX_FILE_BYTES, MAX_ENTRIES } = require('../src/genres/cache');
+  const mkdir = (p) => fs.mkdtempSync(path.join(os.tmpdir(), p));
+  await test('Cache: rateUntil сохраняется и восстанавливается; прошлое и далёкое будущее отбрасываются', () => {
+    const dir = mkdir('gl-ru-'); const f = path.join(dir, 'genres-cache.json'); let t = 1_000_000_000_000;
+    const c = new GenreCache(f, { now: () => t });
+    c.set('570', { g: ['1'], c: [2] }); c.setRateUntil(t + 20 * MIN); assert.ok(c.flush());
+    assert.strictEqual(JSON.parse(fs.readFileSync(f, 'utf8')).rateUntil, t + 20 * MIN);
+    assert.strictEqual(new GenreCache(f, { now: () => t + 5 * MIN }).load().rateUntil, t + 20 * MIN, 'после «перезапуска»');
+    assert.strictEqual(new GenreCache(f, { now: () => t + 21 * MIN }).load().rateUntil, 0, 'пауза истекла');
+    for (const bad of ['"x"', '-1', 'null', '1e300', String(t + 5 * 3600 * 1000), '{}', '[1]']) {
+      fs.writeFileSync(f, `{"v":1,"steam":{},"rateUntil":${bad}}`);
+      assert.strictEqual(new GenreCache(f, { now: () => t }).load().rateUntil, 0, bad);
+    }
+    // clear() сохраняет активную паузу, но убирает жанры; без паузы файл удаляется
+    c.clear(); const j = JSON.parse(fs.readFileSync(f, 'utf8'));
+    assert.deepStrictEqual(j.steam, {}); assert.strictEqual(j.rateUntil, t + 20 * MIN);
+    t += 30 * MIN; c.clear(); assert.ok(!fs.existsSync(f), 'без активной паузы файл удалён');
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  await test('Cache: файл больше 8 МБ считается пустым; не больше 100 000 записей', () => {
+    const dir = mkdir('gl-lim-'); const f = path.join(dir, 'genres-cache.json'); const t = Date.now();
+    const entry = { t, g: [1], c: [2] };
+    fs.writeFileSync(f, JSON.stringify({ v: 1, steam: { 570: entry }, pad: 'x'.repeat(MAX_FILE_BYTES + 10) }));
+    assert.ok(fs.statSync(f).size > MAX_FILE_BYTES);
+    assert.strictEqual(new GenreCache(f).load().count, 0, 'большой файл не читается');
+    const steam = {}; for (let i = 0; i < MAX_ENTRIES + 500; i++) steam[String(100 + i)] = entry;
+    fs.writeFileSync(f, JSON.stringify({ v: 1, steam }));
+    assert.ok(fs.statSync(f).size < MAX_FILE_BYTES, 'файл в пределах размера: ' + fs.statSync(f).size);
+    const c = new GenreCache(f).load();
+    assert.strictEqual(c.count, MAX_ENTRIES);
+    assert.strictEqual(c.set('7', { miss: true }), false, 'новые записи сверх лимита отклоняются');
+    assert.strictEqual(c.set('100', { miss: true }), true, 'существующую запись можно обновить');
+    assert.strictEqual(c.count, MAX_ENTRIES);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  await test('writeFileAtomic: без остатков tmp; при ошибке rename tmp удаляется, прежний файл цел', () => {
+    const dir = mkdir('gl-at-'); const f = path.join(dir, 'a.json');
+    writeFileAtomic(f, '{"a":1}'); writeFileAtomic(f, '{"a":2}');
+    assert.strictEqual(fs.readFileSync(f, 'utf8'), '{"a":2}'); assert.deepStrictEqual(fs.readdirSync(dir), ['a.json']);
+    const target = path.join(dir, 'isdir'); fs.mkdirSync(target); fs.writeFileSync(path.join(target, 'x'), '1'); // rename файла поверх непустого каталога падает
+    assert.throws(() => writeFileAtomic(target, 'data'));
+    assert.deepStrictEqual(fs.readdirSync(dir).sort(), ['a.json', 'isdir'], 'tmp удалён');
+    // fsync вызывается до rename
+    const calls = []; const o = { f: fs.fsyncSync, r: fs.renameSync };
+    fs.fsyncSync = (...a) => { calls.push('fsync'); return o.f(...a); }; fs.renameSync = (...a) => { calls.push('rename'); return o.r(...a); };
+    try { writeFileAtomic(f, '{}'); } finally { fs.fsyncSync = o.f; fs.renameSync = o.r; }
+    assert.deepStrictEqual(calls, ['fsync', 'rename']);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  await test('cleanStaleTmp: удаляет только наши *.tmp, чужие файлы не трогает', () => {
+    const dir = mkdir('gl-tmp-');
+    const ours = ['settings.json.123.tmp', 'library-cache.json.4.tmp', 'epic-catalog.json.99999.tmp', 'ui-state.json.1.tmp', 'genres-cache.json.77.tmp'];
+    const keep = ['settings.json', 'library-cache.json', 'other.tmp', 'settings.json.tmp', 'settings.json.x.tmp', 'notes.json.1.tmp', 'settings.json.1.tmp.bak', 'genres-cache.json'];
+    for (const n of [...ours, ...keep]) fs.writeFileSync(path.join(dir, n), 'x');
+    assert.strictEqual(cleanStaleTmp(dir), ours.length);
+    assert.deepStrictEqual(fs.readdirSync(dir).sort(), [...keep].sort());
+    assert.strictEqual(cleanStaleTmp(path.join(dir, 'nope')), 0, 'нет каталога — не ошибка');
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
   console.log(`\n${passed} passed`);
 })();

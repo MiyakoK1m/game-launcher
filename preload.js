@@ -23,6 +23,14 @@ contextBridge.exposeInMainWorld('api', {
     return ipcRenderer.invoke('set-auto-update', req); // как есть — строго валидирует main
   },
   onUpdateStatus: (cb) => ipcRenderer.on('update-status', (_e, st) => cb(st)),
+  getGenresState: () => ipcRenderer.invoke('get-genres-state'),
+  setGenreFetch: (req) => {
+    if (!req || typeof req !== 'object') throw new Error('setGenreFetch: ожидается объект { enabled: boolean }');
+    return ipcRenderer.invoke('set-genre-fetch', req); // как есть — строго валидирует main
+  },
+  clearGenreCache: () => ipcRenderer.invoke('clear-genre-cache'),
+  onGenresProgress: (cb) => ipcRenderer.on('genres-progress', (_e, p) => cb(p)),
+  onGenresUpdated: (cb) => ipcRenderer.on('genres-updated', (_e, list) => cb(list)),
   isWindowVisible: () => ipcRenderer.invoke('is-window-visible'),
   onWindowShown: (cb) => ipcRenderer.on('window-shown', () => cb()),
   quitApp: () => ipcRenderer.invoke('quit-app'),
