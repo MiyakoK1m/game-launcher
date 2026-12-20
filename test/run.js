@@ -1334,6 +1334,68 @@ const test = async (name, fn) => {
     assert.deepStrictEqual(calls, ['fsync', 'rename']);
     fs.rmSync(dir, { recursive: true, force: true });
   });
+  await test('writeFileAtomic: rename повторяется при EPERM/EBUSY/EACCES (до 5 попыток), затем бросает исходную ошибку и удаляет tmp', () => {
+    const dir = mkdir('gl-rt-'); const f = path.join(dir, 'a.json');
+    const orig = fs.renameSync;
+    try {
+      for (const code of ['EPERM', 'EBUSY', 'EACCES']) {
+        let n = 0;
+        fs.renameSync = (...a) => { if (++n <= 4) { const e = new Error(code + ' busy'); e.code = code; throw e; } return orig(...a); };
+        writeFileAtomic(f, '{"ok":"' + code + '"}');
+        assert.strictEqual(n, 5, code + ': 4 отказа и успех с 5-й попытки');
+        assert.strictEqual(fs.readFileSync(f, 'utf8'), '{"ok":"' + code + '"}');
+      }
+      let n = 0; const err = Object.assign(new Error('locked'), { code: 'EPERM' });
+      fs.renameSync = () => { n++; throw err; };
+      assert.throws(() => writeFileAtomic(f, 'new'), (e) => e === err, 'бросается исходная ошибка');
+      assert.strictEqual(n, 5, 'ровно 5 попыток');
+      assert.deepStrictEqual(fs.readdirSync(dir), ['a.json'], 'tmp удалён');
+      assert.strictEqual(fs.readFileSync(f, 'utf8'), '{"ok":"EACCES"}', 'прежний файл цел');
+      n = 0; const other = Object.assign(new Error('nope'), { code: 'ENOSPC' });
+      fs.renameSync = () => { n++; throw other; };
+      assert.throws(() => writeFileAtomic(f, 'x'), (e) => e === other);
+      assert.strictEqual(n, 1, 'прочие ошибки без повторов');
+    } finally { fs.renameSync = orig; }
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  await test("writeFileAtomic: tmp открывается с 'wx'; существующий tmp (в т. ч. symlink) удаляется без перезаписи цели", () => {
+    const dir = mkdir('gl-wx-'); const f = path.join(dir, 'a.json'); const tmp = `${f}.${process.pid}.tmp`;
+    const flags = []; const origOpen = fs.openSync;
+    fs.openSync = (p, fl, ...r) => { if (p === tmp) flags.push(fl); return origOpen(p, fl, ...r); };
+    try {
+      fs.writeFileSync(tmp, 'stale');
+      writeFileAtomic(f, 'fresh');
+      assert.deepStrictEqual(flags, ['wx', 'wx'], 'первая попытка EEXIST, повтор один раз');
+      assert.strictEqual(fs.readFileSync(f, 'utf8'), 'fresh');
+      assert.deepStrictEqual(fs.readdirSync(dir), ['a.json']);
+      if (process.platform !== 'win32') {
+        const victim = path.join(dir, 'victim.txt'); fs.writeFileSync(victim, 'secret');
+        fs.symlinkSync(victim, tmp);
+        writeFileAtomic(f, 'again');
+        assert.strictEqual(fs.readFileSync(victim, 'utf8'), 'secret', 'цель symlink не тронута');
+        assert.strictEqual(fs.readFileSync(f, 'utf8'), 'again');
+      }
+    } finally { fs.openSync = origOpen; }
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  await test('writeFileAtomic QA: tmp-каталог не удаляется и не ломает запись цели; пауза при отказах rename не дольше ~0,3 с', () => {
+    const dir = mkdir('gl-qa-'); const f = path.join(dir, 'a.json'); const tmp = `${f}.${process.pid}.tmp`;
+    fs.writeFileSync(f, 'old');
+    fs.mkdirSync(tmp); fs.writeFileSync(path.join(tmp, 'keep.txt'), 'k');
+    assert.throws(() => writeFileAtomic(f, 'new'), 'каталог с именем tmp: ошибка, не молчаливый успех');
+    assert.strictEqual(fs.readFileSync(f, 'utf8'), 'old', 'прежний файл цел');
+    assert.ok(fs.existsSync(path.join(tmp, 'keep.txt')), 'чужой каталог не тронут (tmp не создан нами)');
+    fs.rmSync(tmp, { recursive: true, force: true });
+    const orig = fs.renameSync; let n = 0;
+    fs.renameSync = () => { n++; throw Object.assign(new Error('busy'), { code: 'EBUSY' }); };
+    const t0 = Date.now();
+    try { assert.throws(() => writeFileAtomic(f, 'x'), /busy/); } finally { fs.renameSync = orig; }
+    const dt = Date.now() - t0;
+    assert.strictEqual(n, 5);
+    assert.ok(dt >= 250 && dt < 1500, 'блокировка главного потока ~4x75 мс, было ' + dt + ' мс');
+    assert.deepStrictEqual(fs.readdirSync(dir), ['a.json']);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
   await test('cleanStaleTmp: удаляет только наши *.tmp, чужие файлы не трогает', () => {
     const dir = mkdir('gl-tmp-');
     const ours = ['settings.json.123.tmp', 'library-cache.json.4.tmp', 'epic-catalog.json.99999.tmp', 'ui-state.json.1.tmp', 'genres-cache.json.77.tmp'];

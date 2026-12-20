@@ -11,20 +11,47 @@ const MAX_FILE_BYTES = 8 * 1024 * 1024; // файл больше — счита�
 const MAX_ENTRIES = 100000;
 const MAX_RATE_MS = 60 * 60 * 1000 + 60 * 1000; // rateUntil дальше часа (с запасом) — мусор
 
-// Атомарная запись: tmp `${file}.${pid}.tmp` + fsync + rename; при ошибке tmp удаляется.
+// Синхронная пауза (запись атомарная и синхронная; вызывается редко и только при сбое rename).
+function sleepSync(ms) {
+  try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); } catch { /* ignore */ }
+}
+const RENAME_RETRY_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+const RENAME_ATTEMPTS = 5;     // всего попыток rename
+const RENAME_PAUSE_MS = 75;    // пауза между попытками (антивирус, OneDrive на Windows держат файл)
+
+function renameWithRetry(from, to) {
+  for (let attempt = 1; ; attempt++) {
+    try { fs.renameSync(from, to); return; } catch (e) {
+      if (attempt >= RENAME_ATTEMPTS || !e || !RENAME_RETRY_CODES.has(e.code)) throw e;
+      sleepSync(RENAME_PAUSE_MS);
+    }
+  }
+}
+
+// Открывает tmp с 'wx' (не следует по symlink и не перезаписывает чужой файл); если tmp уже есть (остаток аварии) — удаляет и повторяет один раз.
+function openTmpExclusive(tmp) {
+  try { return fs.openSync(tmp, 'wx'); } catch (e) {
+    if (!e || e.code !== 'EEXIST') throw e;
+    fs.unlinkSync(tmp); // у symlink удаляется сама ссылка, не цель
+    return fs.openSync(tmp, 'wx');
+  }
+}
+
+// Атомарная запись: tmp `${file}.${pid}.tmp` ('wx') + fsync + rename (с повтором при EPERM/EBUSY/EACCES); при ошибке tmp удаляется.
 function writeFileAtomic(filePath, data) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const tmp = `${filePath}.${process.pid}.tmp`;
   let fd = null;
+  let created = false;
   try {
-    fd = fs.openSync(tmp, 'w');
+    fd = openTmpExclusive(tmp); created = true;
     fs.writeFileSync(fd, data);
     fs.fsyncSync(fd);
     fs.closeSync(fd); fd = null;
-    fs.renameSync(tmp, filePath);
+    renameWithRetry(tmp, filePath);
   } catch (e) {
     if (fd !== null) { try { fs.closeSync(fd); } catch { /* ignore */ } }
-    try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+    if (created) { try { fs.unlinkSync(tmp); } catch { /* ignore */ } }
     throw e;
   }
 }

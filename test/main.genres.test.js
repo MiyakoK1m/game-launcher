@@ -467,6 +467,57 @@ const appids = (h) => h.fetches.map((f) => /appids=(\d+)/.exec(f.url)[1]);
     await h.dispose();
   });
 
+  await test('before-quit: очередь жанров отменяется до сброса, новых запросов к Steam нет', async () => {
+    const h = createHarness({ steamGames: STEAM_GAMES, fetch: okFetch });
+    await h.ready(); await h.invoke('scan');
+    await advance(16000, 500);
+    assert.strictEqual((await h.invoke('get-genres-state')).progress.state, 'running');
+    h.beforeQuit();
+    const n = h.fetches.length;
+    await advance(30000, 500);
+    assert.strictEqual(h.fetches.length, n, 'после before-quit запросов к Steam нет');
+    assert.notStrictEqual((await h.invoke('get-genres-state')).progress.state, 'running');
+    await h.dispose();
+  });
+
+  await test('scan: сбой записи library-cache.json не превращает успешный скан в ошибку', async () => {
+    const h = createHarness({ steamGames: STEAM_GAMES, fetch: okFetch });
+    await h.ready();
+    const origFsync = fs.fsyncSync; const origErr = console.error; const logged = [];
+    fs.fsyncSync = () => { throw new Error('disk full'); }; console.error = (...a) => logged.push(a.join(' '));
+    let res;
+    try { res = await h.invoke('scan'); } finally { fs.fsyncSync = origFsync; console.error = origErr; }
+    assert.ok(res && res.games && res.games.length, 'скан вернул библиотеку');
+    assert.ok(logged.some((m) => /disk full/.test(m)), 'ошибка залогирована');
+    await h.dispose();
+  });
+
+  await test('scan QA: сбой только epic-catalog.json не ломает скан; сбой library-cache.json дозаписывается при before-quit', async () => {
+    const h = createHarness({ steamGames: STEAM_GAMES, fetch: okFetch });
+    await h.ready();
+    const origRen = fs.renameSync; const origErr = console.error; const logged = [];
+    fs.renameSync = (a, b) => { if (/epic-catalog\.json$/.test(String(b))) throw Object.assign(new Error('ENOSPC cat'), { code: 'ENOSPC' }); return origRen(a, b); };
+    console.error = (...a) => logged.push(a.join(' '));
+    let res;
+    try { res = await h.invoke('scan'); } finally { fs.renameSync = origRen; console.error = origErr; }
+    assert.ok(res && res.games && res.games.length, 'скан успешен');
+    assert.ok(logged.some((m) => /ENOSPC cat/.test(m)));
+    assert.ok(!fs.readdirSync(path.dirname(h.file('settings.json'))).some((n) => /\.tmp$/.test(n)), 'tmp не остался');
+    await h.dispose();
+    // сбой library-cache.json: файла нет, при before-quit (диск снова доступен) он записывается
+    const h2 = createHarness({ steamGames: STEAM_GAMES, fetch: okFetch });
+    await h2.ready();
+    const origFs = fs.fsyncSync; const origErr2 = console.error; console.error = () => {};
+    fs.fsyncSync = () => { throw new Error('disk full'); };
+    try {
+      try { await h2.invoke('scan'); } finally { fs.fsyncSync = origFs; }
+      assert.ok(!fs.existsSync(h2.file('library-cache.json')), 'кеш не записан');
+      h2.beforeQuit();
+    } finally { console.error = origErr2; }
+    assert.ok(fs.existsSync(h2.file('library-cache.json')), 'libraryDirty=true: кеш записан при выходе');
+    await h2.dispose();
+  });
+
   await test('G4: settings.json и epic-catalog пишутся атомарно (без *.tmp), прежний файл не портится при сбое записи', async () => {
     const h = createHarness({ steamGames: STEAM_GAMES, fetch: okFetch });
     await h.ready();

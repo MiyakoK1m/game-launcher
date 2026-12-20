@@ -309,10 +309,10 @@ async function runScan() {
       },
       log: (m) => win && win.webContents.send('scan-progress', m),
     });
-    writeJson('epic-catalog.json', catalogCache);
+    try { writeJson('epic-catalog.json', catalogCache); } catch (e) { console.error('Кеш каталога Epic:', e); } // сбой записи кеша не ломает скан
     if (genresCache) annotate(result.games, { steamCache: genresCache.asFile() }); // кеш мог пополниться за время скана
     library = result;
-    saveLibraryNow();
+    try { saveLibraryNow(); } catch (e) { libraryDirty = true; console.error('Кеш библиотеки:', e); } // скан удался, даже если кеш не записался
     return result;
   })();
   try { const r = await scanning; startGenreFetch(); return r; } finally { scanning = null; }
@@ -554,6 +554,7 @@ app.on('second-instance', (_e, argv) => {
 let quitInstallTried = false; // попытка установки при выходе делается один раз за запуск
 app.on('before-quit', (event) => {
   quitting = true;
+  try { genresQueue.cancel(); } catch (e) { console.error('Очередь жанров:', e); } // при installOnQuit запросы к Steam не идут
   try { if (genresCache) genresCache.flush(); } catch (e) { console.error('Кеш жанров:', e); }
   flushLibrarySave();
   if (sessionEnding || quitInstallTried || !updater || !updater.canInstallOnQuit()) return;

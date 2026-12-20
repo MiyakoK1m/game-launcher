@@ -330,7 +330,7 @@ function cardEls(games) {
   if (missing.length) {
     cardTpl.innerHTML = missing.map((g) => cardHtml(g, 0, null)).join('');
     const els = cardTpl.content.children;
-    missing.forEach((g, k) => cardCache.set(g, els[k]));
+    missing.forEach((g, k) => { els[k]._nh = nameHtml(g.title, null); cardCache.set(g, els[k]); }); // _nh = то, что уже записано в .name (без подсветки)
   }
   return games.map((g) => cardCache.get(g));
 }
