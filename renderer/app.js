@@ -277,7 +277,7 @@ function updateText(u) {
     case 'available': return u.version ? `Доступна версия ${u.version}, загрузка…` : 'Доступна новая версия, загрузка…';
     case 'downloading': return `Загрузка${u.version ? ` версии ${u.version}` : ''}: ${u.percent == null ? 0 : u.percent}%`;
     case 'downloaded': return u.message || (u.version ? `Версия ${u.version} загружена, готова к установке` : 'Обновление загружено, готово к установке');
-    case 'not-available': return 'У вас последняя версия';
+    case 'not-available': return u.message || 'У вас последняя версия';
     case 'error': return u.message || 'Не удалось проверить обновления';
     case 'unsupported': return UPDATE_UNSUPPORTED[u.reason] || u.message || 'Автообновление недоступно';
     default: return 'Ещё не проверялось';
@@ -307,7 +307,7 @@ function applyUpdateStatus(st) {
   if (st.state === 'downloaded' && st.message) toast(st.message, true); // установка не запустилась: кнопка остаётся доступной
   else if (st.state === 'downloaded' && was !== 'downloaded') toast(`Обновление${st.version ? ` ${st.version}` : ''} готово — перезапустите лаунчер`);
   else if (st.state === 'error' && st.manual) toast(updateText(updateState), true); // ошибки фоновой проверки не навязываем — только строка статуса
-  else if (st.state === 'not-available' && st.manual) toast('У вас последняя версия');
+  else if (st.state === 'not-available' && st.manual) toast(st.message || 'У вас последняя версия');
   renderUpdate();
 }
 async function loadUpdate() {

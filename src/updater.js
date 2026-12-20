@@ -63,13 +63,49 @@ function validateAutoUpdateRequest(req) {
 }
 
 const NET_RE = /net::|ENOTFOUND|ECONN|ETIMEDOUT|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|socket hang up|ERR_INTERNET|getaddrinfo/i;
-// Короткое сообщение без стека и без подробностей: в UI не выводим сырой текст сетевых ошибок.
-function errorMessage(err) {
-  const raw = String((err && (err.message || err.code)) || err || '');
-  if (NET_RE.test(raw) || (err && typeof err.code === 'string' && NET_RE.test(err.code))) return 'Нет связи с GitHub. Проверьте подключение к интернету.';
-  const first = raw.split('\n')[0].trim().slice(0, 120);
-  return first ? `Не удалось проверить обновления: ${first}` : 'Не удалось проверить обновления';
+const NO_RELEASES_TEXT = 'Пока нет опубликованных версий';
+const NO_UPDATE_FILE_TEXT = 'В последнем релизе нет файла обновления';
+
+function httpStatus(err, raw) {
+  if (err && Number.isInteger(err.statusCode)) return err.statusCode;
+  const c = err && typeof err.code === 'string' ? /^HTTP_ERROR_(\d{3})$/.exec(err.code) : null;
+  if (c) return Number(c[1]);
+  const m = /\b(?:HttpError:\s*|HTTP error:\s*)?(403|404|429|5\d\d)\s+[A-Za-z]/.exec(raw);
+  return m ? Number(m[1]) : null;
 }
+
+// Разбор ошибки electron-updater: { kind: 'none' (не ошибка, состояние not-available) | 'error', message }.
+// Коды: ERR_UPDATER_NO_PUBLISHED_VERSIONS ("No published versions on GitHub") — релизов ещё нет;
+// ERR_UPDATER_CHANNEL_FILE_NOT_FOUND (404 на latest.yml) — в релизе нет файла обновления;
+// ERR_UPDATER_LATEST_VERSION_NOT_FOUND — обёртка над ошибкой запроса последней версии (при 404 — релизов нет).
+function classifyError(err, opts) {
+  try { return classifyErrorUnsafe(err, opts); } catch { return { kind: 'error', message: 'Не удалось проверить обновления' }; }
+}
+function classifyErrorUnsafe(err, opts) {
+  const prefix = opts && opts.phase === 'downloading' ? 'Не удалось загрузить обновление' : 'Не удалось проверить обновления';
+  const msg = err && typeof err === 'object' && typeof err.message === 'string' ? err.message : '';
+  const codeStr = err && typeof err === 'object' && typeof err.code === 'string' ? err.code : '';
+  const raw = typeof err === 'string' ? err : (msg || codeStr);
+  const code = codeStr;
+  if (code === 'ERR_UPDATER_NO_PUBLISHED_VERSIONS' || /^No published versions on GitHub/i.test(raw)) return { kind: 'none', message: NO_RELEASES_TEXT };
+  if (code === 'ERR_UPDATER_CHANNEL_FILE_NOT_FOUND') return { kind: 'none', message: NO_UPDATE_FILE_TEXT };
+  // Обёртка GitHubProvider: "...please ensure a production release exists: ${e.stack || e.message}" — статус смотрим только в первой строке, после исключения сетевых ошибок.
+  const firstLine = raw.split('\n')[0];
+  // electron-updater оборачивает её ещё раз в ERR_UPDATER_INVALID_RELEASE_FEED («Cannot parse releases feed: …») — первая строка та же.
+  if ((code === 'ERR_UPDATER_LATEST_VERSION_NOT_FOUND' || code === 'ERR_UPDATER_INVALID_RELEASE_FEED') && !NET_RE.test(firstLine) && /exists:\s*(?:HttpError:\s*)?404\b/i.test(firstLine)) return { kind: 'none', message: NO_RELEASES_TEXT };
+  if (NET_RE.test(raw) || NET_RE.test(code)) return { kind: 'error', message: 'Нет связи с GitHub. Проверьте подключение к интернету.' };
+  const st = httpStatus(err, raw.split('\nXML:\n')[0]); // XML фида (заметки к релизам) в разбор статуса не берём
+  if (st === 429 || (st === 403 && /rate limit|<html|<!doctype/i.test(raw)) || /rate limit exceeded/i.test(raw)) return { kind: 'error', message: 'GitHub временно ограничил число запросов. Попробуйте позже.' };
+  if (st === 403) return { kind: 'error', message: 'GitHub отказал в доступе к обновлениям (403). Попробуйте позже.' };
+  if (st === 404) return { kind: 'error', message: 'Файлы обновления не найдены на GitHub (404).' };
+  if (st && st >= 500) return { kind: 'error', message: 'Сервер GitHub временно недоступен. Попробуйте позже.' };
+  // Неизвестная ошибка: только короткая причина из первой строки (без стека, HTML и путей).
+  const first = firstLine.trim();
+  if (!first || /<\s*(html|!doctype)/i.test(first)) return { kind: 'error', message: prefix };
+  return { kind: 'error', message: `${prefix}: ${first.slice(0, 120)}` };
+}
+// Короткое сообщение без стека и без подробностей: в UI не выводим сырой текст сетевых ошибок.
+function errorMessage(err) { return classifyError(err).message; }
 
 function installErrorMessage(err) {
   const raw = String((err && (err.message || err.code)) || err || '');
@@ -78,7 +114,7 @@ function installErrorMessage(err) {
 }
 
 // Маппинг событий autoUpdater в статус для renderer. Возвращает null для неизвестных событий.
-function mapEvent(name, payload) {
+function mapEvent(name, payload, ctx) {
   const p = payload || {};
   switch (name) {
     case 'checking-for-update': return { state: 'checking' };
@@ -89,7 +125,10 @@ function mapEvent(name, payload) {
       return { state: 'downloading', percent: Number.isFinite(n) ? Math.max(0, Math.min(100, Math.round(n))) : 0 };
     }
     case 'update-downloaded': return { state: 'downloaded', version: typeof p.version === 'string' ? p.version : null, percent: 100 };
-    case 'error': return { state: 'error', message: errorMessage(payload) };
+    case 'error': {
+      const c = classifyError(payload, { phase: ctx && ctx.phase });
+      return c.kind === 'none' ? { state: 'not-available', message: c.message } : { state: 'error', message: c.message };
+    }
     default: return null;
   }
 }
@@ -207,6 +246,7 @@ function createUpdater(deps) {
   let checking = false;
   let installing = false;
   let installTimer = null;   // таймаут «quitAndInstall молча проигнорирован / приложение не вышло»
+  let errorSeen = false;     // в текущей проверке уже пришло событие 'error'
   let retried = false;       // следующий запуск таймера уже был повтором после ошибки
   let downloadedInfo = null; // payload update-downloaded (путь к файлу и sha512)
   let status = { state: support.supported ? 'idle' : 'unsupported', version: null, percent: null, message: support.supported ? null : UNSUPPORTED_TEXT[support.reason], manual: false };
@@ -237,7 +277,8 @@ function createUpdater(deps) {
 
   function onEvent(name, payload) {
     if (installing && name === 'error') { failInstall(payload); return; }
-    const m = mapEvent(name, payload);
+    if (name === 'error') errorSeen = true;
+    const m = mapEvent(name, payload, { phase: ['available', 'downloading'].includes(status.state) ? 'downloading' : status.state });
     if (!m) return;
     if (status.state === 'downloaded' && m.state !== 'downloaded') return; // загруженное обновление не затираем поздними событиями
     if (name === 'update-downloaded') downloadedInfo = payload && typeof payload === 'object' ? payload : null;
@@ -250,11 +291,12 @@ function createUpdater(deps) {
     if (['available', 'downloading', 'downloaded'].includes(status.state)) return getInfo(); // уже идёт загрузка или всё готово
     checking = true;
     manual = !!isManual;
+    errorSeen = false;
     try {
       const res = await au.checkForUpdates();
       if (res == null && status.state === 'checking') emit({ state: 'not-available' }); // updater неактивен — событий не будет
     } catch (e) {
-      if (status.state !== 'error') emit({ state: 'error', message: errorMessage(e) }); // обычно 'error' уже пришёл событием
+      if (!errorSeen && status.state !== 'error') emit(mapEvent('error', e, { phase: 'checking' })); // обычно 'error' уже пришёл событием
     } finally {
       checking = false;
     }
@@ -366,6 +408,6 @@ function createUpdater(deps) {
 
 module.exports = {
   CHECK_INTERVAL_MS, RETRY_AFTER_ERROR_MS, START_DELAY_MS, HIDDEN_START_DELAY_MS, PRODUCT_NAME, INSTALL_START_TIMEOUT_MS, STATES, UNSUPPORTED_TEXT,
-  decideSupport, validateAutoUpdateRequest, errorMessage, installErrorMessage, mapEvent, expectedInstallerSha512,
+  decideSupport, validateAutoUpdateRequest, errorMessage, classifyError, NO_RELEASES_TEXT, NO_UPDATE_FILE_TEXT, installErrorMessage, mapEvent, expectedInstallerSha512,
   evaluateSignatureOutput, verifyInstallerSignature, unsupportedInfo, createUpdater,
 };

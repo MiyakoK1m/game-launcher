@@ -26,7 +26,7 @@ window.api = { getState: async()=>({library:{games,notes:[],scannedAt:Date.now()
  getAutostart: async()=>({...window.__auto}),
  setAutostart: async r=>{ window.__autoCalls.push(r); if(window.__autoFail) throw new Error("Error invoking remote method 'set-autostart': Error: нет доступа"); if(window.__autoIgnore) return {...window.__auto}; if(window.__autoBlock){ window.__auto={...window.__auto,enabled:false,hidden:false,blockedBySystem:true}; return {...window.__auto}; } window.__auto={...window.__auto,enabled:r.enabled,hidden:r.enabled&&r.hidden&&!window.__hiddenFail}; return {...window.__auto}; },
  getUpdateState: async()=>({...window.__upd}),
- checkForUpdates: async()=>{ window.__updCalls.push('check'); if(window.__updFail) throw new Error("Error invoking remote method 'check-for-updates': Error: Запрос отклонён"); window.__upd={...window.__upd,state:'not-available',manual:true}; if(window.__updCb) window.__updCb({state:'not-available',version:null,percent:null,message:null,manual:true}); return {...window.__upd}; },
+ checkForUpdates: async()=>{ window.__updCalls.push('check'); if(window.__updFail) throw new Error("Error invoking remote method 'check-for-updates': Error: Запрос отклонён"); window.__upd={...window.__upd,state:'not-available',manual:true,message:window.__updMsg||null}; if(window.__updCb) window.__updCb({state:'not-available',version:null,percent:null,message:window.__updMsg||null,manual:true}); return {...window.__upd}; },
  installUpdate: async()=>{ window.__updCalls.push('install'); return true; },
  setAutoUpdate: async r=>{ window.__updCalls.push(['auto',r]); window.__upd={...window.__upd,autoUpdate:r.enabled}; return {...window.__upd}; },
  onUpdateStatus: cb=>{ window.__updCb=cb; },
@@ -294,8 +294,50 @@ async def t_update_error_toast(b, errs):
     await pg.evaluate("window.__updCb({state:'error',message:'Нет связи с GitHub.',manual:true})"); await pg.wait_for_timeout(60)
     cls = await pg.get_attribute('#toast', 'class')
     check('err' in cls and 'hidden' not in cls and 'Нет связи' in await pg.text_content('#toast'), 'ручная ошибка — тост')
+    # нет релизов: not-available с текстом — обычный тост (не err) при ручной, тихо в фоне
+    await pg.evaluate("document.getElementById('toast').className='toast hidden'")
+    await pg.evaluate("window.__updCb({state:'not-available',message:'Пока нет опубликованных версий',manual:false})"); await pg.wait_for_timeout(60)
+    check('Пока нет опубликованных версий' in await pg.text_content('#uStatus'), f'статус «нет релизов»: {await pg.text_content("#uStatus")!r}')
+    check('hidden' in await pg.get_attribute('#toast', 'class'), 'фон: тоста нет')
+    await pg.evaluate("window.__updCb({state:'not-available',message:'Пока нет опубликованных версий',manual:true})"); await pg.wait_for_timeout(60)
+    cls = await pg.get_attribute('#toast', 'class')
+    check('err' not in cls.split() and 'hidden' not in cls and 'Пока нет опубликованных версий' in await pg.text_content('#toast'), f'ручная: обычный тост ({cls!r})')
     await pg.evaluate("window.__updFail=true"); await pg.click('#btnCheckUpdate'); await pg.wait_for_timeout(100)
     t = await pg.text_content('#toast'); check('Запрос отклонён' in t and 'Error invoking' not in t, f'тост IPC-ошибки: {t!r}')
+
+async def t_update_no_releases(b, errs):
+    NR = 'Пока нет опубликованных версий'
+    pg = await page(b, errs, [], pre="window.__updMsg='%s';" % NR)
+    await pg.click('#btnSettings'); await pg.wait_for_timeout(100)
+    await pg.evaluate("document.getElementById('toast').className='toast hidden'")
+    # ручная проверка кнопкой: статус «нет версий», тост обычный (не err), кнопка снова доступна
+    await pg.click('#btnCheckUpdate'); await pg.wait_for_timeout(150)
+    cls = (await pg.get_attribute('#toast', 'class')).split()
+    check(await pg.text_content('#uStatus') == NR, f'статус: {await pg.text_content("#uStatus")!r}')
+    check('err' not in cls and 'hidden' not in cls and NR in await pg.text_content('#toast'), f'тост обычный: {cls}')
+    check(await pg.is_enabled('#btnCheckUpdate') and await pg.is_visible('#btnCheckUpdate'), 'кнопка проверки доступна')
+    check(await pg.is_hidden('#btnInstallUpdate') and await pg.is_hidden('#btnUpdateBadge'), 'кнопок установки нет')
+    # красный тост нигде не появлялся в течение серии событий
+    await pg.evaluate("document.getElementById('toast').className='toast hidden'")
+    for manual in ('false', 'false', 'false'):
+        await pg.evaluate("window.__updCb({state:'checking',manual:%s})" % manual)
+        await pg.evaluate("window.__updCb({state:'not-available',message:'%s',manual:%s})" % (NR, manual)); await pg.wait_for_timeout(40)
+    check('hidden' in await pg.get_attribute('#toast', 'class'), 'фон: серия «нет версий» — тоста нет')
+    check(await pg.text_content('#uStatus') == NR, 'фон: статус остаётся')
+    # релиз появился: статус переходит, старый текст не остаётся
+    await pg.evaluate("window.__updCb({state:'available',version:'0.2.0'})"); await pg.wait_for_timeout(40)
+    t = await pg.text_content('#uStatus'); check('0.2.0' in t and 'нет опубликованных' not in t, f'available: {t!r}')
+    check(await pg.is_disabled('#btnCheckUpdate'), 'кнопка заблокирована на загрузке')
+    await pg.evaluate("window.__updCb({state:'downloading',version:'0.2.0',percent:30})"); await pg.wait_for_timeout(40)
+    check('30%' in await pg.text_content('#uStatus'), 'downloading')
+    await pg.evaluate("window.__updCb({state:'downloaded',version:'0.2.0',percent:100})"); await pg.wait_for_timeout(40)
+    check(await pg.is_visible('#btnInstallUpdate') and await pg.is_visible('#btnUpdateBadge'), 'кнопка и бейдж после загрузки')
+    check('err' not in (await pg.get_attribute('#toast', 'class')).split(), 'тост о готовности не красный')
+    # пустое/длинное/HTML-сообщение об ошибке не ломает вёрстку и не исполняется
+    await pg.evaluate("window.__updCb({state:'error',message:'<img src=x onerror=window.__xss=1>'+'я'.repeat(500),manual:false})"); await pg.wait_for_timeout(60)
+    check(await pg.evaluate('window.__xss') is None, 'HTML в статусе не исполняется')
+    await pg.evaluate("window.__updCb({state:'error',message:null,manual:true})"); await pg.wait_for_timeout(60)
+    check('Не удалось проверить обновления' in await pg.text_content('#uStatus'), 'error без message — русский текст по умолчанию')
 
 async def t_update_unsupported(b, errs):
     for reason, word in (('portable', 'Портативная'), ('dev', 'разработки')):
@@ -327,6 +369,7 @@ TESTS = [('1', 'Загрузка списка папок в textarea', t_load), 
  ('14', 'Обновления: версия, переключатель, ручная проверка', t_update_block),
  ('15', 'Обновления: статусы, кнопка и бейдж «Перезапустить и обновить»', t_update_statuses),
  ('16', 'Обновления: ошибки (тост только при ручной проверке)', t_update_error_toast),
+ ('16b', 'Обновления: нет опубликованных версий — статус, без красного тоста, переход к available', t_update_no_releases),
  ('17', 'Обновления: portable/dev — пояснение, без кнопок', t_update_unsupported),
  ('18', 'Обновления: бейдж при старте с загруженным обновлением', t_update_startup_downloaded)]
 
