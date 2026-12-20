@@ -61,6 +61,7 @@ function saveSettings(s) {
     epicAuth: enc(s.epicAuth ? JSON.stringify(s.epicAuth) : null),
     extraGameDirs: s.extraGameDirs || [], // не секрет — хранится открыто
     autoUpdate: s.autoUpdate !== false,
+    autostartHidden: (readJson('settings.json', {}) || {}).autostartHidden === true, // не теряем при пересохранении
   });
 }
 const publicSettings = (s) => ({
@@ -137,17 +138,28 @@ const loginOpts = (hidden) => {
 };
 function readAutostart() {
   const supported = process.platform === 'win32';
-  const plain = loginOpts(false), hid = loginOpts(true);
-  const none = { registered: false, blocked: false };
-  // getLoginItemSettings не принимает name на Windows — наш пункт выбираем по launchItems[].name внутри interpretLoginSettings.
-  const get = (o) => { try { return autostart.interpretLoginSettings(app.getLoginItemSettings({ path: o.path, args: o.args })); } catch { return none; } };
-  return { supported, portable: plain.portable, ...autostart.combineSettings(supported ? get(plain) : none, supported ? get(hid) : none) };
+  const plain = loginOpts(false);
+  let loginSettings = null;
+  if (supported) {
+    // getLoginItemSettings не принимает name, а openAtLogin читает значение под AppUserModelId — наш пункт ищем в launchItems.
+    // Ключи (--hidden) Electron в args не отдаёт, поэтому «свёрнутым» берём из settings.json (autostartHidden).
+    try { loginSettings = autostart.interpretLoginSettings(app.getLoginItemSettings({ path: plain.path, args: plain.args }), { name: autostart.LOGIN_ITEM_NAME, path: plain.path, args: plain.args }); } catch { loginSettings = null; }
+  }
+  const settingsHidden = (readJson('settings.json', {}) || {}).autostartHidden === true; // raw, без расшифровки секретов
+  return autostart.computeAutostartState({ loginSettings, settingsHidden, supported, portable: plain.portable });
 }
 function writeAutostart({ enabled, hidden }) {
   if (process.platform !== 'win32') throw new Error('Автозапуск доступен только в Windows');
   const o = loginOpts(enabled && hidden);
+  if (!enabled) {
+    // Старые записи без name лежат под AppUserModelId. Electron удаляет значение Run по имени (= AUMID), path/args не учитывает,
+    // поэтому одного вызова достаточно. Наше значение GameLauncher удаляется вызовом ниже (openAtLogin:false с name).
+    if (!process.defaultApp) { try { app.setLoginItemSettings({ openAtLogin: false }); } catch { /* ignore */ } } // в dev-режиме AUMID общий для Electron — не трогаем
+  }
+  // Имя одно и то же — значение Run перезаписывается при смене варианта (plain/hidden), второй пункт не появляется.
   // enabled:true заодно снимает отключение в Диспетчере задач (StartupApproved).
   app.setLoginItemSettings({ openAtLogin: enabled, path: o.path, args: o.args, name: autostart.LOGIN_ITEM_NAME });
+  try { writeJson('settings.json', { ...(readJson('settings.json', {}) || {}), autostartHidden: !!(enabled && hidden) }); } catch (e) { console.error(e); }
   return readAutostart();
 }
 

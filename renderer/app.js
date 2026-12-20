@@ -232,7 +232,7 @@ function applySettings(s) {
 const autostartState = { enabled: false, hidden: false, supported: true, portable: false, blockedBySystem: false, loaded: false, busy: false };
 const AUTOSTART_HINT = 'При включённом автозапуске закрытие окна сворачивает лаунчер в трей; выйти можно из меню значка в трее.';
 const AUTOSTART_BLOCKED_HINT = 'Автозапуск отключён в Диспетчере задач. Включите переключатель заново, чтобы вернуть.';
-const lastAutostartHidden = () => localStorage.getItem('autostartHidden') === '1'; // последний выбор «свёрнутым»
+const lastAutostartHidden = () => localStorage.getItem('autostartHidden') === '1'; // подсказка для повторного включения; источник истины — ответ main
 function renderAutostart() {
   const a = autostartState;
   $('#sAutostart').checked = a.enabled;
@@ -255,7 +255,10 @@ async function changeAutostart(enabled, hidden) {
   renderAutostart();
   try {
     Object.assign(autostartState, await window.api.setAutostart({ enabled, hidden }), { loaded: true });
-    if (enabled) localStorage.setItem('autostartHidden', hidden ? '1' : '0'); // запоминаем только применённый выбор
+    if (enabled && autostartState.enabled) localStorage.setItem('autostartHidden', autostartState.hidden ? '1' : '0'); // запоминаем только применённое main значение
+    if (enabled && !autostartState.enabled && !autostartState.blockedBySystem) toast('Не удалось включить автозапуск', true);
+    else if (enabled && autostartState.blockedBySystem) toast('Автозапуск отключён в Диспетчере задач', true);
+    else if (enabled && hidden && autostartState.enabled && !autostartState.hidden) toast('Не удалось включить запуск свёрнутым', true);
   } catch (e) {
     toast(ipcMsg(e), true);
   }

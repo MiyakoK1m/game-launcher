@@ -31,24 +31,48 @@ function combineState(plainOn, hiddenOn) {
   return { enabled: !!(plainOn || hiddenOn), hidden: !!hiddenOn };
 }
 
-// Разбор ответа app.getLoginItemSettings(): зарегистрирован ли наш пункт и не отключён ли он в Диспетчере задач
-// («Параметры → Автозагрузка»). launchItems фильтруем по имени, если они есть; иначе — executableWillLaunchAtLogin.
-function interpretLoginSettings(s, name = LOGIN_ITEM_NAME) {
-  if (!s || typeof s !== 'object') return { registered: false, blocked: false };
-  const registered = !!s.openAtLogin;
-  if (!registered) return { registered: false, blocked: false };
-  const items = Array.isArray(s.launchItems) ? s.launchItems.filter((i) => i && typeof i.name === 'string' && i.name.toLowerCase() === String(name).toLowerCase()) : [];
-  const enabledBySystem = items.length ? items.some((i) => i.enabled !== false) : s.executableWillLaunchAtLogin !== false;
-  return { registered: true, blocked: !enabledBySystem };
+const normPath = (p) => String(p == null ? '' : p).trim().replace(/^"+|"+$/g, '').replace(/\//g, '\\').toLowerCase();
+// Electron (CommandLine::GetArgs) отдаёт в args только позиционные аргументы: всё, что начинается с --, - или /, считается ключом
+// и отбрасывается. Поэтому запись `"app.exe" --hidden` приходит как args: [].
+const isSwitch = (x) => typeof x === 'string' && /^(--|-|\/)/.test(x.trim());
+const positionalArgs = (a) => (Array.isArray(a) ? a.filter((x) => !isSwitch(x)) : a);
+const samePositional = (a, b) => {
+  const x = positionalArgs(a), y = positionalArgs(b);
+  return Array.isArray(x) && Array.isArray(y) && x.length === y.length && x.every((v, i) => normPath(v) === normPath(y[i]));
+};
+
+// Разбор ответа app.getLoginItemSettings({ path, args }). На Windows Electron считает openAtLogin по значению Run под
+// AppUserModelId, а наша запись лежит под именем LOGIN_ITEM_NAME — поэтому ищем её в launchItems (name + scope + path +
+// позиционные args; ключи вроде --hidden в args не приходят, вариант «свёрнутым» по ним не различить).
+// Запасной путь (launchItems нет/пуст): openAtLogin/executableWillLaunchAtLogin; на Windows практически недостижим
+// (launchItems там всегда массив), оставлен для других платформ и неожиданного ответа.
+function interpretLoginSettings(s, { name = LOGIN_ITEM_NAME, path, args } = {}) {
+  const off = { registered: false, blocked: false };
+  if (!s || typeof s !== 'object') return off;
+  if (!Array.isArray(s.launchItems) || s.launchItems.length === 0) {
+    if (!s.openAtLogin) return off;
+    return { registered: true, blocked: s.executableWillLaunchAtLogin === false };
+  }
+  const wantName = String(name).toLowerCase();
+  const mine = s.launchItems.filter((i) => i && typeof i === 'object'
+    && typeof i.name === 'string' && i.name.toLowerCase() === wantName
+    && (i.scope === undefined || i.scope === 'user')
+    && (path === undefined || normPath(i.path) === normPath(path))
+    && (args === undefined || samePositional(i.args || [], args)));
+  if (!mine.length) return off;
+  return { registered: true, blocked: !mine.some((i) => i.enabled !== false) };
 }
 
-// Итог для UI: enabled = зарегистрирован и не заблокирован системой; blockedBySystem — зарегистрирован, но отключён.
-function combineSettings(plain, hidden) {
-  const p = plain || { registered: false, blocked: false };
-  const h = hidden || { registered: false, blocked: false };
-  const registered = p.registered || h.registered;
-  const blocked = registered && (p.registered ? p.blocked : true) && (h.registered ? h.blocked : true);
-  return { enabled: registered && !blocked, hidden: h.registered, blockedBySystem: blocked };
+// Итог для UI. hidden — применённое значение, сохранённое в settings.json (autostartHidden): из реестра/Electron его не прочитать.
+function computeAutostartState({ loginSettings, settingsHidden, supported, portable } = {}) {
+  const l = supported && loginSettings ? loginSettings : { registered: false, blocked: false };
+  return {
+    supported: !!supported,
+    portable: !!portable,
+    enabled: l.registered && !l.blocked,
+    hidden: l.registered && settingsHidden === true,
+    blockedBySystem: l.registered && l.blocked,
+  };
 }
 
-module.exports = { HIDDEN_ARG, LOGIN_ITEM_NAME, parseArgv, loginItemOptions, validateRequest, combineState, interpretLoginSettings, combineSettings };
+module.exports = { HIDDEN_ARG, LOGIN_ITEM_NAME, parseArgv, loginItemOptions, validateRequest, combineState, interpretLoginSettings, computeAutostartState };

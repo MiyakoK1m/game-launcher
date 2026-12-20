@@ -24,7 +24,7 @@ window.api = { getState: async()=>({library:{games,notes:[],scannedAt:Date.now()
      if(!out.includes(p)) out.push(p);} if(out.length>20) throw new Error('Не больше 20 папок'); dirs=out; }
    return {steamApiKeySet:false,steamId:s.steamId||'',epicUser:null,extraGameDirs:dirs}; },
  getAutostart: async()=>({...window.__auto}),
- setAutostart: async r=>{ window.__autoCalls.push(r); if(window.__autoFail) throw new Error("Error invoking remote method 'set-autostart': Error: нет доступа"); window.__auto={...window.__auto,enabled:r.enabled,hidden:r.enabled&&r.hidden}; return {...window.__auto}; },
+ setAutostart: async r=>{ window.__autoCalls.push(r); if(window.__autoFail) throw new Error("Error invoking remote method 'set-autostart': Error: нет доступа"); if(window.__autoIgnore) return {...window.__auto}; if(window.__autoBlock){ window.__auto={...window.__auto,enabled:false,hidden:false,blockedBySystem:true}; return {...window.__auto}; } window.__auto={...window.__auto,enabled:r.enabled,hidden:r.enabled&&r.hidden&&!window.__hiddenFail}; return {...window.__auto}; },
  getUpdateState: async()=>({...window.__upd}),
  checkForUpdates: async()=>{ window.__updCalls.push('check'); if(window.__updFail) throw new Error("Error invoking remote method 'check-for-updates': Error: Запрос отклонён"); window.__upd={...window.__upd,state:'not-available',manual:true}; if(window.__updCb) window.__updCb({state:'not-available',version:null,percent:null,message:null,manual:true}); return {...window.__upd}; },
  installUpdate: async()=>{ window.__updCalls.push('install'); return true; },
@@ -188,6 +188,67 @@ async def t_autostart_portable_err(b, errs):
     check('нет доступа' in t and 'Error invoking' not in t, f'тост ошибки: {t!r}')
 
 
+async def t_autostart_not_applied(b, errs):
+    pg = await page(b, errs, [])
+    await pg.click('#btnSettings'); await pg.wait_for_timeout(100)
+    await pg.evaluate('window.__autoIgnore=true')
+    await pg.click('#sAutostart'); await pg.wait_for_timeout(200)
+    check(not await pg.is_checked('#sAutostart'), 'если система не включила — переключатель выключен')
+    t = await pg.text_content('#toast'); cls = await pg.get_attribute('#toast', 'class')
+    check('Не удалось включить автозапуск' in t and 'err' in cls, f'тост о неудаче: {t!r}')
+
+
+async def t_autostart_enable_flows(b, errs):
+    pg = await page(b, errs, [], pre='window.__auto0=1;')
+    await pg.click('#btnSettings'); await pg.wait_for_timeout(100)
+    await pg.click('#sAutostart'); await pg.wait_for_timeout(200)
+    check(await pg.is_checked('#sAutostart'), 'включение: переключатель вкл')
+    check(await pg.evaluate('window.__autoCalls.at(-1)') == {'enabled': True, 'hidden': False}, 'включение: аргументы')
+    await pg.keyboard.press('Escape'); await pg.click('#btnSettings'); await pg.wait_for_timeout(150)
+    check(await pg.is_checked('#sAutostart'), 'после переоткрытия переключатель держится')
+    await pg.click('#sAutostart'); await pg.wait_for_timeout(200)
+    check(not await pg.is_checked('#sAutostart'), 'выключение: переключатель выкл')
+    check(await pg.evaluate('window.__autoCalls.at(-1)') == {'enabled': False, 'hidden': False}, 'выключение: аргументы')
+    await pg.click('#sAutostart'); await pg.wait_for_timeout(150)
+    await pg.click('#sAutostartHidden'); await pg.wait_for_timeout(200)
+    check(await pg.is_checked('#sAutostart') and await pg.is_checked('#sAutostartHidden'), 'свёрнутым: оба вкл')
+    check(await pg.evaluate('window.__autoCalls.at(-1)') == {'enabled': True, 'hidden': True}, 'свёрнутым: аргументы')
+    # main ответил enabled:false -> переключатели выкл, выбор не запоминается
+    await pg.click('#sAutostart'); await pg.wait_for_timeout(150)
+    await pg.evaluate('window.__autoIgnore=true; localStorage.removeItem("autostartHidden")')
+    await pg.click('#sAutostart'); await pg.wait_for_timeout(200)
+    check(not await pg.is_checked('#sAutostart') and await pg.is_disabled('#sAutostartHidden'), 'ответ enabled:false: переключатели выкл')
+    check(await pg.evaluate('localStorage.getItem("autostartHidden")') is None, 'неприменённый выбор не запоминается')
+
+
+async def t_autostart_blocked_response(b, errs):
+    pg = await page(b, errs, [], pre='window.__auto0=1;')
+    await pg.click('#btnSettings'); await pg.wait_for_timeout(100)
+    await pg.evaluate('window.__autoBlock=true')
+    await pg.click('#sAutostart'); await pg.wait_for_timeout(200)
+    check(not await pg.is_checked('#sAutostart'), 'blockedBySystem: переключатель выкл')
+    check('Диспетчере задач' in await pg.text_content('#autostartHint'), 'blockedBySystem: подсказка')
+    t = await pg.text_content('#toast'); cls = await pg.get_attribute('#toast', 'class')
+    check('Диспетчере задач' in t and 'err' in cls, f'blockedBySystem: тост {t!r}')
+    check('Не удалось включить' not in t, 'общий тост не перекрывает причину')
+
+
+async def t_autostart_hidden_not_applied(b, errs):
+    pg = await page(b, errs, [], pre='window.__auto0=1;')
+    await pg.click('#btnSettings'); await pg.wait_for_timeout(100)
+    await pg.click('#sAutostart'); await pg.wait_for_timeout(150)
+    await pg.evaluate('window.__hiddenFail=true')
+    await pg.click('#sAutostartHidden'); await pg.wait_for_timeout(200)
+    check(await pg.is_checked('#sAutostart') and not await pg.is_checked('#sAutostartHidden'), 'hidden:false в ответе: «свёрнутым» не отмечен')
+    t = await pg.text_content('#toast'); cls = await pg.get_attribute('#toast', 'class')
+    check('свёрнутым' in t and 'err' in cls, f'тост о неудаче «свёрнутым»: {t!r}')
+    # применилось — флажок держится после переоткрытия настроек (значение из main)
+    await pg.evaluate('window.__hiddenFail=false')
+    await pg.click('#sAutostartHidden'); await pg.wait_for_timeout(200)
+    await pg.keyboard.press('Escape'); await pg.click('#btnSettings'); await pg.wait_for_timeout(150)
+    check(await pg.is_checked('#sAutostartHidden'), '«свёрнутым» держится после переоткрытия')
+
+
 async def t_update_block(b, errs):
     pg = await page(b, errs, [])
     await pg.click('#btnSettings'); await pg.wait_for_timeout(150)
@@ -257,6 +318,10 @@ TESTS = [('1', 'Загрузка списка папок в textarea', t_load), 
  ('9', 'Кнопка «Запустить напрямую (exe)» на экране игры', t_fallback),
  ('10', 'Автозапуск: переключатели, вложенный, аргументы setAutostart', t_autostart),
  ('11', 'Автозапуск: подсказка portable, откат при ошибке', t_autostart_portable_err),
+ ('11b', 'Автозапуск: система не применила — тост', t_autostart_not_applied),
+ ('11c', 'Автозапуск: вкл/выкл/свёрнутым/enabled:false', t_autostart_enable_flows),
+ ('11d', 'Автозапуск: ответ blockedBySystem — подсказка и тост', t_autostart_blocked_response),
+ ('11e', 'Автозапуск: «свёрнутым» не применилось — тост, держится после переоткрытия', t_autostart_hidden_not_applied),
  ('12', 'Автозапуск: блокировка системой, запоминание «свёрнутым»', t_autostart_blocked_memory),
  ('13', 'Автозапуск: блокировка переключателей на время вызова', t_autostart_busy),
  ('14', 'Обновления: версия, переключатель, ручная проверка', t_update_block),

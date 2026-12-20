@@ -304,56 +304,112 @@ const test = async (name, fn) => {
     assert.deepStrictEqual(autostart.combineState(false, true), { enabled: true, hidden: true });
   });
 
-  await test('автозапуск: interpretLoginSettings/combineSettings (отключение в Диспетчере задач)', () => {
-    const I = autostart.interpretLoginSettings, C = autostart.combineSettings;
-    // имя записи в реестре сравнивается без учёта регистра; элементы без name игнорируются
-    assert.deepStrictEqual(I({ openAtLogin: true, launchItems: [{ name: 'gamelauncher', enabled: false }, { enabled: true }] }), { registered: true, blocked: true });
-    assert.deepStrictEqual(I({ openAtLogin: true, launchItems: [{ enabled: false }], executableWillLaunchAtLogin: true }), { registered: true, blocked: false });
-    const off = { registered: false, blocked: false };
+  await test('автозапуск: interpretLoginSettings (форма данных Electron: args без ключей)', () => {
+    const I0 = autostart.interpretLoginSettings;
+    const EXE = 'C:\\Users\\Me\\AppData\\Local\\Programs\\Game Launcher\\Game Launcher.exe';
+    const exp = { path: EXE, args: [] };
+    const I = (s, o = exp) => I0(s, { name: 'GameLauncher', ...o });
+    const off = { registered: false, blocked: false }, on = { registered: true, blocked: false };
+    const item = (o = {}) => ({ name: 'GameLauncher', path: EXE, args: [], scope: 'user', enabled: true, ...o });
+    // таблица: строка в реестре -> что вернёт Electron (path без кавычек, args — только позиционные)
+    const table = [
+      ['"EXE"', { args: [] }],
+      ['"EXE" --hidden', { args: [] }],
+      ['"EXE" /hidden', { args: [] }],
+      ['"EXE" -x --hidden', { args: [] }],
+    ];
+    for (const [reg, el] of table) assert.deepStrictEqual(I({ launchItems: [item(el)] }), on, reg);
+    assert.deepStrictEqual(autostart.loginItemOptions({ execPath: EXE, hidden: true }).args, ['--hidden']);
+    // запрошенные args (plain или с --hidden) сравниваются без ключей
+    assert.deepStrictEqual(I({ launchItems: [item()] }, { path: EXE, args: ['--hidden'] }), on);
+    // регрессия: openAtLogin (под AppUserModelId) false, но наш пункт в launchItems есть
+    assert.deepStrictEqual(I({ openAtLogin: false, executableWillLaunchAtLogin: true, launchItems: [item()] }), on);
+    assert.deepStrictEqual(I({ openAtLogin: false, launchItems: [item({ name: 'gamelauncher' })] }), on);
+    assert.deepStrictEqual(I({ openAtLogin: true, launchItems: [item({ name: 'Other' })] }), off);
+    // путь: регистр, кавычки, слэши
+    assert.deepStrictEqual(I({ launchItems: [item({ path: EXE.toUpperCase() })] }), on);
+    assert.deepStrictEqual(I({ launchItems: [item({ path: '"' + EXE + '"' })] }), on);
+    assert.deepStrictEqual(I({ launchItems: [item({ path: EXE.replace(/\\/g, '/') })] }), on);
+    assert.deepStrictEqual(I({ launchItems: [item({ path: 'D:\\Other.exe' })] }), off);
+    // отключено в Диспетчере задач
+    assert.deepStrictEqual(I({ launchItems: [item({ enabled: false })] }), { registered: true, blocked: true });
+    assert.deepStrictEqual(I({ launchItems: [item({ enabled: false }), item({ name: 'Other' })] }), { registered: true, blocked: true });
+    assert.deepStrictEqual(I({ launchItems: [item({ scope: 'machine' })] }), off);
+    // запасной путь: launchItems нет/пуст
     assert.deepStrictEqual(I({ openAtLogin: false }), off);
     assert.deepStrictEqual(I(null), off);
-    assert.deepStrictEqual(I({ openAtLogin: true, executableWillLaunchAtLogin: true, launchItems: [{ name: 'GameLauncher', enabled: true }] }), { registered: true, blocked: false });
-    assert.deepStrictEqual(I({ openAtLogin: true, executableWillLaunchAtLogin: false, launchItems: [{ name: 'GameLauncher', enabled: false }] }), { registered: true, blocked: true });
-    // чужой элемент с тем же exe не влияет, если наш включён
-    assert.deepStrictEqual(I({ openAtLogin: true, launchItems: [{ name: 'Other', enabled: false }, { name: 'GameLauncher', enabled: true }] }), { registered: true, blocked: false });
-    // нет launchItems — смотрим executableWillLaunchAtLogin
+    assert.deepStrictEqual(I({ openAtLogin: true, launchItems: [] }), on);
     assert.deepStrictEqual(I({ openAtLogin: true, executableWillLaunchAtLogin: false }), { registered: true, blocked: true });
-    assert.deepStrictEqual(I({ openAtLogin: true }), { registered: true, blocked: false });
-    assert.deepStrictEqual(C(off, off), { enabled: false, hidden: false, blockedBySystem: false });
-    assert.deepStrictEqual(C({ registered: true, blocked: false }, off), { enabled: true, hidden: false, blockedBySystem: false });
-    assert.deepStrictEqual(C(off, { registered: true, blocked: false }), { enabled: true, hidden: true, blockedBySystem: false });
-    assert.deepStrictEqual(C({ registered: true, blocked: true }, off), { enabled: false, hidden: false, blockedBySystem: true });
-    assert.deepStrictEqual(C(off, { registered: true, blocked: true }), { enabled: false, hidden: true, blockedBySystem: true });
+    assert.deepStrictEqual(I({ openAtLogin: true }), on);
+    assert.deepStrictEqual(I({ openAtLogin: false, launchItems: [] }), off);
+    // дубли: достаточно одного включённого
+    assert.deepStrictEqual(I({ launchItems: [item({ enabled: false }), item()] }), on);
+    // portable
+    const PORT = 'D:\\Игры\\GL portable.exe';
+    assert.deepStrictEqual(I({ launchItems: [item({ path: PORT })] }, { path: PORT, args: [] }), on);
+    assert.deepStrictEqual(I({ launchItems: [item()] }, { path: PORT, args: [] }), off);
+    assert.deepStrictEqual(I({ launchItems: [item({ path: PORT })] }), off);
+    assert.deepStrictEqual(I({ launchItems: [item({ path: PORT.toUpperCase() })] }, { path: PORT, args: [] }), on);
+    // запуск из исходников: позиционный аргумент appPath (ключ --hidden Electron не отдаёт)
+    const SRC = { path: EXE, args: ['C:\\src\\game launcher'] };
+    assert.deepStrictEqual(I({ launchItems: [item({ args: ['C:\\src\\game launcher'] })] }, SRC), on);
+    assert.deepStrictEqual(I({ launchItems: [item({ args: ['"C:\\src\\game launcher"'] })] }, SRC), on);
+    assert.deepStrictEqual(I({ launchItems: [item({ args: ['C:\\src\\game launcher'] })] }, { path: EXE, args: ['C:\\src\\game launcher', '--hidden'] }), on);
+    assert.deepStrictEqual(I({ launchItems: [item({ args: ['C:\\src\\game', 'launcher'] })] }, SRC), off);
+    assert.deepStrictEqual(I({ launchItems: [item({ args: [] })] }, SRC), off);
+    assert.deepStrictEqual(I({ launchItems: [item({ args: ['C:\\src\\game launcher'] })] }), off);
+    assert.deepStrictEqual(I({ launchItems: [item({ args: undefined })] }), on);
+    assert.deepStrictEqual(I({ launchItems: [item({ args: null })] }), on);
+    assert.deepStrictEqual(I({ launchItems: [item({ args: 'x' })] }), off);
+    // мусор в launchItems
+    const junk = [null, undefined, 0, '', 'GameLauncher', [], {}, { name: null }, { name: 5 }, { name: '' }, { path: EXE }, { enabled: true }];
+    assert.deepStrictEqual(I({ openAtLogin: true, launchItems: junk }), off);
+    assert.deepStrictEqual(I({ launchItems: [...junk, item()] }), on);
+    assert.deepStrictEqual(I({ launchItems: [{ name: 'GameLauncher' }] }), off);
+    assert.deepStrictEqual(I({ launchItems: [{ name: 'GameLauncher' }] }, {}), on);
+    assert.deepStrictEqual(I({ launchItems: [{ name: 'GameLauncher', path: EXE, args: [] }] }), on);
+    assert.deepStrictEqual(I({ launchItems: [item({ enabled: undefined })] }), on);
+    assert.deepStrictEqual(I({ launchItems: [item({ enabled: null })] }), on);
+    assert.deepStrictEqual(I({ launchItems: [item({ scope: '' })] }), off);
+    assert.deepStrictEqual(I({ launchItems: [item({ name: ' GameLauncher ' })] }), off);
+    for (const bad of [undefined, 0, '', 'x', [], true]) assert.deepStrictEqual(I(bad), off, String(bad));
+    assert.deepStrictEqual(I({ launchItems: 'GameLauncher' }), off);
+    assert.deepStrictEqual(I({ openAtLogin: true, launchItems: {} }), on);
+    // пустые строки в path
+    assert.deepStrictEqual(I({ launchItems: [item({ path: '' })] }), off);
+    assert.deepStrictEqual(I({ launchItems: [item({ path: '' })] }, { path: '', args: [] }), on);
+    assert.deepStrictEqual(I({ launchItems: [item({ args: [''] })] }), off);
+    assert.deepStrictEqual(I({ launchItems: [item({ path: null })] }, { path: '', args: [] }), on);
+    // чужое AUMID-значение при openAtLogin=true не делает наш пункт включённым
+    assert.deepStrictEqual(I({ openAtLogin: true, executableWillLaunchAtLogin: true, launchItems: [item({ name: 'com.squirrel.GL' })] }), off);
     assert.strictEqual(autostart.LOGIN_ITEM_NAME, 'GameLauncher');
   });
 
-  await test('QA автозапуск: краевые случаи argv/path/args/combineState/validateRequest', () => {
-    assert.strictEqual(autostart.parseArgv(['a.exe', '--bigpicture', '--hidden']).hidden, true); // не первым
-    assert.strictEqual(autostart.parseArgv(['--hidden', 'x']).hidden, true);
-    assert.strictEqual(autostart.parseArgv(['--HIDDEN']).hidden, true); // L-1: регистр не важен
-    assert.strictEqual(autostart.parseArgv(['x', '--BigPicture']).bigpicture, true);
-    for (const a of [['-hidden'], ['--hidden=1'], [' --hidden'], ['--hidden '], [''], [null], [{}]]) assert.strictEqual(autostart.parseArgv(a).hidden, false, JSON.stringify(a)); 
-    for (const a of [null, 'x', 5, {}, []]) assert.deepStrictEqual(autostart.parseArgv(a), { hidden: false, bigpicture: false });
-    assert.deepStrictEqual(autostart.parseArgv(['--hidden', '--bigpicture']), { hidden: true, bigpicture: true });
-    const E = 'C:\\Users\\Олег Ким\\AppData\\Local\\Game Launcher\\Game Launcher.exe';
-    assert.strictEqual(autostart.loginItemOptions({ execPath: E, hidden: false }).path, E); // кириллица и пробелы
-    assert.strictEqual(autostart.loginItemOptions({ execPath: E, portableFile: '', hidden: false }).portable, false);
-    assert.strictEqual(autostart.loginItemOptions({ execPath: E, portableFile: undefined, hidden: true }).path, E);
-    assert.strictEqual(autostart.loginItemOptions({ execPath: E, portableFile: 42, hidden: false }).portable, false);
-    assert.strictEqual(autostart.loginItemOptions({ execPath: E, portableFile: null, hidden: false }).portable, false);
-    assert.deepStrictEqual(autostart.loginItemOptions({ execPath: E, appPath: '', hidden: false }).args, []);
-    assert.deepStrictEqual(autostart.loginItemOptions({ execPath: E, appPath: 'C:\\src', hidden: false }).args, ['C:\\src']);
-    assert.deepStrictEqual(autostart.loginItemOptions({ execPath: E, hidden: 'yes' }).args, ['--hidden']); // truthy; строгость — на validateRequest
-    const P = 'D:\\Игры\\GL portable.exe';
-    assert.deepStrictEqual(autostart.loginItemOptions({ execPath: E, portableFile: P, hidden: false }), { path: P, args: [], portable: true });
-    // чтение (hidden=false) и запись (hidden=true) отличаются только args
-    assert.deepStrictEqual(autostart.loginItemOptions({ execPath: E, hidden: true }).args.slice(-1), ['--hidden']);
-    assert.deepStrictEqual(autostart.combineState(true, true), { enabled: true, hidden: true });
-    assert.deepStrictEqual(autostart.combineState(undefined, undefined), { enabled: false, hidden: false });
-    assert.deepStrictEqual(autostart.combineState(1, 0), { enabled: true, hidden: false });
-    assert.deepStrictEqual(autostart.validateRequest({ enabled: false, hidden: true }), { enabled: false, hidden: true });
-    assert.deepStrictEqual(autostart.validateRequest({ enabled: true, hidden: true, evil: '--x' }), { enabled: true, hidden: true }); // лишние поля отбрасываются
-    for (const bad of [0, 1, '', true, () => {}, { enabled: undefined, hidden: true }, { enabled: new Boolean(true), hidden: false }, { enabled: NaN, hidden: false }, { hidden: false }]) assert.throws(() => autostart.validateRequest(bad));
+  await test('автозапуск: computeAutostartState (hidden из settings.json)', () => {
+    const C = autostart.computeAutostartState;
+    const on = { registered: true, blocked: false }, off = { registered: false, blocked: false }, blk = { registered: true, blocked: true };
+    // регрессия: после setAutostart({enabled:true, hidden:true}) read возвращает hidden:true (Electron ключ --hidden не отдаёт,
+    // registered приходит из launchItems, hidden — из сохранённого settings.autostartHidden)
+    const EXE = 'C:\\GL\\Game Launcher.exe';
+    const req = autostart.validateRequest({ enabled: true, hidden: true });
+    const opts = autostart.loginItemOptions({ execPath: EXE, hidden: req.enabled && req.hidden });
+    assert.deepStrictEqual(opts.args, ['--hidden']);
+    const electronItems = { launchItems: [{ name: 'GameLauncher', path: EXE, args: [], scope: 'user', enabled: true }] };
+    const login = autostart.interpretLoginSettings(electronItems, { path: EXE, args: [] });
+    assert.deepStrictEqual(C({ loginSettings: login, settingsHidden: req.enabled && req.hidden, supported: true, portable: false }),
+      { supported: true, portable: false, enabled: true, hidden: true, blockedBySystem: false });
+    assert.deepStrictEqual(C({ loginSettings: on, settingsHidden: false, supported: true }), { supported: true, portable: false, enabled: true, hidden: false, blockedBySystem: false });
+    // записи в реестре нет — hidden сбрасывается, даже если в настройках true
+    assert.deepStrictEqual(C({ loginSettings: off, settingsHidden: true, supported: true }), { supported: true, portable: false, enabled: false, hidden: false, blockedBySystem: false });
+    // отключено в Диспетчере задач
+    assert.deepStrictEqual(C({ loginSettings: blk, settingsHidden: true, supported: true }), { supported: true, portable: false, enabled: false, hidden: true, blockedBySystem: true });
+    // не Windows
+    assert.deepStrictEqual(C({ loginSettings: on, settingsHidden: true, supported: false }), { supported: false, portable: false, enabled: false, hidden: false, blockedBySystem: false });
+    assert.strictEqual(C({ loginSettings: on, settingsHidden: true, supported: true, portable: true }).portable, true);
+    // settingsHidden — строго true
+    for (const v of [1, 'true', undefined, null]) assert.strictEqual(C({ loginSettings: on, settingsHidden: v, supported: true }).hidden, false, String(v));
+    assert.deepStrictEqual(C(), { supported: false, portable: false, enabled: false, hidden: false, blockedBySystem: false });
+    assert.deepStrictEqual(C({ loginSettings: null, supported: true }), { supported: true, portable: false, enabled: false, hidden: false, blockedBySystem: false });
   });
 
   // --- Автообновление (src/updater.js): чистая логика с фейковым autoUpdater ---
