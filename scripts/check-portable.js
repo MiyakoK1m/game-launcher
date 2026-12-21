@@ -5,7 +5,7 @@
 //
 // Проверяет:
 //  1. в <dist> ровно один *.exe с именем GameLauncher-Portable-<version>.exe;
-//  2. нет latest.yml, *.yml, *.blockmap, *Setup* (следов установщика и автообновления);
+//  2. нет latest.yml, *.yml (кроме builder-debug.yml и builder-effective-config.yaml), *.blockmap, *Setup* (следов установщика и автообновления);
 //  3. имя файла не содержит setup|install|update|patch;
 //  4. в манифесте заглушки и <dist>/win-unpacked/Game Launcher.exe есть requestedExecutionLevel level="asInvoker"
 //     и нет requireAdministrator / highestAvailable / uiAccess="true".
@@ -15,6 +15,8 @@ const fs = require('fs');
 const path = require('path');
 
 const FORBIDDEN_NAME = /setup|install|update|patch/i;
+// Служебные файлы electron-builder (журнал и итоговый конфиг), не метаданные автообновления; в артефакт не попадают.
+const BUILDER_SERVICE_FILES = new Set(['builder-debug.yml', 'builder-effective-config.yaml']);
 const QUOTE = '["\']';
 
 function manifestProblems(buf, label) {
@@ -41,7 +43,7 @@ function checkDist(dist, version) {
   if (exes.length !== 1) problems.push(`в ${dist} ожидался ровно один .exe, найдено ${exes.length}: ${exes.join(', ') || '-'}`);
   else if (exes[0] !== expected) problems.push(`имя файла ${exes[0]}, ожидалось ${expected}`);
   for (const n of top) {
-    if (/\.ya?ml$/i.test(n)) problems.push(`лишний файл ${n} (метаданные автообновления)`);
+    if (/\.ya?ml$/i.test(n) && !BUILDER_SERVICE_FILES.has(n.toLowerCase())) problems.push(`лишний файл ${n} (метаданные автообновления)`);
     if (/\.blockmap$/i.test(n)) problems.push(`лишний файл ${n}`);
     if (/setup/i.test(n)) problems.push(`лишний файл ${n} (установщик)`);
   }

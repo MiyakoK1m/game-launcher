@@ -42,6 +42,11 @@ t('latest.yml / blockmap / Setup - ошибка', () => {
   }
 });
 t('второй exe - ошибка', () => assert.strictEqual(run(make({ extra: ['Other.exe'] })).status, 1));
+t('служебные builder-debug.yml и builder-effective-config.yaml - не ошибка', () => {
+  assert.strictEqual(run(make({ extra: ['builder-debug.yml', 'builder-effective-config.yaml'] })).status, 0);
+});
+t('прочий *.yml по-прежнему ошибка', () => assert.strictEqual(run(make({ extra: ['latest.yml'] })).status, 1));
+
 t('app-update.yml в win-unpacked - ошибка', () => {
   const d = make(); fs.writeFileSync(path.join(d, 'win-unpacked', 'resources', 'app-update.yml'), 'x');
   assert.strictEqual(run(d).status, 1);
