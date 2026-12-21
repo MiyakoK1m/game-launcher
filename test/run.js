@@ -1201,7 +1201,8 @@ const test = async (name, fn) => {
       assert.deepStrictEqual(flags, ['wx', 'wx'], 'первая попытка EEXIST, повтор один раз');
       assert.strictEqual(fs.readFileSync(f, 'utf8'), 'fresh');
       assert.deepStrictEqual(fs.readdirSync(dir), ['a.json']);
-      if (process.platform !== 'win32') {
+      if (process.platform === 'win32') console.log('  (ветка с symlink пропущена на Windows: нужны права на создание ссылок; проверяется ручным чек-листом)');
+      else {
         const victim = path.join(dir, 'victim.txt'); fs.writeFileSync(victim, 'secret');
         fs.symlinkSync(victim, tmp);
         writeFileAtomic(f, 'again');

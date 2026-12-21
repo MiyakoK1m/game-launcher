@@ -108,7 +108,7 @@ const readSettings = (h) => JSON.parse(fs.readFileSync(h.file('settings.json'), 
   });
 
   await test('A2: не Windows — supported:false, ничего не пишем', async () => {
-    const h = createHarness({ portableFile: NEW });
+    const h = createHarness({ portableFile: NEW, platform: 'linux' });
     try {
       await h.ready();
       assert.deepStrictEqual(h.loginCalls, []);

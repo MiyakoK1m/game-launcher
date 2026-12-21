@@ -48,6 +48,14 @@ const mkGame = (parent, name, { app = 'app-' + name, exe = 'Play.exe', withExe =
 const noLauncher = (tmp) => ({ manifestsDir: path.join(tmp, 'no-m'), });
 const scanRoots = (tmp, roots, extra = {}) => epic.scan({ roots, ...noLauncher(tmp), ...extra });
 
+// Создание symlink: на Windows без прав администратора/режима разработчика падает с EPERM — тогда тест пропускается с пометкой, а не молча.
+const trySymlink = (target, link, why) => {
+  try { fs.symlinkSync(target, link); return true; } catch (e) {
+    console.log(`  (пропущено: symlink недоступен — ${e && e.code}${why ? '; ' + why : ''})`);
+    return false;
+  }
+};
+
 const REAL = '/mnt/user-data/uploads/EGS/GTAV/.egstore/7E768FFC38265E2F124A46B89AFB6AB.manifest';
 
 (async () => {
@@ -224,7 +232,7 @@ const REAL = '/mnt/user-data/uploads/EGS/GTAV/.egstore/7E768FFC38265E2F124A46B89
   await test('К3: битая символьная ссылка и циклическая ссылка в корне не роняют скан', async () => {
     const tmp = tmpRoot();
     const root = path.join(tmp, 'EGS'); fs.mkdirSync(root);
-    try { fs.symlinkSync(path.join(tmp, 'missing'), path.join(root, 'broken')); fs.symlinkSync(root, path.join(root, 'loop')); } catch { return; }
+    if (!trySymlink(path.join(tmp, 'missing'), path.join(root, 'broken')) || !trySymlink(root, path.join(root, 'loop'))) return;
     mkGame(root, 'G');
     const r = await scanRoots(tmp, [root]);
     assert.ok(r.games.length >= 1 && r.games.length <= 2);
@@ -263,7 +271,7 @@ const REAL = '/mnt/user-data/uploads/EGS/GTAV/.egstore/7E768FFC38265E2F124A46B89
     const t0 = Date.now();
     const r = await scanRoots(tmp, [root]);
     assert.strictEqual(r.games.length, 1);
-    assert.ok(Date.now() - t0 < 3000, `${Date.now() - t0} мс`);
+    assert.ok(Date.now() - t0 < 8000, `${Date.now() - t0} мс`); // 1000 stat на Windows с Defender заметно медленнее, чем на Linux
   });
 
   // ===== Критерий 4 =====
@@ -454,7 +462,7 @@ const REAL = '/mnt/user-data/uploads/EGS/GTAV/.egstore/7E768FFC38265E2F124A46B89
     const tmp = tmpRoot();
     fs.writeFileSync(path.join(tmp, 'outside.exe'), 'MZ');
     const gd = mkGame(path.join(tmp, 'EGS'), 'G', { exe: 'Play.exe', withExe: false });
-    try { fs.symlinkSync(path.join(tmp, 'outside.exe'), path.join(gd, 'Play.exe')); } catch { return; }
+    if (!trySymlink(path.join(tmp, 'outside.exe'), path.join(gd, 'Play.exe'))) return;
     const r = await scanRoots(tmp, [path.join(tmp, 'EGS')]);
     assert.ok(!r.games[0].launch);
   });

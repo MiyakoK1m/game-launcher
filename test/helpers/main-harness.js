@@ -104,7 +104,8 @@ function createHarness(opts = {}) {
   };
   // Имитация portable в Windows: платформа, PORTABLE_EXECUTABLE_FILE, execPath во временной папке.
   const saved = { platform: Object.getOwnPropertyDescriptor(process, 'platform'), execPath: process.execPath, env: process.env.PORTABLE_EXECUTABLE_FILE, local: process.env.LOCALAPPDATA };
-  if (opts.platform) Object.defineProperty(process, 'platform', { value: opts.platform });
+  // Платформа всегда задана явно ('linux' по умолчанию): результат не зависит от ОС, на которой идёт CI.
+  Object.defineProperty(process, 'platform', { value: opts.platform || 'linux' });
   if (opts.portableFile) { process.env.PORTABLE_EXECUTABLE_FILE = opts.portableFile; process.env.PORTABLE_EXECUTABLE_DIR = path.dirname(opts.portableFile); process.execPath = path.join(os.tmpdir(), 'gl-unpacked', 'Game Launcher.exe'); }
   if (opts.localAppData) process.env.LOCALAPPDATA = opts.localAppData;
   const restoreProcess = () => {

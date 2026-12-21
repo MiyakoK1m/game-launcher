@@ -146,7 +146,8 @@ const Z = F + ':Zone.Identifier';
     const target = mkTmp('gl-target-'); fs.writeFileSync(path.join(target, 'keep.txt'), 'x');
     const t = new Date(Date.now() - 3600000); fs.utimesSync(target, t, t);
     const link = path.join(root, K('l'));
-    try { fs.symlinkSync(target, link, 'junction'); } catch { link && void 0; }
+    let linked = true;
+    try { fs.symlinkSync(target, link, 'junction'); } catch (e) { linked = false; console.log(`  (ссылка не создана: ${e && e.code}; проверяется только «чужая *.gl-old»)`); }
     const alien = path.join(root, K('m') + '.gl-old'); fs.mkdirSync(alien); fs.writeFileSync(path.join(alien, 'doc.txt'), 'x'); fs.utimesSync(alien, t, t);
     const r = await portable.cleanOldUnpackDirs({ tmpDir: root, execPath: '/nowhere/GL.exe' });
     assert.deepStrictEqual(r.removed, []);
@@ -154,9 +155,22 @@ const Z = F + ':Zone.Identifier';
     assert.ok(fs.existsSync(path.join(alien, 'doc.txt')), 'чужая *.gl-old цела');
     // ссылка с составом внутри цели (как у настоящей папки) всё равно пропускается
     const real = mkUnpack(mkTmp('gl-real-'), K('n'));
-    const link2 = path.join(root, K('o')); try { fs.symlinkSync(real, link2, 'junction'); } catch { return; }
+    const link2 = path.join(root, K('o')); try { fs.symlinkSync(real, link2, 'junction'); } catch (e) { console.log(`  (пропущено: ссылка недоступна — ${e && e.code})`); return; }
     const r2 = await portable.cleanOldUnpackDirs({ tmpDir: root, execPath: '/nowhere/GL.exe' });
     assert.deepStrictEqual(r2.removed, []); assert.ok(fs.existsSync(path.join(real, 'Game Launcher.exe')));
+  });
+
+  // Настоящий NTFS-поток Zone.Identifier (только Windows): остальные тесты используют словарь вместо файловой системы.
+  await test('Zone.Identifier на реальной NTFS: чтение, снятие, повторное снятие; файл цел (только Windows)', () => {
+    if (process.platform !== 'win32') { console.log('  (пропущено: не Windows)'); return; }
+    const d = mkTmp('gl-ads-'); const f = path.join(d, 'GL-Portable.exe'); fs.writeFileSync(f, 'EXE');
+    try { fs.writeFileSync(f + ':Zone.Identifier', '[ZoneTransfer]\r\nZoneId=3\r\n'); } catch (e) { console.log(`  (пропущено: файловая система без потоков — ${e && e.code})`); return; }
+    assert.deepStrictEqual(portable.getUnblockState(f), { supported: true, marked: true, zoneId: 3 });
+    assert.deepStrictEqual(portable.unblockSelf(f), { ok: true });
+    assert.deepStrictEqual(portable.getUnblockState(f), { supported: true, marked: false, zoneId: null });
+    assert.deepStrictEqual(portable.unblockSelf(f), { ok: true }, 'повторно: пометки уже нет');
+    assert.strictEqual(fs.readFileSync(f, 'utf8'), 'EXE', 'сам файл не тронут');
+    assert.deepStrictEqual(portable.getUnblockState(path.join(d, 'нет.exe')), { supported: true, marked: false, zoneId: null }, 'файла нет — не помечен');
   });
 
   for (const d of tmps) fs.rmSync(d, { recursive: true, force: true });
