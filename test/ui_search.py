@@ -72,8 +72,8 @@ const canon = __CANON__, feats = __FEATS__;
 const gstate = () => ({enabled: window.__genreOn!==false, canon, features:feats, progress: window.__prog||{state:'idle',done:0,total:0}, cache:{...window.__cache}, cached:0, total:0});
 window.api = { getState: async()=>({library:{games,notes:[],scannedAt:Date.now()},settings:{steamApiKeySet:false,steamId:'',epicUser:null}}),
  scan: async()=>({games,notes:[],scannedAt:Date.now()}), saveSettings: async s=>s, epicLogin:async()=>({}), epicLogout:async()=>({}),
- run: async(a)=>{window.__ran.push(a);return true}, openHelp: async()=>true, onLeaveFullScreen:()=>{}, setFullScreen: async()=>true, startInBigPicture:()=>false, onProgress:()=>{},
- getAutostart: async()=>({enabled:false,hidden:false,supported:true,portable:false}), getUpdateState: async()=>({state:'idle',supported:true,currentVersion:'0.1.0',autoUpdate:true}), onUpdateStatus:()=>{} };
+ run: async(a)=>{window.__ran.push(a);return {ok:true}}, openHelp: async()=>true, onLeaveFullScreen:()=>{}, setFullScreen: async()=>true, onProgress:()=>{},
+ getAutostart: async()=>({enabled:false,supported:true,portable:false,blockedBySystem:false,retargeted:false}) };
 if (!window.__noGenreApi) {
   window.api.getGenresState = async()=>gstate();
   window.api.setGenreFetch = async r=>{ window.__gCalls.push(['set', r]); window.__genreOn=r.enabled; window.__prog={state:r.enabled?'idle':'off',done:0,total:0}; return gstate(); };
@@ -90,6 +90,7 @@ async def page(b, errs, vp=(1280, 800), pre='', games=None, reduced=False):
     await pg.add_init_script(pre)
     await pg.add_init_script(MOCK.replace('__GAMES__', json.dumps(games_js() if games is None else games)).replace('__CANON__', json.dumps([{'id': i, 'label': l} for i, l in CANON])).replace('__FEATS__', json.dumps([{'id': i, 'label': l} for i, l in FEATS])))
     await pg.goto(URL); await pg.wait_for_timeout(400)
+    await pg.evaluate('bpExit()')  # приложение всегда стартует в Big Picture; тесты начинают с обычного режима
     return pg
 
 def check(c, m):
@@ -331,7 +332,7 @@ async def t_persist(b, errs):  # N7: фильтры и сортировка со
     saved = json.loads(await ev(pg, "localStorage.getItem('filters')"))
     check(saved == {'status': 'installed', 'platforms': ['gog'], 'genres': ['rpg'], 'features': []}, f'сохранённое: {saved}')
     check(await ev(pg, "localStorage.getItem('sort')") == 'platform', 'сортировка сохранена')
-    await pg.reload(); await settle(pg, 400)
+    await pg.reload(); await settle(pg, 400); await pg.evaluate('bpExit()')
     check(await pg.input_value('#search') == '', 'текст запроса не сохраняется')
     check(await pg.input_value('#sort') == 'platform', 'сортировка восстановлена')
     check(await pg.get_attribute('#filterBar .chip[data-id=rpg]', 'aria-pressed') == 'true', 'жанр восстановлен')
@@ -385,7 +386,7 @@ async def t_genre_collapse(b, errs):
     # выбранный скрытый чип разворачивает автоматически
     await pg.locator('#filterBar .chip-more').click()  # свернуть
     await pg.evaluate("localStorage.setItem('filters', JSON.stringify({status:'all',platforms:[],genres:['other'],features:[]}))")
-    await pg.reload(); await settle(pg, 400)
+    await pg.reload(); await settle(pg, 400); await pg.evaluate('bpExit()')
     check('Свернуть' in await pg.locator('#filterBar .chip-more').text_content(), 'скрытый выбранный разворачивает группу')
     # клик в чип не теряет фокус
     await pg.focus('#filterBar .chip[data-id=action]'); await pg.keyboard.press('Enter'); await settle(pg, 60)

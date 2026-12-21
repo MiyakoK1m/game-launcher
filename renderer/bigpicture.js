@@ -15,12 +15,14 @@ const bp = {
   detailFocus: 0,
   detailActions: [],
   menuFocus: 0,
-  menuKey: null,
   game: null,
   held: {},
   padName: null,
+  padSeen: false, // геймпад хотя бы раз был виден (после первого нажатия Chrome его «просыпается»)
+  noticeOff: false, // пользователь уже пользуется клавиатурой/мышью: подсказку про геймпад скрываем
   blurred: false, // окно теряло фокус: зажатые тогда кнопки не считаются новым нажатием
   clock: null,
+  launch: null, // оверлей запуска: { key, game, mode: 'wait' | 'error', hint, timer }
   // Экран поиска (см. раздел «Search» ниже). open — поиск открыт (может быть перекрыт экраном игры или меню).
   search: {
     open: false, q: '', lang: 'ru', zone: 'keys', // zone: keys | chips | results
@@ -76,7 +78,7 @@ function bpRender() {
     <div class="bp-card${g.installed ? '' : ' not-installed'}" data-i="${i}" style="--c: var(--${esc(g.platform)}, #999)">
       <div class="bp-cover">${coverHtml(g)}${g.installed ? '<span class="bp-inst">● Установлена</span>' : ''}</div>
     </div>`).join('') ||
-    '<div class="bp-empty">Здесь пока пусто. Нажмите <b>Start</b> → «Обновить библиотеку».</div>';
+    (state.loaded ? '<div class="bp-empty">Здесь пока пусто. Откройте меню (<b>Start</b> или <b>M</b>) → «Обновить библиотеку».</div>' : '<div class="bp-empty">Загрузка библиотеки…</div>');
   bpUpdateFocus(false);
   bpShowScreen();
 }
@@ -173,54 +175,157 @@ function bpDetailFocus() {
   $('#bp .bp-d-actions').querySelectorAll('.bp-btn').forEach((b, i) => b.classList.toggle('focused', i === bp.detailFocus));
 }
 
-const bpOn = () => localStorage.getItem('bpOnStart') === '1';
+// Меню Big Picture. state() возвращает подпись состояния пункта (или null); need — метод window.api, без которого пункта нет (старый preload).
+const bpAutostartText = () => (autostartState.blockedBySystem ? 'отключён Windows' : autostartState.enabled ? 'вкл' : 'выкл');
 const MENU_BASE = [
-  { key: 'update', label: 'Обновить до', update: true, fn: () => { installUpdate(); } }, // первым; виден только при готовом обновлении (см. menuItems)
   { label: 'Обновить библиотеку', fn: () => { bpCloseMenu(); toast('Сканирую…'); scan(); } },
   { label: 'Обычный режим', fn: () => bpExit() },
-  { label: 'Big Picture при запуске', state: bpOn, fn: () => { localStorage.setItem('bpOnStart', localStorage.getItem('bpOnStart') === '1' ? '0' : '1'); bpMenuRender(); } },
-  { label: 'Запуск с Windows', need: 'setAutostart', state: () => autostartState.enabled, fn: () => {
+  { label: 'Запуск с Windows', need: 'setAutostart', state: bpAutostartText, fn: () => {
     if (!autostartState.loaded) return toast('Состояние ещё загружается…');
     if (!autostartState.supported) return toast('Автозапуск доступен только в Windows', true);
-    const on = !autostartState.enabled;
-    changeAutostart(on, on ? lastAutostartHidden() : false);
+    changeAutostart(!autostartState.enabled).then(() => { if (bp.screen === 'menu') bpMenuRender(); });
+    return bpMenuRender();
   } },
+  { label: 'Страница релизов', need: 'openReleases', fn: () => { bpCloseMenu(); window.api.openReleases().catch((e) => toast(ipcMsg(e), true)); } },
+  { label: 'Свернуть лаунчер', need: 'minimizeWindow', fn: () => { bpCloseMenu(); window.api.minimizeWindow().catch(() => {}); } },
   { label: 'Закрыть лаунчер', fn: () => (window.api.quitApp ? window.api.quitApp() : window.close()) },
-].filter((m) => !m.need || window.api[m.need]);
-// Пункт «Обновить до X» появляется первым, когда обновление загружено. key — стабильный идентификатор пункта (метка меняется).
-const menuItems = () => MENU_BASE.filter((m) => !m.update || updateState.state === 'downloaded').map((m) => ({ ...m, key: m.key || m.label, label: m.update ? `Обновить до ${updateState.version || 'новой версии'}` : m.label }));
-// Меню изменилось снаружи (пришёл статус обновления): фокус остаётся на том же пункте по ключу, а не по номеру.
-function bpMenuRefresh() {
-  if (bp.screen !== 'menu') return;
-  const items = menuItems(), i = items.findIndex((m) => m.key === bp.menuKey);
-  bp.menuFocus = i >= 0 ? i : Math.max(0, Math.min(bp.menuFocus, items.length - 1));
-  bpMenuRender();
-}
+].filter((m) => !m.need || typeof window.api[m.need] === 'function');
+const menuItems = () => MENU_BASE;
 
 function bpMenuRender() {
   const items = menuItems();
   if (bp.menuFocus >= items.length) bp.menuFocus = items.length - 1;
-  bp.menuKey = items[bp.menuFocus] && items[bp.menuFocus].key; // запоминаем пункт под фокусом
   $('#bp .bp-menu-list').innerHTML = items.map((m, i) => {
-    const on = m.state ? (m.state() ? ': вкл' : ': выкл') : '';
+    const on = m.state ? `: ${m.state()}` : '';
     return `<button class="bp-btn${i === bp.menuFocus ? ' focused' : ''}" data-m="${i}">${esc(m.label)}${on}</button>`;
   }).join('');
 }
 function bpOpenMenu() { bp.prevScreen = bp.screen; bp.search.fmenu = null; bp.screen = 'menu'; bp.menuFocus = 0; bpMenuRender(); bpShowScreen(); }
 function bpCloseMenu() { bp.screen = bp.prevScreen === 'detail' ? 'detail' : bp.prevScreen === 'search' && bp.search.open ? 'search' : 'library'; bpShowScreen(); }
 
+// Подсказки внизу: кнопки геймпада, если он есть; иначе клавиши. Слева - уведомление про геймпад (bpNoticeText).
+const BP_KEY_HINTS = {
+  library: [['Enter', 'Открыть'], ['Пробел', 'Играть'], ['/', 'Поиск'], ['Tab', 'Раздел'], ['M', 'Меню'], ['F11', 'Обычный режим']],
+  detail: [['Enter', 'Выбрать'], ['Esc', 'Назад'], ['M', 'Меню']],
+  menu: [['Enter', 'Выбрать'], ['Esc', 'Закрыть']],
+};
+function bpNoticeText() {
+  const all = anyPads().length;
+  if (all && !getPads().length) return 'Геймпад не поддерживается: подключите Xbox-совместимый (XInput) или включите Steam Input';
+  if (!all && !bp.padSeen && !bp.noticeOff) return 'Нажмите любую кнопку геймпада';
+  return '';
+}
 function bpHints() {
+  const pad = getPads().length > 0;
   const h = {
-    library: [['A', 'Открыть'], ['X', 'Играть'], ['Y', 'Поиск'], ['LB', ''], ['RB', 'Раздел'], ['LT', ''], ['RT', 'Листать'], ['Start', 'Меню'], ['B', 'Выйти']],
+    library: [['A', 'Открыть'], ['X', 'Играть'], ['Y', 'Поиск'], ['LB', ''], ['RB', 'Раздел'], ['LT', ''], ['RT', 'Листать'], ['Start', 'Меню']],
     search: bpSearchHints(),
     detail: [['A', 'Выбрать'], ['B', 'Назад'], ['Start', 'Меню']],
     menu: [['A', 'Выбрать'], ['B', 'Закрыть']],
   }[bp.screen];
-  let html = h.map(([k, t]) => `<span class="bp-hint"><kbd class="k-${k}">${k}</kbd>${t ? ` ${esc(t)}` : ''}</span>`).join('');
+  const list = !pad && bp.screen !== 'search' ? BP_KEY_HINTS[bp.screen] : h;
+  const notice = bpNoticeText();
+  let html = notice ? `<span class="bp-notice" role="status">${esc(notice)}</span>` : '';
+  html += list.map(([k, t]) => `<span class="bp-hint"><kbd class="k-${k.replace(/\W/g, '')}">${esc(k)}</kbd>${t ? ` ${esc(t)}` : ''}</span>`).join('');
   // Без геймпада на экране поиска показываем подсказку для клавиатуры вторым рядом.
-  if (bp.screen === 'search' && !getPads().length) html += '<span class="bp-hint-kb">Клавиатура: печатайте, Enter — к результатам, Esc — закрыть</span>';
+  if (bp.screen === 'search' && !pad) html += '<span class="bp-hint-kb">Клавиатура: печатайте, Enter — к результатам, Esc — закрыть</span>';
   $('#bpHints').innerHTML = html;
+  $('#bpPad').textContent = pad ? '🎮' : '';
 }
+
+/* ---------- запуск игры: оверлей «Запускается…», ошибка, события game-state ---------- */
+
+const BP_LAUNCH_HINT_MS = 15000; // игра не появилась за это время: предлагаем свернуть лаунчер
+
+function bpLaunchRender() {
+  const l = bp.launch;
+  const root = $('#bpLaunch');
+  root.classList.toggle('hidden', !l);
+  if (!l) return;
+  const err = l.mode === 'error';
+  root.classList.toggle('error', err);
+  $('#bpLaunchTitle').textContent = err ? l.title : 'Запускается…';
+  $('#bpLaunchGame').textContent = err ? '' : l.game;
+  $('#bpLaunchGame').classList.toggle('hidden', err);
+  $('#bpLaunchMsg').textContent = l.msg || '';
+  $('#bpLaunchMsg').classList.toggle('hidden', !l.msg);
+  const pad = getPads().length > 0;
+  const hint = err ? `${pad ? 'A или B' : 'Enter или Esc'} — закрыть` : l.hint ? `Игра не появилась? ${pad ? 'A' : 'Enter'} — свернуть лаунчер` : '';
+  $('#bpLaunchHint').textContent = hint;
+  $('#bpLaunchHint').classList.toggle('hidden', !hint);
+}
+
+function bpLaunchHide() {
+  if (bp.launch) clearTimeout(bp.launch.timer);
+  bp.launch = null;
+  bpLaunchRender();
+}
+
+function bpLaunchShow(g) {
+  if (bp.launch) clearTimeout(bp.launch.timer);
+  const l = { key: keyOf(g), game: g.title, mode: 'wait', hint: false, timer: 0 };
+  l.timer = setTimeout(() => { if (bp.launch === l) { l.hint = true; bpLaunchRender(); } }, BP_LAUNCH_HINT_MS);
+  bp.launch = l;
+  bpLaunchRender();
+}
+
+function bpLaunchError(g, kind, msg) {
+  if (bp.launch) clearTimeout(bp.launch.timer);
+  const game = kind === 'launch' || kind === 'launchExe';
+  bp.launch = { key: keyOf(g), game: g.title, mode: 'error', title: game ? 'Не удалось запустить игру' : 'Не удалось выполнить действие', msg, timer: 0 };
+  bpLaunchRender();
+}
+
+// main ответил duplicate: игра уже запускается, этим нажатием оверлей не нужен.
+function bpLaunchDuplicate(key) {
+  if (bp.launch && bp.launch.key === key && bp.launch.mode === 'wait') bpLaunchHide();
+}
+
+// Ввод, пока оверлей на экране: всё остальное блокируется.
+function bpLaunchInput(cmd) {
+  const l = bp.launch;
+  if (l.mode === 'error') { if (cmd === 'a' || cmd === 'b') bpLaunchHide(); return; }
+  if (cmd === 'b') return bpLaunchHide();
+  if (cmd === 'a' && l.hint) { bpLaunchHide(); if (typeof window.api.minimizeWindow === 'function') window.api.minimizeWindow().catch(() => {}); }
+}
+
+// События игры от main: away - окно потеряло фокус (игра на экране), returned - лаунчер снова в фокусе.
+function bpOnGameState(ev) {
+  if (!ev || typeof ev !== 'object') return;
+  if (ev.state === 'away') {
+    if (bp.launch && bp.launch.mode === 'wait') bpLaunchHide();
+    bp.blurred = true; bp.held = {};
+  } else if (ev.state === 'timeout') {
+    // main: игра так и не забрала фокус за 20 с - сразу подсказка «свернуть лаунчер» (если оверлей этой игры ещё открыт)
+    const l = bp.launch;
+    if (l && l.mode === 'wait' && l.key === ev.key && !l.hint) { clearTimeout(l.timer); l.hint = true; bpLaunchRender(); }
+  } else if (ev.state === 'exited') {
+    // Прямой exe упал (код != 0 или сигнал), пока оверлей ждёт именно эту игру.
+    const l = bp.launch;
+    const sig = typeof ev.signal === 'string' && ev.signal ? ev.signal : '';
+    const bad = sig || (typeof ev.code === 'number' && ev.code !== 0);
+    if (bad && l && l.mode === 'wait' && l.key === ev.key) {
+      clearTimeout(l.timer);
+      bp.launch = { key: l.key, game: l.game, mode: 'error', title: 'Не удалось запустить игру', msg: sig ? `Игра завершилась с ошибкой (сигнал ${sig}).` : `Игра завершилась с ошибкой (код ${ev.code}).`, timer: 0 };
+      bpLaunchRender();
+    }
+  } else if (ev.state === 'returned') {
+    bp.blurred = true; bp.held = {}; // кнопки, зажатые при возврате, новым нажатием не считаются (AC-18)
+    if (bp.launch && bp.launch.mode === 'wait') bpLaunchHide();
+    const g = ev.key && state.games.find((x) => keyOf(x) === ev.key);
+    if (g) {
+      recent[ev.key] = Date.now();
+      localStorage.setItem('recent', JSON.stringify(recent));
+      if (bp.active) {
+        // «Недавние»: игра первая, фокус на ней (AC-19). Поиск закрываем (его запрос и фильтры не сохраняются, как при обычном закрытии);
+        // карточка игры и меню остаются как были (AC-16).
+        if (bp.search.open) { bpSearchClose(); }
+        bp.tab = 0; bp.focus = 0; bpRender();
+      }
+    }
+  }
+}
+if (typeof window.api.onGameState === 'function') window.api.onGameState(bpOnGameState);
 
 /* ---------- input ---------- */
 
@@ -235,6 +340,7 @@ function bpColumns() {
 
 function bpInput(cmd) {
   if (!bp.active) return;
+  if (bp.launch) return bpLaunchInput(cmd);
   if (bp.screen === 'menu') {
     const items = menuItems();
     if (bp.menuFocus >= items.length) bp.menuFocus = items.length - 1;
@@ -291,7 +397,7 @@ function bpInput(cmd) {
       return null;
     }
     case 'y': return bpSearchOpen();
-    case 'b': return bpExit();
+    case 'b': return null; // с главного экрана Esc/B ничего не закрывают: выход — меню «Обычный режим», F11 или кнопка ✕ (AC-22)
     default: return null;
   }
 }
@@ -315,7 +421,11 @@ function readPad(pad) {
 
 // Только геймпады со стандартной раскладкой (иначе номера кнопок не совпадают).
 function getPads() {
-  return [...(navigator.getGamepads ? navigator.getGamepads() : [])].filter((p) => p && p.mapping === 'standard');
+  return anyPads().filter((p) => p.mapping === 'standard');
+}
+// Любые подключённые геймпады, в том числе с нестандартной раскладкой (для сообщения «не поддерживается»).
+function anyPads() {
+  return [...(navigator.getGamepads ? navigator.getGamepads() : [])].filter(Boolean);
 }
 
 let polling = false;
@@ -361,22 +471,22 @@ function onPadPress(k) {
     if (k === 'start' || k === 'home') bpEnter();
     return;
   }
-  if (k === 'back') return bpExit();
-  if (k === 'home') return bp.screen === 'menu' ? bpCloseMenu() : bpOpenMenu();
+  if (k === 'back') return null; // Back на экране Big Picture никуда не выходит
+  if (k === 'home') return bp.launch ? null : bp.screen === 'menu' ? bpCloseMenu() : bpOpenMenu(); // под оверлеем запуска/ошибки меню не открываем
   bpInput(k);
 }
 
 window.addEventListener('gamepadconnected', (e) => {
-  if (e.gamepad.mapping !== 'standard') return;
-  bp.padName = e.gamepad.id;
-  $('#bpPad').textContent = '🎮';
-  pollStart();
-  if (bp.active && bp.screen === 'search') bpHints();
-  if (!bp.active) toast('Геймпад подключён — нажмите Start, чтобы открыть режим Big Picture');
+  if (e.gamepad.mapping === 'standard') {
+    bp.padName = e.gamepad.id;
+    bp.padSeen = true;
+    pollStart();
+    if (!bp.active) toast('Геймпад подключён — нажмите Start, чтобы открыть режим Big Picture');
+  }
+  if (bp.active) bpHints();
 });
 window.addEventListener('gamepaddisconnected', () => {
-  $('#bpPad').textContent = getPads().length ? '🎮' : '';
-  if (bp.active && bp.screen === 'search') bpHints();
+  if (bp.active) bpHints();
 });
 
 const KEY_BY_CODE = { KeyQ: 'lb', KeyE: 'rb', KeyM: 'start' }; // физические клавиши: работает в любой раскладке, с Caps Lock и Shift
@@ -386,7 +496,14 @@ const KEY_BY_KEY = {
 };
 const REPEATABLE = ['up', 'down', 'left', 'right', 'pageup', 'pagedown'];
 
+// Пользователь работает с клавиатурой или мышью: подсказку «Нажмите любую кнопку геймпада» больше не показываем.
+function bpDismissNotice() {
+  if (bp.noticeOff) return;
+  bp.noticeOff = true;
+  if (bp.active) bpHints();
+}
 document.addEventListener('keydown', (e) => {
+  if (bp.active && !e.repeat) bpDismissNotice();
   if (!bp.active) {
     if (e.key === 'F11') { e.preventDefault(); bpEnter(); }
     return;
@@ -395,7 +512,17 @@ document.addEventListener('keydown', (e) => {
   if ((e.ctrlKey && !e.altKey && !e.metaKey && e.code === 'KeyF') || (e.key === '/' && !e.ctrlKey && !e.altKey && !e.metaKey)) {
     e.preventDefault();
     e.stopImmediatePropagation();
-    if (bp.screen === 'library') bpSearchOpen();
+    if (bp.screen === 'library' && !bp.launch) bpSearchOpen();
+    return;
+  }
+  if (bp.launch) { // оверлей запуска: только Enter/Esc (и F11 для выхода)
+    if (e.ctrlKey || e.altKey || e.metaKey) return;
+    const c = KEY_BY_KEY[e.key];
+    if (!c && e.key !== 'Tab') return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    if (e.repeat) return;
+    if (c === 'exit') bpExit(); else if (c === 'a' || c === 'b') bpInput(c);
     return;
   }
   if (bp.screen === 'search') return bpSearchKey(e);
@@ -411,12 +538,14 @@ document.addEventListener('keydown', (e) => {
 // Mouse support inside Big Picture.
 document.addEventListener('click', (e) => {
   if (!bp.active) return;
+  bpDismissNotice();
   const t = e.target;
   const tab = t.closest('.bp-tab');
   const card = t.closest('.bp-card');
   const act = t.closest('[data-a]');
   const m = t.closest('[data-m]');
   if (t.closest('#bpExitBtn')) return bpExit();
+  if (bp.launch) return bpLaunchInput('a'); // клик по оверлею = A
   if (bp.search.open && (t.closest('#bpSearch') || t.closest('#bpFmenu'))) return bpSearchClick(t);
   if (tab) { bp.tab = Number(tab.dataset.tab); bp.focus = 0; return bpRender(); }
   if (card) { bp.focus = Number(card.dataset.i); bpUpdateFocus(); return bpInput('a'); }
@@ -1147,6 +1276,7 @@ function bpEnter() {
 function bpExit() {
   if (!bp.active) return;
   bp.active = false;
+  bpLaunchHide();
   bpSReset();
   clearTimeout(bp.clock);
   document.body.classList.remove('bp-on');
@@ -1160,17 +1290,7 @@ if (window.api.onLeaveFullScreen) window.api.onLeaveFullScreen(() => { if (bp.ac
 
 $('#btnBigPicture').onclick = bpEnter;
 // Chrome отдаёт геймпад только после первого нажатия — но если он уже виден, запускаем опрос сразу.
-if (getPads().length) pollStart();
-if (window.api.onEnterBigPicture) window.api.onEnterBigPicture(bpEnter); // пункт «Big Picture» в меню трея
-if (localStorage.getItem('bpOnStart') === '1' || (window.api.startInBigPicture && window.api.startInBigPicture())) {
-  // Автозапуск свёрнутым: окно скрыто — Big Picture откроем, когда main покажет окно (событие window-shown).
-  // document.visibilityState для скрытого окна Electron не годится: он остаётся 'visible'.
-  if (window.api.startHidden && window.api.startHidden() && window.api.onWindowShown) {
-    let started = false;
-    const go = () => { if (started) return; started = true; setTimeout(bpEnter, 50); };
-    window.api.onWindowShown(go);
-    if (window.api.isWindowVisible) window.api.isWindowVisible().then((v) => { if (v) go(); }).catch(() => {});
-  } else {
-    setTimeout(bpEnter, 50);
-  }
-}
+if (getPads().length) { bp.padSeen = true; pollStart(); }
+if (window.api.onEnterBigPicture) window.api.onEnterBigPicture(bpEnter); // main просит Big Picture (из трея, второй запуск)
+// Приложение всегда стартует в Big Picture (AC-5); старое значение localStorage bpOnStart игнорируется.
+bpEnter();

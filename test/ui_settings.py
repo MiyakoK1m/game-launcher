@@ -10,8 +10,8 @@ CHROME = os.environ.get('CHROME', '/usr/bin/google-chrome')
 
 # Заглушка повторяет контракт main.js: save-settings отклоняет плохие пути так же, как sanitizeGameDirs.
 MOCK = r"""
-window.__saved=[]; window.__scans=0; window.__auto={enabled:false,hidden:false,supported:true,portable:window.__portable||false}; window.__autoCalls=[]; window.__updCalls=[]; window.__updCb=null;
-window.__upd=Object.assign({state:'idle',version:null,percent:null,message:null,supported:true,reason:null,currentVersion:'0.1.0',autoUpdate:true},window.__updInit||{});
+window.__saved=[]; window.__scans=0; window.__auto=Object.assign({enabled:false,supported:true,portable:window.__portable||false,blockedBySystem:false,retargeted:false},window.__autoInit||{}); window.__autoCalls=[];
+window.__rel=0; window.__unblockCalls=0; window.__ub=Object.assign({supported:true,marked:true,zoneId:3},window.__ubInit||{});
 const games=[{platform:'epic',id:'a',title:'Grand Theft Auto V',installed:true,owned:true,installPath:'C:\\EGS\\GTAV',launch:{type:'exe',path:'C:\\EGS\\GTAV\\PlayGTAV.exe'}},
              {platform:'epic',id:'b',title:'Папка без exe',installed:true,owned:true,installPath:'C:\\Игры\\Epic Games\\Без exe'}];
 games.push(...(window.__extra||[]));
@@ -24,14 +24,12 @@ window.api = { getState: async()=>({library:{games,notes:[],scannedAt:Date.now()
      if(!out.includes(p)) out.push(p);} if(out.length>20) throw new Error('Не больше 20 папок'); dirs=out; }
    return {steamApiKeySet:false,steamId:s.steamId||'',epicUser:null,extraGameDirs:dirs}; },
  getAutostart: async()=>({...window.__auto}),
- setAutostart: async r=>{ window.__autoCalls.push(r); if(window.__autoFail) throw new Error("Error invoking remote method 'set-autostart': Error: нет доступа"); if(window.__autoIgnore) return {...window.__auto}; if(window.__autoBlock){ window.__auto={...window.__auto,enabled:false,hidden:false,blockedBySystem:true}; return {...window.__auto}; } window.__auto={...window.__auto,enabled:r.enabled,hidden:r.enabled&&r.hidden&&!window.__hiddenFail}; return {...window.__auto}; },
- getUpdateState: async()=>({...window.__upd}),
- checkForUpdates: async()=>{ window.__updCalls.push('check'); if(window.__updFail) throw new Error("Error invoking remote method 'check-for-updates': Error: Запрос отклонён"); window.__upd={...window.__upd,state:'not-available',manual:true,message:window.__updMsg||null}; if(window.__updCb) window.__updCb({state:'not-available',version:null,percent:null,message:window.__updMsg||null,manual:true}); return {...window.__upd}; },
- installUpdate: async()=>{ window.__updCalls.push('install'); return true; },
- setAutoUpdate: async r=>{ window.__updCalls.push(['auto',r]); window.__upd={...window.__upd,autoUpdate:r.enabled}; return {...window.__upd}; },
- onUpdateStatus: cb=>{ window.__updCb=cb; },
- epicLogin:async()=>({}), epicLogout:async()=>({}), run: async(a)=>{window.__ran=(window.__ran||[]).concat([a]);return true}, openHelp:async()=>true,
- onLeaveFullScreen:()=>{}, setFullScreen:async()=>true, startInBigPicture:()=>false, onProgress:()=>{} };
+ setAutostart: async r=>{ window.__autoCalls.push(r); if(window.__autoFail) throw new Error("Error invoking remote method 'set-autostart': Error: нет доступа"); if(window.__autoIgnore) return {...window.__auto}; if(window.__autoBlock){ window.__auto={...window.__auto,enabled:false,blockedBySystem:true}; return {...window.__auto}; } window.__auto={...window.__auto,enabled:r.enabled,blockedBySystem:false}; return {...window.__auto}; },
+ getAppInfo: async()=>({version:'0.2.0',portable:true}), openReleases: async()=>{ window.__rel++; if(window.__relFail) throw new Error("Error invoking remote method 'open-releases': Error: нет браузера"); return true; },
+ getUnblockState: async()=>({...window.__ub}),
+ unblockSelf: async()=>{ window.__unblockCalls++; if(window.__unblockThrow) throw new Error("Error invoking remote method 'unblock-self': Error: сбой"); if(window.__unblockRes) return window.__unblockRes; window.__ub={...window.__ub,marked:false,zoneId:null}; return {ok:true}; },
+ epicLogin:async()=>({}), epicLogout:async()=>({}), run: async(a)=>{window.__ran=(window.__ran||[]).concat([a]);return {ok:true}}, openHelp:async()=>true,
+ onLeaveFullScreen:()=>{}, setFullScreen:async()=>true, onProgress:()=>{} };
 """
 
 def check(c, m):
@@ -44,6 +42,7 @@ async def page(b, errs, dirs=None, vp=(1280, 800), extra=None, pre=''):
     await pg.add_init_script(pre)
     await pg.add_init_script(MOCK.replace('__DIRS__', json.dumps(dirs or [])))
     await pg.goto(URL); await pg.wait_for_timeout(400)
+    await pg.evaluate('bpExit()')  # приложение всегда стартует в Big Picture; тесты настроек идут в обычном режиме
     return pg
 
 async def t_load(b, errs):
@@ -135,58 +134,51 @@ async def t_fallback(b, errs):
         await pg.keyboard.press('Escape'); await pg.wait_for_timeout(100)
 
 async def t_autostart(b, errs):
-    pg = await page(b, errs, [], pre='window.__auto0=1;')
+    pg = await page(b, errs, [])
     await pg.click('#btnSettings'); await pg.wait_for_timeout(100)
     check(await pg.is_visible('#sAutostart') and not await pg.is_checked('#sAutostart'), 'переключатель должен быть выключен')
-    check(await pg.is_disabled('#sAutostartHidden'), 'вложенный должен быть неактивен при выключенном автозапуске')
-    check(await pg.is_hidden('#autostartPortable'), 'подсказка portable не нужна в установленной версии')
+    check(await pg.query_selector('#sAutostartHidden') is None, 'опции «Запускать свёрнутым» быть не должно')
+    check('свёрнут' not in (await pg.inner_text('#settings')).lower(), 'в настройках нет слов про «свёрнутым»')
+    check(await pg.is_hidden('#autostartPortable'), 'подсказка portable не нужна без portable')
     await pg.click('#sAutostart'); await pg.wait_for_timeout(150)
-    check(await pg.evaluate('window.__autoCalls.at(-1)') == {'enabled': True, 'hidden': False}, 'вкл: аргументы')
-    check(await pg.is_enabled('#sAutostartHidden') and not await pg.is_checked('#sAutostartHidden'), 'вложенный должен стать активным')
-    await pg.click('#sAutostartHidden'); await pg.wait_for_timeout(150)
-    check(await pg.evaluate('window.__autoCalls.at(-1)') == {'enabled': True, 'hidden': True}, 'свёрнутым: аргументы')
+    check(await pg.evaluate('window.__autoCalls.at(-1)') == {'enabled': True}, 'вкл: аргументы только enabled')
     await pg.click('#sAutostart'); await pg.wait_for_timeout(150)
-    check(await pg.evaluate('window.__autoCalls.at(-1)') == {'enabled': False, 'hidden': False}, 'выкл: аргументы')
-    check(await pg.is_disabled('#sAutostartHidden') and not await pg.is_checked('#sAutostartHidden'), 'вложенный снова неактивен и снят')
+    check(await pg.evaluate('window.__autoCalls.at(-1)') == {'enabled': False}, 'выкл: аргументы')
     # состояние берётся из системы при открытии настроек
-    await pg.evaluate("window.__auto={enabled:true,hidden:true,supported:true,portable:false}")
+    await pg.evaluate("window.__auto={enabled:true,supported:true,portable:false}")
     await pg.keyboard.press('Escape'); await pg.click('#btnSettings'); await pg.wait_for_timeout(150)
-    check(await pg.is_checked('#sAutostart') and await pg.is_checked('#sAutostartHidden'), 'состояние из системы не подтянулось')
+    check(await pg.is_checked('#sAutostart'), 'состояние из системы не подтянулось')
 
 async def t_autostart_blocked_memory(b, errs):
-    pg = await page(b, errs, [], pre='window.__auto0=1;')
-    await pg.evaluate("window.__auto={enabled:false,hidden:false,supported:true,portable:false,blockedBySystem:true}")
+    pg = await page(b, errs, [], pre='window.__autoInit={blockedBySystem:true};')
     await pg.click('#btnSettings'); await pg.wait_for_timeout(150)
     check(not await pg.is_checked('#sAutostart'), 'заблокированный системой автозапуск показывается выключенным')
-    check('Диспетчере задач' in await pg.text_content('#autostartHint'), 'подсказка про Диспетчер задач')
+    h = await pg.text_content('#autostartHint')
+    check('Windows отключила автозапуск' in h and 'Диспетчере задач' in h, f'подсказка: {h!r}')
     await pg.evaluate("window.__auto.blockedBySystem=false")
     await pg.click('#sAutostart'); await pg.wait_for_timeout(150)
-    await pg.click('#sAutostartHidden'); await pg.wait_for_timeout(150)
-    await pg.click('#sAutostart'); await pg.wait_for_timeout(150)   # выкл
-    await pg.click('#sAutostart'); await pg.wait_for_timeout(150)   # снова вкл — подставляется последний выбор
-    check(await pg.evaluate('window.__autoCalls.at(-1)') == {'enabled': True, 'hidden': True}, 'последний выбор «свёрнутым» должен подставиться')
+    check(await pg.evaluate('window.__autoCalls.at(-1)') == {'enabled': True}, 'повторное включение')
     check('Диспетчере' not in await pg.text_content('#autostartHint'), 'подсказка исчезает')
 
 async def t_autostart_busy(b, errs):
-    pg = await page(b, errs, [], pre='window.__auto0=1;')
+    pg = await page(b, errs, [])
     await pg.evaluate("const o=window.api.setAutostart; window.api.setAutostart=async q=>{await new Promise(f=>setTimeout(f,300)); return o(q)}; 0")
     await pg.click('#btnSettings'); await pg.wait_for_timeout(100)
     await pg.click('#sAutostart'); await pg.wait_for_timeout(50)
-    check(await pg.is_disabled('#sAutostart') and await pg.is_disabled('#sAutostartHidden'), 'переключатели блокируются на время вызова')
+    check(await pg.is_disabled('#sAutostart'), 'переключатель блокируется на время вызова')
     await pg.wait_for_timeout(400)
-    check(await pg.is_enabled('#sAutostart') and await pg.is_checked('#sAutostart'), 'после вызова разблокированы')
+    check(await pg.is_enabled('#sAutostart') and await pg.is_checked('#sAutostart'), 'после вызова разблокирован')
     check(await pg.evaluate('window.__autoCalls.length') == 1, 'один вызов')
 
 async def t_autostart_portable_err(b, errs):
     pg = await page(b, errs, [], pre='window.__portable=true;')
     await pg.click('#btnSettings'); await pg.wait_for_timeout(100)
-    check(await pg.is_visible('#autostartPortable') and 'расположению' in await pg.text_content('#autostartPortable'), 'подсказка portable')
+    check(await pg.is_visible('#autostartPortable') and 'этот файл' in await pg.text_content('#autostartPortable'), 'подсказка portable')
     await pg.evaluate('window.__autoFail=true')
     await pg.click('#sAutostart'); await pg.wait_for_timeout(200)
     check(not await pg.is_checked('#sAutostart'), 'при ошибке переключатель должен откатиться')
     t = await pg.text_content('#toast')
     check('нет доступа' in t and 'Error invoking' not in t, f'тост ошибки: {t!r}')
-
 
 async def t_autostart_not_applied(b, errs):
     pg = await page(b, errs, [])
@@ -197,161 +189,87 @@ async def t_autostart_not_applied(b, errs):
     t = await pg.text_content('#toast'); cls = await pg.get_attribute('#toast', 'class')
     check('Не удалось включить автозапуск' in t and 'err' in cls, f'тост о неудаче: {t!r}')
 
-
-async def t_autostart_enable_flows(b, errs):
-    pg = await page(b, errs, [], pre='window.__auto0=1;')
-    await pg.click('#btnSettings'); await pg.wait_for_timeout(100)
-    await pg.click('#sAutostart'); await pg.wait_for_timeout(200)
-    check(await pg.is_checked('#sAutostart'), 'включение: переключатель вкл')
-    check(await pg.evaluate('window.__autoCalls.at(-1)') == {'enabled': True, 'hidden': False}, 'включение: аргументы')
-    await pg.keyboard.press('Escape'); await pg.click('#btnSettings'); await pg.wait_for_timeout(150)
-    check(await pg.is_checked('#sAutostart'), 'после переоткрытия переключатель держится')
-    await pg.click('#sAutostart'); await pg.wait_for_timeout(200)
-    check(not await pg.is_checked('#sAutostart'), 'выключение: переключатель выкл')
-    check(await pg.evaluate('window.__autoCalls.at(-1)') == {'enabled': False, 'hidden': False}, 'выключение: аргументы')
-    await pg.click('#sAutostart'); await pg.wait_for_timeout(150)
-    await pg.click('#sAutostartHidden'); await pg.wait_for_timeout(200)
-    check(await pg.is_checked('#sAutostart') and await pg.is_checked('#sAutostartHidden'), 'свёрнутым: оба вкл')
-    check(await pg.evaluate('window.__autoCalls.at(-1)') == {'enabled': True, 'hidden': True}, 'свёрнутым: аргументы')
-    # main ответил enabled:false -> переключатели выкл, выбор не запоминается
-    await pg.click('#sAutostart'); await pg.wait_for_timeout(150)
-    await pg.evaluate('window.__autoIgnore=true; localStorage.removeItem("autostartHidden")')
-    await pg.click('#sAutostart'); await pg.wait_for_timeout(200)
-    check(not await pg.is_checked('#sAutostart') and await pg.is_disabled('#sAutostartHidden'), 'ответ enabled:false: переключатели выкл')
-    check(await pg.evaluate('localStorage.getItem("autostartHidden")') is None, 'неприменённый выбор не запоминается')
-
-
 async def t_autostart_blocked_response(b, errs):
-    pg = await page(b, errs, [], pre='window.__auto0=1;')
+    pg = await page(b, errs, [])
     await pg.click('#btnSettings'); await pg.wait_for_timeout(100)
     await pg.evaluate('window.__autoBlock=true')
     await pg.click('#sAutostart'); await pg.wait_for_timeout(200)
     check(not await pg.is_checked('#sAutostart'), 'blockedBySystem: переключатель выкл')
     check('Диспетчере задач' in await pg.text_content('#autostartHint'), 'blockedBySystem: подсказка')
     t = await pg.text_content('#toast'); cls = await pg.get_attribute('#toast', 'class')
-    check('Диспетчере задач' in t and 'err' in cls, f'blockedBySystem: тост {t!r}')
+    check('Windows отключила автозапуск' in t and 'Диспетчере задач' in t and 'err' in cls, f'blockedBySystem: тост {t!r}')
     check('Не удалось включить' not in t, 'общий тост не перекрывает причину')
 
-
-async def t_autostart_hidden_not_applied(b, errs):
-    pg = await page(b, errs, [], pre='window.__auto0=1;')
-    await pg.click('#btnSettings'); await pg.wait_for_timeout(100)
-    await pg.click('#sAutostart'); await pg.wait_for_timeout(150)
-    await pg.evaluate('window.__hiddenFail=true')
-    await pg.click('#sAutostartHidden'); await pg.wait_for_timeout(200)
-    check(await pg.is_checked('#sAutostart') and not await pg.is_checked('#sAutostartHidden'), 'hidden:false в ответе: «свёрнутым» не отмечен')
+async def t_autostart_retargeted(b, errs):
+    pg = await page(b, errs, [], pre='window.__autoInit={enabled:true,retargeted:true};')
     t = await pg.text_content('#toast'); cls = await pg.get_attribute('#toast', 'class')
-    check('свёрнутым' in t and 'err' in cls, f'тост о неудаче «свёрнутым»: {t!r}')
-    # применилось — флажок держится после переоткрытия настроек (значение из main)
-    await pg.evaluate('window.__hiddenFail=false')
-    await pg.click('#sAutostartHidden'); await pg.wait_for_timeout(200)
-    await pg.keyboard.press('Escape'); await pg.click('#btnSettings'); await pg.wait_for_timeout(150)
-    check(await pg.is_checked('#sAutostartHidden'), '«свёрнутым» держится после переоткрытия')
+    check(t == 'Автозапуск перенастроен на этот файл' and 'hidden' not in cls, f'тост retargeted: {t!r} {cls!r}')
+    await pg.evaluate("document.getElementById('toast').className='toast hidden'")
+    await pg.click('#btnSettings'); await pg.wait_for_timeout(150)
+    check('hidden' in await pg.get_attribute('#toast', 'class'), 'тост retargeted показывается один раз')
 
+async def t_no_updates(b, errs):
+    pg = await page(b, errs, [])
+    ids = ['uVersion', 'sAutoUpdate', 'btnCheckUpdate', 'btnInstallUpdate', 'uStatus', 'uPrivacy', 'uUnsupported', 'updateBlock', 'btnUpdateBadge', 'sAutostartHidden']
+    for i in ids:
+        check(await pg.query_selector('#' + i) is None, f'элемент #{i} должен быть удалён')
+    await pg.click('#btnSettings'); await pg.wait_for_timeout(100)
+    txt = (await pg.inner_text('body')).lower()
+    for w in ('проверять обновления', 'проверить сейчас', 'перезапустить и обновить', 'свёрнутым', 'установщик'):
+        check(w not in txt, f'в интерфейсе осталось «{w}»')
+    check(await pg.evaluate("typeof window.api.getUpdateState") == 'undefined', 'заглушка не должна иметь API обновлений')
 
-async def t_update_block(b, errs):
+async def t_about(b, errs):
     pg = await page(b, errs, [])
     await pg.click('#btnSettings'); await pg.wait_for_timeout(150)
-    check('0.1.0' in await pg.text_content('#uVersion'), 'текущая версия')
-    check(await pg.is_checked('#sAutoUpdate'), 'автопроверка по умолчанию включена')
-    check(await pg.is_visible('#btnCheckUpdate') and await pg.is_hidden('#btnInstallUpdate') and await pg.is_hidden('#uUnsupported'), 'кнопки в исходном состоянии')
-    await pg.click('#btnCheckUpdate'); await pg.wait_for_timeout(150)
-    check(await pg.evaluate('window.__updCalls.at(-1)') == 'check', 'checkForUpdates не вызван')
-    check('последняя версия' in await pg.text_content('#uStatus'), f'статус: {await pg.text_content("#uStatus")!r}')
-    check('последняя версия' in await pg.text_content('#toast'), 'ручная проверка — тост')
-    await pg.click('#sAutoUpdate'); await pg.wait_for_timeout(100)
-    check(await pg.evaluate('window.__updCalls.at(-1)') == ['auto', {'enabled': False}], 'setAutoUpdate(false)')
-    check(not await pg.is_checked('#sAutoUpdate'), 'переключатель должен выключиться')
+    check('0.2.0' in await pg.text_content('#aVersion'), 'версия приложения')
+    check('О программе' in await pg.text_content('#aboutBlock h3'), 'заголовок блока')
+    await pg.click('#btnReleases'); await pg.wait_for_timeout(100)
+    check(await pg.evaluate('window.__rel') == 1, 'openReleases не вызван')
+    await pg.evaluate('window.__relFail=true')
+    await pg.click('#btnReleases'); await pg.wait_for_timeout(100)
+    t = await pg.text_content('#toast'); check('нет браузера' in t and 'Error invoking' not in t, f'тост: {t!r}')
 
-async def t_update_statuses(b, errs):
+async def t_about_without_ipc(b, errs):  # реального preload с новыми методами может ещё не быть
+    pg = await page(b, errs, [], pre="""Object.defineProperty(window,'api',{configurable:true,set(v){ delete v.getAppInfo; delete v.openReleases; delete v.getUnblockState; delete v.unblockSelf; Object.defineProperty(window,'api',{value:v,writable:true,configurable:true}); }});""")
+    await pg.click('#btnSettings'); await pg.wait_for_timeout(150)
+    check(await pg.text_content('#aVersion') == '—', 'версия — прочерк')
+    check(await pg.is_hidden('#btnReleases') and await pg.is_hidden('#unblockBlock'), 'без IPC кнопка релизов и блок пометки скрыты')
+
+async def t_unblock(b, errs):
     pg = await page(b, errs, [])
-    await pg.click('#btnSettings'); await pg.wait_for_timeout(100)
-    async def push(st):
-        await pg.evaluate('(s)=>window.__updCb(s)', st); await pg.wait_for_timeout(60)
-        return await pg.text_content('#uStatus')
-    t = await push({'state': 'checking'}); check('Проверяю' in t, t)
-    check(await pg.is_disabled('#btnCheckUpdate'), 'кнопка проверки заблокирована во время проверки')
-    t = await push({'state': 'available', 'version': '0.2.0'}); check('0.2.0' in t and 'Доступна' in t, t)
-    t = await push({'state': 'downloading', 'version': '0.2.0', 'percent': 37}); check('37%' in t and '0.2.0' in t, t)
-    check(await pg.is_hidden('#btnInstallUpdate'), 'кнопка установки скрыта до загрузки')
-    check(await pg.is_hidden('#btnUpdateBadge'), 'бейдж скрыт до загрузки')
-    t = await push({'state': 'downloaded', 'version': '0.2.0', 'percent': 100}); check('0.2.0' in t and 'загружена' in t, t)
-    check(await pg.is_visible('#btnInstallUpdate') and await pg.is_hidden('#btnCheckUpdate'), 'кнопка «Перезапустить и обновить»')
-    check('0.2.0' in await pg.text_content('#toast') and 'готово' in await pg.text_content('#toast'), 'тост о готовом обновлении')
-    check(await pg.is_visible('#btnUpdateBadge') and 'готово' in await pg.text_content('#btnUpdateBadge'), 'бейдж в боковой панели')
-    await pg.click('#btnInstallUpdate'); await pg.wait_for_timeout(80)
-    check(await pg.evaluate('window.__updCalls.at(-1)') == 'install', 'installUpdate не вызван (кнопка)')
-    await pg.keyboard.press('Escape'); await pg.click('#btnUpdateBadge'); await pg.wait_for_timeout(80)
-    check(await pg.evaluate('window.__updCalls.filter(x=>x=="install").length') == 2, 'installUpdate не вызван (бейдж)')
+    await pg.click('#btnSettings'); await pg.wait_for_timeout(150)
+    check(await pg.is_visible('#unblockBlock'), 'блок виден при supported')
+    check(await pg.text_content('#unblockStatus') == 'Файл помечен как скачанный из интернета', await pg.text_content('#unblockStatus'))
+    check(await pg.is_enabled('#btnUnblock') and await pg.text_content('#btnUnblock') == 'Снять пометку', 'кнопка')
+    await pg.click('#btnUnblock'); await pg.wait_for_timeout(150)
+    check(await pg.evaluate('window.__unblockCalls') == 1, 'unblockSelf не вызван')
+    check(await pg.text_content('#unblockStatus') == 'Пометки нет', 'статус после снятия')
+    check(await pg.is_disabled('#btnUnblock'), 'кнопка неактивна без пометки')
+    r = await pg.text_content('#unblockResult'); check('Готово' in r and 'err' not in (await pg.get_attribute('#unblockResult', 'class')), f'результат: {r!r}')
 
-async def t_update_error_toast(b, errs):
-    pg = await page(b, errs, [])
-    await pg.click('#btnSettings'); await pg.wait_for_timeout(100)
-    await pg.evaluate("document.getElementById('toast').className='toast hidden'")  # тост «Найдено игр» от стартового скана
-    await pg.evaluate("window.__updCb({state:'error',message:'Нет связи с GitHub.',manual:false})"); await pg.wait_for_timeout(60)
-    check('Нет связи' in await pg.text_content('#uStatus'), 'фоновая ошибка видна в строке статуса')
-    check('hidden' in await pg.get_attribute('#toast', 'class'), 'фоновая ошибка не должна показывать тост')
-    await pg.evaluate("window.__updCb({state:'error',message:'Нет связи с GitHub.',manual:true})"); await pg.wait_for_timeout(60)
-    cls = await pg.get_attribute('#toast', 'class')
-    check('err' in cls and 'hidden' not in cls and 'Нет связи' in await pg.text_content('#toast'), 'ручная ошибка — тост')
-    # нет релизов: not-available с текстом — обычный тост (не err) при ручной, тихо в фоне
-    await pg.evaluate("document.getElementById('toast').className='toast hidden'")
-    await pg.evaluate("window.__updCb({state:'not-available',message:'Пока нет опубликованных версий',manual:false})"); await pg.wait_for_timeout(60)
-    check('Пока нет опубликованных версий' in await pg.text_content('#uStatus'), f'статус «нет релизов»: {await pg.text_content("#uStatus")!r}')
-    check('hidden' in await pg.get_attribute('#toast', 'class'), 'фон: тоста нет')
-    await pg.evaluate("window.__updCb({state:'not-available',message:'Пока нет опубликованных версий',manual:true})"); await pg.wait_for_timeout(60)
-    cls = await pg.get_attribute('#toast', 'class')
-    check('err' not in cls.split() and 'hidden' not in cls and 'Пока нет опубликованных версий' in await pg.text_content('#toast'), f'ручная: обычный тост ({cls!r})')
-    await pg.evaluate("window.__updFail=true"); await pg.click('#btnCheckUpdate'); await pg.wait_for_timeout(100)
-    t = await pg.text_content('#toast'); check('Запрос отклонён' in t and 'Error invoking' not in t, f'тост IPC-ошибки: {t!r}')
+async def t_unblock_errors(b, errs):
+    pg = await page(b, errs, [], pre="window.__unblockRes={ok:false,message:'Нет доступа к файлу: переместите его в свою папку (например, Документы\\\\Games)'};")
+    await pg.click('#btnSettings'); await pg.wait_for_timeout(150)
+    await pg.click('#btnUnblock'); await pg.wait_for_timeout(150)
+    r = await pg.text_content('#unblockResult'); cls = await pg.get_attribute('#unblockResult', 'class')
+    check('Нет доступа к файлу' in r and 'err' in cls and 'hidden' not in cls, f'ошибка unblockSelf: {r!r} {cls!r}')
+    check(await pg.text_content('#unblockStatus') == 'Файл помечен как скачанный из интернета' and await pg.is_enabled('#btnUnblock'), 'пометка осталась, можно повторить')
+    await pg.evaluate("window.__unblockRes=null; window.__unblockThrow=true")
+    await pg.click('#btnUnblock'); await pg.wait_for_timeout(150)
+    r = await pg.text_content('#unblockResult'); check('сбой' in r and 'Error invoking' not in r, f'исключение IPC: {r!r}')
+    # HTML в сообщении не исполняется
+    await pg.evaluate("window.__unblockThrow=false; window.__unblockRes={ok:false,message:'<img src=x onerror=window.__xss=1>'}")
+    await pg.click('#btnUnblock'); await pg.wait_for_timeout(150)
+    check(await pg.evaluate('window.__xss') is None and await pg.query_selector('#unblockResult img') is None, 'HTML в сообщении')
 
-async def t_update_no_releases(b, errs):
-    NR = 'Пока нет опубликованных версий'
-    pg = await page(b, errs, [], pre="window.__updMsg='%s';" % NR)
-    await pg.click('#btnSettings'); await pg.wait_for_timeout(100)
-    await pg.evaluate("document.getElementById('toast').className='toast hidden'")
-    # ручная проверка кнопкой: статус «нет версий», тост обычный (не err), кнопка снова доступна
-    await pg.click('#btnCheckUpdate'); await pg.wait_for_timeout(150)
-    cls = (await pg.get_attribute('#toast', 'class')).split()
-    check(await pg.text_content('#uStatus') == NR, f'статус: {await pg.text_content("#uStatus")!r}')
-    check('err' not in cls and 'hidden' not in cls and NR in await pg.text_content('#toast'), f'тост обычный: {cls}')
-    check(await pg.is_enabled('#btnCheckUpdate') and await pg.is_visible('#btnCheckUpdate'), 'кнопка проверки доступна')
-    check(await pg.is_hidden('#btnInstallUpdate') and await pg.is_hidden('#btnUpdateBadge'), 'кнопок установки нет')
-    # красный тост нигде не появлялся в течение серии событий
-    await pg.evaluate("document.getElementById('toast').className='toast hidden'")
-    for manual in ('false', 'false', 'false'):
-        await pg.evaluate("window.__updCb({state:'checking',manual:%s})" % manual)
-        await pg.evaluate("window.__updCb({state:'not-available',message:'%s',manual:%s})" % (NR, manual)); await pg.wait_for_timeout(40)
-    check('hidden' in await pg.get_attribute('#toast', 'class'), 'фон: серия «нет версий» — тоста нет')
-    check(await pg.text_content('#uStatus') == NR, 'фон: статус остаётся')
-    # релиз появился: статус переходит, старый текст не остаётся
-    await pg.evaluate("window.__updCb({state:'available',version:'0.2.0'})"); await pg.wait_for_timeout(40)
-    t = await pg.text_content('#uStatus'); check('0.2.0' in t and 'нет опубликованных' not in t, f'available: {t!r}')
-    check(await pg.is_disabled('#btnCheckUpdate'), 'кнопка заблокирована на загрузке')
-    await pg.evaluate("window.__updCb({state:'downloading',version:'0.2.0',percent:30})"); await pg.wait_for_timeout(40)
-    check('30%' in await pg.text_content('#uStatus'), 'downloading')
-    await pg.evaluate("window.__updCb({state:'downloaded',version:'0.2.0',percent:100})"); await pg.wait_for_timeout(40)
-    check(await pg.is_visible('#btnInstallUpdate') and await pg.is_visible('#btnUpdateBadge'), 'кнопка и бейдж после загрузки')
-    check('err' not in (await pg.get_attribute('#toast', 'class')).split(), 'тост о готовности не красный')
-    # пустое/длинное/HTML-сообщение об ошибке не ломает вёрстку и не исполняется
-    await pg.evaluate("window.__updCb({state:'error',message:'<img src=x onerror=window.__xss=1>'+'я'.repeat(500),manual:false})"); await pg.wait_for_timeout(60)
-    check(await pg.evaluate('window.__xss') is None, 'HTML в статусе не исполняется')
-    await pg.evaluate("window.__updCb({state:'error',message:null,manual:true})"); await pg.wait_for_timeout(60)
-    check('Не удалось проверить обновления' in await pg.text_content('#uStatus'), 'error без message — русский текст по умолчанию')
-
-async def t_update_unsupported(b, errs):
-    for reason, word in (('portable', 'Портативная'), ('dev', 'разработки')):
-        pg = await page(b, errs, [], pre="window.__updInit={state:'unsupported',supported:false,reason:'%s',message:'x'};" % reason)
-        await pg.click('#btnSettings'); await pg.wait_for_timeout(150)
-        check(await pg.is_visible('#uUnsupported') and 'GameLauncher-Setup' in await pg.text_content('#uUnsupported'), 'пояснение про установщик')
-        check(word in await pg.text_content('#uStatus'), f'{reason}: {await pg.text_content("#uStatus")!r}')
-        check(await pg.is_hidden('#btnCheckUpdate') and await pg.is_hidden('#uAutoRow') and await pg.is_hidden('#btnInstallUpdate'), 'элементы управления скрыты')
-        check('0.1.0' in await pg.text_content('#uVersion'), 'версия всё равно видна')
-        await pg.close()
-
-async def t_update_startup_downloaded(b, errs):
-    pg = await page(b, errs, [], pre="window.__updInit={state:'downloaded',version:'0.3.0'};")
-    check(await pg.is_visible('#btnUpdateBadge') and '0.3.0' in await pg.text_content('#btnUpdateBadge'), 'бейдж при старте с готовым обновлением')
+async def t_unblock_hidden(b, errs):
+    pg = await page(b, errs, [], pre='window.__ubInit={supported:false,marked:false};')
+    await pg.click('#btnSettings'); await pg.wait_for_timeout(150)
+    check(await pg.is_hidden('#unblockBlock'), 'не Windows/не portable: блок скрыт')
+    pg = await page(b, errs, [], pre='window.__ubInit={marked:false,zoneId:null};')
+    await pg.click('#btnSettings'); await pg.wait_for_timeout(150)
+    check(await pg.is_visible('#unblockBlock') and await pg.text_content('#unblockStatus') == 'Пометки нет' and await pg.is_disabled('#btnUnblock'), 'нет пометки: статус и кнопка неактивна')
 
 async def t_search_field(b, errs):
     pg = await page(b, errs, [])
@@ -380,20 +298,19 @@ TESTS = [('1', 'Загрузка списка папок в textarea', t_load), 
  ('5', 'HTML в пути не исполняется', t_xss), ('6', '20 папок ок, 21 — отказ с сообщением', t_many), ('7', 'Вёрстка блока на узких окнах', t_layout),
  ('8', 'Установленная игра без launch: карточка есть, кнопки «Играть» нет', t_cards),
  ('9', 'Кнопка «Запустить напрямую (exe)» на экране игры', t_fallback),
- ('10', 'Автозапуск: переключатели, вложенный, аргументы setAutostart', t_autostart),
+ ('10', 'Автозапуск: один переключатель, аргументы setAutostart', t_autostart),
  ('11', 'Автозапуск: подсказка portable, откат при ошибке', t_autostart_portable_err),
  ('11b', 'Автозапуск: система не применила — тост', t_autostart_not_applied),
- ('11c', 'Автозапуск: вкл/выкл/свёрнутым/enabled:false', t_autostart_enable_flows),
  ('11d', 'Автозапуск: ответ blockedBySystem — подсказка и тост', t_autostart_blocked_response),
- ('11e', 'Автозапуск: «свёрнутым» не применилось — тост, держится после переоткрытия', t_autostart_hidden_not_applied),
- ('12', 'Автозапуск: блокировка системой, запоминание «свёрнутым»', t_autostart_blocked_memory),
- ('13', 'Автозапуск: блокировка переключателей на время вызова', t_autostart_busy),
- ('14', 'Обновления: версия, переключатель, ручная проверка', t_update_block),
- ('15', 'Обновления: статусы, кнопка и бейдж «Перезапустить и обновить»', t_update_statuses),
- ('16', 'Обновления: ошибки (тост только при ручной проверке)', t_update_error_toast),
- ('16b', 'Обновления: нет опубликованных версий — статус, без красного тоста, переход к available', t_update_no_releases),
- ('17', 'Обновления: portable/dev — пояснение, без кнопок', t_update_unsupported),
- ('18', 'Обновления: бейдж при старте с загруженным обновлением', t_update_startup_downloaded),
+ ('11e', 'Автозапуск: retargeted — тост один раз', t_autostart_retargeted),
+ ('12', 'Автозапуск: блокировка системой (AC-67)', t_autostart_blocked_memory),
+ ('13', 'Автозапуск: блокировка переключателя на время вызова', t_autostart_busy),
+ ('14', 'Нет элементов обновлений и «свёрнутым» (AC-33)', t_no_updates),
+ ('15', 'О программе: версия, «Страница релизов» (AC-34)', t_about),
+ ('15b', 'О программе: без новых методов preload не падает', t_about_without_ipc),
+ ('16', 'Пометка Windows: статус, «Снять пометку» (AC-56)', t_unblock),
+ ('16b', 'Пометка Windows: ошибки, XSS, повтор', t_unblock_errors),
+ ('17', 'Пометка Windows: блок скрыт при supported:false, статус «Пометки нет»', t_unblock_hidden),
  ('19', 'Поиск: поле type=text, подсветка', t_search_field),
  ('20', 'Жанры: без IPC блок настроек скрыт', t_genre_block_hidden_without_ipc),
  ('21', 'Жанры: блок настроек с IPC, выключатель, пустой кеш', t_genre_block_with_ipc)]

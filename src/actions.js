@@ -6,6 +6,10 @@ const path = require('path');
 
 const KINDS = ['launch', 'launchExe', 'install', 'folder', 'store'];
 
+// Ошибка с кодом результата для renderer (ADR 4.2): INVALID | NOT_FOUND | ...
+const fail = (code, message) => Object.assign(new Error(message), { code });
+const NOT_FOUND_TEXT = 'Файл игры не найден. Обновите библиотеку (Start → «Обновить библиотеку»).';
+
 // Белый список схем и адресов, которые разрешено открывать через shell.openExternal.
 const URL_RULES = [
   /^steam:\/\/(rungameid|install)\/\d+$/i,
@@ -36,7 +40,7 @@ function pickAction(games, req) {
   switch (req.kind) {
     case 'launch': action = g.installed ? g.launch : null; break;
     // Запасной запуск напрямую через exe (когда основной — URL Epic Games Launcher).
-    case 'launchExe': action = g.installed && g.source === 'egstore' && g.launchExeFallback && g.launchExeFallback.type === 'exe' ? g.launchExeFallback : null; break;
+    case 'launchExe': action = g.installed && (g.source === 'egstore' || g.platform === 'gog') && g.launchExeFallback && g.launchExeFallback.type === 'exe' ? g.launchExeFallback : null; break;
     case 'install': action = g.installed ? null : g.install; break;
     case 'folder': action = g.installPath ? { type: 'folder', path: g.installPath } : null; break;
     case 'store': action = g.store ? { type: 'url', url: g.store } : null; break;
@@ -46,6 +50,11 @@ function pickAction(games, req) {
   if (action.type === 'exe' && g.source === 'egstore' && (req.kind === 'launch' || req.kind === 'launchExe')) {
     if (typeof g.installPath !== 'string' || !g.installPath) throw new Error('Для этой игры такое действие недоступно');
     return { ...action, root: g.installPath };
+  }
+  // Запуск через клиент Galaxy: папка игры из аргументов должна быть папкой этой игры из библиотеки (проверяет validateAction).
+  if (action.type === 'client') {
+    if (g.platform !== 'gog' || typeof g.installPath !== 'string' || !g.installPath) throw new Error('Для этой игры такое действие недоступно');
+    return { ...action, root: g.installPath, gameId: String(g.id) };
   }
   return action;
 }
@@ -74,32 +83,55 @@ function resolveGameExe(dir, launchExe, fsApi = fs) {
 }
 
 // Защита в глубину: проверяет действие перед выполнением. Возвращает его нормализованную копию.
-function validateAction(action, fsApi = fs) {
-  if (!action || typeof action !== 'object') throw new Error('Нет действия');
+// ctx.galaxyClient - путь к GalaxyClient.exe из последнего скана (нужен для действий типа 'client').
+function validateAction(action, fsApi = fs, ctx = {}) {
+  if (!action || typeof action !== 'object') throw fail('INVALID', 'Нет действия');
   if (action.type === 'url') {
-    if (!isAllowedUrl(action.url)) throw new Error('Недопустимая ссылка');
+    if (!isAllowedUrl(action.url)) throw fail('INVALID', 'Недопустимая ссылка');
     return { type: 'url', url: action.url };
   }
   if (action.type === 'folder') {
     let ok = false;
     try { ok = typeof action.path === 'string' && fsApi.statSync(action.path).isDirectory(); } catch { ok = false; }
-    if (!ok) throw new Error(`Папка не найдена: ${action.path}`);
+    if (!ok) throw fail('NOT_FOUND', 'Папка игры не найдена. Обновите библиотеку (Start → «Обновить библиотеку»).');
     return { type: 'folder', path: action.path };
   }
   if (action.type === 'exe') {
-    if (typeof action.path !== 'string' || !/\.exe$/i.test(action.path)) throw new Error('Можно запускать только .exe');
+    if (typeof action.path !== 'string' || !/\.exe$/i.test(action.path)) throw fail('INVALID', 'Можно запускать только .exe');
     let ok = false;
     try { ok = fsApi.statSync(action.path).isFile(); } catch { ok = false; }
-    if (!ok) throw new Error(`Файл не найден: ${action.path}`);
+    if (!ok) throw fail('NOT_FOUND', NOT_FOUND_TEXT);
     // root задаёт pickAction для записей из .egstore: exe обязан лежать внутри папки игры.
-    if (action.root !== undefined && !isInside(action.root, action.path)) throw new Error('Запуск разрешён только из папки игры');
+    if (action.root !== undefined && !isInside(action.root, action.path)) throw fail('INVALID', 'Запуск разрешён только из папки игры');
     let cwd = path.dirname(action.path);
     if (typeof action.cwd === 'string') {
       try { if (fsApi.statSync(action.cwd).isDirectory()) cwd = action.cwd; } catch { /* оставляем каталог exe */ }
     }
     return { type: 'exe', path: action.path, cwd };
   }
-  throw new Error('Неизвестный тип действия');
+  if (action.type === 'client') return validateClientAction(action, fsApi, ctx);
+  throw fail('INVALID', 'Неизвестный тип действия');
+}
+
+const samePath = (a, b) => typeof a === 'string' && typeof b === 'string' && path.resolve(a).replace(/[\\/]+$/, '').toLowerCase() === path.resolve(b).replace(/[\\/]+$/, '').toLowerCase();
+
+// Действие GOG через Galaxy: exe - ровно GalaxyClient.exe из последнего скана, gameId - только цифры и тот же, что у игры,
+// path - существующая папка игры из библиотеки. Аргументы собираем заново, присланные не используем (инъекция в командную строку невозможна).
+function validateClientAction(action, fsApi, ctx) {
+  const bad = (m) => fail('INVALID', m || 'Недопустимое действие');
+  if (typeof action.exe !== 'string' || path.basename(action.exe).toLowerCase() !== 'galaxyclient.exe') throw bad('Можно запускать только клиент GOG Galaxy');
+  if (!ctx || !samePath(action.exe, ctx.galaxyClient)) throw bad('Клиент GOG Galaxy не найден. Обновите библиотеку.');
+  const args = Array.isArray(action.args) ? action.args : [];
+  const idArg = /^\/gameId=(\d{1,20})$/.exec(args[1] || '');
+  const pathArg = /^\/path=(.+)$/s.exec(args[2] || '');
+  if (args.length !== 3 || args[0] !== '/command=runGame' || !idArg || !pathArg) throw bad();
+  if (action.gameId !== undefined && String(action.gameId) !== idArg[1]) throw bad();
+  const dir = pathArg[1];
+  if (/["\0\r\n]/.test(dir) || action.root === undefined || !samePath(dir, action.root)) throw bad('Запуск разрешён только из папки игры');
+  let ok = false;
+  try { ok = fsApi.statSync(action.exe).isFile() && fsApi.statSync(dir).isDirectory(); } catch { ok = false; }
+  if (!ok) throw fail('NOT_FOUND', NOT_FOUND_TEXT);
+  return { type: 'client', exe: action.exe, args: ['/command=runGame', `/gameId=${idArg[1]}`, `/path=${dir}`], cwd: path.dirname(action.exe) };
 }
 
 // Список дополнительных папок с играми из настроек: абсолютные пути с буквой диска (C:\…), ≤ 20 шт., ≤ 260 символов.
@@ -150,4 +182,33 @@ const isEpicRedirect = (u) => {
   } catch { return false; }
 };
 
-module.exports = { URL_RULES, isAllowedUrl, helpUrl, findGame, pickAction, validateAction, isEpicHost, isEpicRedirect, sanitizeGameDirs, sanitizeGameDirsLenient, isInside, resolveGameExe };
+// ---- Запуск: имена клиентов, ошибки spawn/openExternal (ADR 4.2) ----
+const CLIENT_NAMES = { steam: 'Steam', 'com.epicgames.launcher': 'Epic Games Launcher', goggalaxy: 'GOG Galaxy', uplay: 'Ubisoft Connect' };
+// Схема не-http URL (steam, goggalaxy…) или null для https и мусора.
+function urlScheme(url) {
+  const m = /^([a-z][a-z0-9.+-]*):/i.exec(typeof url === 'string' ? url : '');
+  const sch = m ? m[1].toLowerCase() : null;
+  return sch && sch !== 'https' && sch !== 'http' ? sch : null;
+}
+const clientName = (url) => CLIENT_NAMES[urlScheme(url)] || null;
+const noClient = (url) => { const n = clientName(url); return { ok: false, code: 'NO_CLIENT', message: `Не найден клиент ${n || 'платформы'}. Установите его и попробуйте снова.` }; };
+
+const ELEVATION_TEXT = 'Для этой игры нужны права администратора. Запустите её из клиента платформы или от имени администратора.';
+// Ошибка spawn -> { ok:false, code, message }. libuv переводит ERROR_ELEVATION_REQUIRED (740) в EACCES; UNKNOWN с errno 740 - тоже.
+// Подробности (err.code) уходят только в журнал вызывающего, не в UI.
+function describeLaunchError(err) {
+  const code = err && typeof err === 'object' ? err.code : undefined;
+  const errno = err && typeof err === 'object' ? err.errno : undefined;
+  if (code === 'EACCES' || errno === -4092 || (code === 'UNKNOWN' && (errno === 740 || errno === -740))) return { ok: false, code: 'ELEVATION', message: ELEVATION_TEXT };
+  if (code === 'ENOENT') return { ok: false, code: 'NOT_FOUND', message: NOT_FOUND_TEXT };
+  if (code === 'EPERM' || code === 'EBUSY') return { ok: false, code: 'BLOCKED', message: 'Windows не дал запустить игру (файл занят или заблокирован антивирусом).' };
+  return { ok: false, code: 'FAILED', message: 'Не удалось запустить игру.' };
+}
+// Ошибка validateAction/pickAction (с кодом или без) -> результат для renderer.
+function describeActionError(err) {
+  const code = err && err.code === 'NOT_FOUND' ? 'NOT_FOUND' : 'INVALID';
+  return { ok: false, code, message: String((err && err.message) || 'Не удалось выполнить действие.').slice(0, 200) };
+}
+
+module.exports = {
+  urlScheme, clientName, noClient, describeLaunchError, describeActionError, CLIENT_NAMES, URL_RULES, isAllowedUrl, helpUrl, findGame, pickAction, validateAction, isEpicHost, isEpicRedirect, sanitizeGameDirs, sanitizeGameDirsLenient, isInside, resolveGameExe };

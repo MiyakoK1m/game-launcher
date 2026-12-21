@@ -26,6 +26,7 @@ $r.gog = @(Props 'HKLM:\SOFTWARE\WOW6432Node\GOG.com\Games') + @(Props 'HKLM:\SO
 $r.ubisoft = @(Props 'HKLM:\SOFTWARE\WOW6432Node\Ubisoft\Launcher\Installs') + @(Props 'HKLM:\SOFTWARE\Ubisoft\Launcher\Installs')
 $r.rockstar = @(Props 'HKLM:\SOFTWARE\WOW6432Node\Rockstar Games')
 $r.uninstall = @(Props 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall') + @(Props 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall') + @(Props 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall')
+$r.galaxyClient = (Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\GOG.com\GalaxyClient\paths').client
 $r.epicCommand = (Get-Item 'Registry::HKEY_CLASSES_ROOT\com.epicgames.launcher\shell\open\command').GetValue('')
 $r.drives = @(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | ForEach-Object { $_.DeviceID })
 $r | ConvertTo-Json -Depth 4 -Compress
@@ -33,20 +34,20 @@ $r | ConvertTo-Json -Depth 4 -Compress
 
 function readRegistry() {
   return new Promise((resolve) => {
-    if (process.platform !== 'win32') return resolve({ gog: [], ubisoft: [], rockstar: [], uninstall: [], drives: [], epicCommand: null });
+    if (process.platform !== 'win32') return resolve({ gog: [], ubisoft: [], rockstar: [], uninstall: [], drives: [], epicCommand: null, galaxyClient: null });
     const encoded = Buffer.from(SCRIPT, 'utf16le').toString('base64');
     execFile(
       POWERSHELL,
       ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
       { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, windowsHide: true, timeout: 60000 },
       (err, stdout) => {
-        if (err && !stdout) return resolve({ gog: [], ubisoft: [], rockstar: [], uninstall: [], drives: [], epicCommand: null, error: String(err) });
+        if (err && !stdout) return resolve({ gog: [], ubisoft: [], rockstar: [], uninstall: [], drives: [], epicCommand: null, galaxyClient: null, error: String(err) });
         try {
           const data = JSON.parse(stdout.replace(/^\uFEFF/, '').trim() || '{}');
           const arr = (x) => (Array.isArray(x) ? x : x ? [x] : []);
-          resolve({ steamPath: data.steamPath || null, gog: arr(data.gog), ubisoft: arr(data.ubisoft), rockstar: arr(data.rockstar), uninstall: arr(data.uninstall), drives: arr(data.drives).filter((d) => typeof d === 'string'), epicCommand: typeof data.epicCommand === 'string' ? data.epicCommand : null });
+          resolve({ steamPath: data.steamPath || null, gog: arr(data.gog), ubisoft: arr(data.ubisoft), rockstar: arr(data.rockstar), uninstall: arr(data.uninstall), drives: arr(data.drives).filter((d) => typeof d === 'string'), epicCommand: typeof data.epicCommand === 'string' ? data.epicCommand : null, galaxyClient: typeof data.galaxyClient === 'string' ? data.galaxyClient : null });
         } catch (e) {
-          resolve({ gog: [], ubisoft: [], rockstar: [], uninstall: [], drives: [], epicCommand: null, error: String(e) });
+          resolve({ gog: [], ubisoft: [], rockstar: [], uninstall: [], drives: [], epicCommand: null, galaxyClient: null, error: String(e) });
         }
       }
     );

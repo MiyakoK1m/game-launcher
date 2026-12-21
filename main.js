@@ -1,13 +1,15 @@
 'use strict';
-const { app, BrowserWindow, ipcMain, shell, safeStorage, session, Tray, Menu, Notification, nativeImage } = require('electron');
+const { app, BrowserWindow, ipcMain, shell, safeStorage, session, Tray, Menu, Notification, nativeImage, screen, powerMonitor } = require('electron');
 const { spawn } = require('child_process');
+const os = require('os');
 const fs = require('fs');
 const path = require('path');
 const { scanAll } = require('./src/library');
 const epic = require('./src/scanners/epic');
 const actions = require('./src/actions');
 const autostart = require('./src/autostart');
-const updaterLib = require('./src/updater');
+const portableLib = require('./src/portable');
+const { createPolicy } = require('./src/window-policy');
 const genresSteam = require('./src/genres/steam');
 const { GenreCache, writeFileAtomic, cleanStaleTmp } = require('./src/genres/cache');
 const { createQueue } = require('./src/genres/queue');
@@ -17,9 +19,15 @@ const canon = require('./src/genres/canon');
 // Один экземпляр: второй запуск только показывает уже открытое окно.
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) app.quit(); // app.quit() асинхронен: модуль продолжает выполняться, поэтому окно и IPC ниже создаём только при gotLock
-const startHidden = autostart.parseArgv(process.argv).hidden;
+const IS_AUTOSTART = autostart.parseArgv(process.argv).autostart; // запуск при входе в Windows
+// Путь к настоящему portable-файлу читаем один раз, PORTABLE_EXECUTABLE_* удаляем из env: игры и клиенты их не унаследуют.
+const PORTABLE_ENV_FILE = portableLib.takePortableEnv();
+const PORTABLE_FILE = portableLib.detectPortable({ portableFile: PORTABLE_ENV_FILE, isPackaged: app.isPackaged, execPath: process.execPath, tmpDir: os.tmpdir() });
+let autostartRetargeted = false; // автозапуск перенацелен при этом запуске; отдаётся renderer один раз
 let quitting = false;
-let sessionEnding = false; // выключение/выход из сеанса Windows (session-end): обновление при выходе не устанавливаем
+
+// Страница релизов: URL фиксирован в main, renderer его не передаёт (AC-32: фоновых обращений к GitHub нет).
+const RELEASES_URL = 'https://github.com/MiyakoK1m/game-launcher/releases';
 
 const dataDir = () => app.getPath('userData');
 const file = (n) => path.join(dataDir(), n);
@@ -30,6 +38,15 @@ function readJson(name, def) {
 // Атомарная запись (tmp + fsync + rename): сбой посреди записи не портит прежний файл. compact — без отступов (большие кеши).
 function writeJson(name, data, { compact = false } = {}) {
   writeFileAtomic(file(name), compact ? JSON.stringify(data) : JSON.stringify(data, null, 2));
+}
+
+// Устаревшие ключи (0.1.x): игнорируем при чтении и не переписываем при сохранении (ADR 11).
+const LEGACY_SETTINGS_KEYS = ['autoUpdate', 'autostartHidden'];
+// Запись части ключей settings.json без расшифровки секретов; устаревшие ключи отбрасываются.
+function patchSettingsRaw(patch) {
+  const raw = { ...(readJson('settings.json', {}) || {}), ...patch };
+  for (const k of LEGACY_SETTINGS_KEYS) delete raw[k];
+  writeJson('settings.json', raw);
 }
 
 // Secrets (Steam key, Epic token) are encrypted with Windows DPAPI via safeStorage.
@@ -56,19 +73,18 @@ function loadSettings() {
     steamId: raw.steamId || '',
     epicAuth: epicAuth ? JSON.parse(epicAuth) : null,
     extraGameDirs: safeDirs(raw.extraGameDirs),
-    autoUpdate: raw.autoUpdate !== false, // по умолчанию автопроверка обновлений включена
     genreFetch: raw.genreFetch !== false, // по умолчанию загрузка жанров Steam включена
   };
 }
 function saveSettings(s) {
+  const prev = readJson('settings.json', {}) || {}; // читаем один раз
   writeJson('settings.json', {
     steamApiKey: enc(s.steamApiKey),
     steamId: s.steamId || '',
     epicAuth: enc(s.epicAuth ? JSON.stringify(s.epicAuth) : null),
     extraGameDirs: s.extraGameDirs || [], // не секрет — хранится открыто
-    autoUpdate: s.autoUpdate !== false,
     genreFetch: s.genreFetch !== false,
-    autostartHidden: (readJson('settings.json', {}) || {}).autostartHidden === true, // не теряем при пересохранении
+    ...(autostart.sanitizeSaved(prev.autostart) ? { autostart: prev.autostart } : {}), // не теряем при пересохранении
   });
 }
 const publicSettings = (s) => ({
@@ -80,37 +96,71 @@ const publicSettings = (s) => ({
 
 let win;
 let tray = null;
-let updater = null;
-let trayShowsUpdate = false; // в меню трея сейчас есть пункт «Перезапустить и обновить»
-let pendingFullScreen = false; // полноэкранный режим отложен до показа окна (скрыто в трее / запуск --hidden)
 let muteLeaveFs = false;       // true во время нашего setFullScreen(false) при сворачивании в трей; ожидаемые 'leave-full-screen' от нашего же сворачивания в трей — renderer о них не уведомляем
 
-function showWindow() {
-  if (!win || win.isDestroyed()) return;
-  if (win.isMinimized()) win.restore();
-  win.show();
-  win.focus();
+// --- Окно консольного режима: решения принимает src/window-policy.js, здесь только исполнение команд ---
+const policy = createPolicy({ autostart: IS_AUTOSTART });
+const policyTimers = new Map();
+const primaryBounds = () => { try { return screen.getPrimaryDisplay().bounds; } catch { return null; } };
+const sameBounds = (a, b) => !!a && !!b && a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
+function goFullscreen() {
+  if (win.isMinimized()) return; // свёрнутое окно в fullscreen не возвращаем: его покажет «Открыть»/bringToFront
+  const b = primaryBounds();
+  if (win.isFullScreen() && b && !sameBounds(win.getBounds(), b)) { // не на основном мониторе: заново, уже на нужном
+    muteLeaveFs = true;
+    try { win.setFullScreen(false); } finally { muteLeaveFs = false; }
+  }
+  if (!win.isFullScreen()) { if (b) win.setBounds(b); win.setFullScreen(true); }
+}
+function applyWindowCommands(cmds) {
+  for (const c of cmds) {
+    if (c.cmd === 'timer') { clearTimeout(policyTimers.get(c.id)); policyTimers.set(c.id, setTimeout(() => { policyTimers.delete(c.id); windowEvent('timer', { id: c.id }); }, c.ms)); continue; }
+    if (c.cmd === 'cancelTimer') { clearTimeout(policyTimers.get(c.id)); policyTimers.delete(c.id); continue; }
+    if (!win || win.isDestroyed()) return;
+    switch (c.cmd) {
+      case 'fullscreen': goFullscreen(); break;
+      case 'show': win.show(); break;
+      case 'focus': win.focus(); break;
+      case 'restore': if (win.isMinimized()) win.restore(); break;
+      case 'minimize': win.minimize(); break;
+      case 'topmost': if (c.value) win.setAlwaysOnTop(true, 'screen-saver'); else win.setAlwaysOnTop(false); break;
+      case 'bringToFront':
+        if (win.isMinimized()) win.restore();
+        win.setAlwaysOnTop(true, 'screen-saver'); win.show(); win.focus();
+        if (!win.isFocused()) { win.setAlwaysOnTop(false); win.flashFrame(true); } // Windows не отдал фокус: не висим поверх чужого окна, мигаем кнопкой; topmost вернёт обработчик focus
+        break;
+      case 'enterBigPicture': win.webContents.send('enter-big-picture'); break;
+      case 'gameState':
+        send('game-state', { key: c.key, state: c.state });
+        if (c.state === 'returned' || c.state === 'timeout') onGameReturned(c.key);
+        break;
+      default: console.error('Неизвестная команда окна:', c.cmd);
+    }
+  }
+}
+// Окно снова наше (фокус вернулся или 20 с ожидания игры истекли): для запуска через URL/клиент (steam://, Galaxy) события exit нет,
+// это единственный сигнал «запуск закончился». Живой прямой exe не трогаем: его ключ освободит только 'exit' (иначе Alt+Tab назад дал бы второй экземпляр).
+function onGameReturned(key) {
+  if (typeof key === 'string' && !runningExe.has(key)) recentLaunch.delete(key);
+}
+function windowEvent(event, data) {
+  try { applyWindowCommands(policy.handle(event, data)); } catch (e) { console.error('Окно:', event, e); }
 }
 
-// Скрыть в трей. Из полноэкранного Big Picture сначала выходим из fullscreen и запоминаем, чтобы вернуть при показе.
+// Скрыть в трей. Из полноэкранного Big Picture сначала выходим из fullscreen; при показе («Открыть») автомат вернёт весь экран.
 function hideToTray() {
   if (win.isFullScreen()) {
-    pendingFullScreen = true;
     muteLeaveFs = true; // в Windows 'leave-full-screen' приходит синхронно внутри setFullScreen(false)
     try { win.setFullScreen(false); } finally { muteLeaveFs = false; }
   }
   win.hide();
+  windowEvent('hidden');
 }
 
-// Меню трея пересобираем при смене статуса обновления: пункт «Перезапустить и обновить» только при готовом обновлении.
 function refreshTrayMenu() {
   if (!tray || tray.isDestroyed()) return;
-  const st = updater ? updater.getStatus() : null;
-  trayShowsUpdate = !!(st && st.state === 'downloaded');
   tray.setContextMenu(Menu.buildFromTemplate([
-    ...(st && st.state === 'downloaded' ? [{ label: `Перезапустить и обновить${st.version ? ` (${st.version})` : ''}`, click: () => { Promise.resolve().then(() => updater.install()).catch((e) => console.error(e)); } }, { type: 'separator' }] : []),
-    { label: 'Открыть', click: showWindow },
-    { label: 'Big Picture', click: () => { showWindow(); if (win && !win.isDestroyed()) win.webContents.send('enter-big-picture'); } },
+    { label: 'Открыть', click: () => windowEvent('open') }, // Big Picture на весь экран
     { type: 'separator' },
     { label: 'Выход', click: () => { quitting = true; app.quit(); } },
   ]));
@@ -126,7 +176,7 @@ function ensureTray() {
     tray = new Tray(img);
     tray.setToolTip('Game Launcher');
     refreshTrayMenu();
-    tray.on('click', showWindow);
+    tray.on('click', () => windowEvent('open'));
     return true;
   } catch (e) {
     console.error('Не удалось создать значок в трее:', e);
@@ -135,39 +185,57 @@ function ensureTray() {
   }
 }
 
-// --- Автозапуск с Windows ---
-const loginOpts = (hidden) => {
-  const o = autostart.loginItemOptions({
-    execPath: process.execPath, portableFile: process.env.PORTABLE_EXECUTABLE_FILE, hidden,
-    appPath: process.defaultApp ? path.resolve(process.argv[1] || '.') : undefined,
-  });
-  return { path: o.path, args: o.args, portable: o.portable };
-};
-function readAutostart() {
+// --- Автозапуск с Windows (логика решений — src/autostart.js) ---
+const INSTALLED_FILE = process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'Programs', 'Game Launcher', 'Game Launcher.exe') : null;
+const loginOpts = () => autostart.loginItemOptions({
+  execPath: process.execPath, portableFile: PORTABLE_FILE,
+  appPath: process.defaultApp ? path.resolve(process.argv[1] || '.') : undefined,
+});
+const loginItemsAt = (p) => (app.getLoginItemSettings({ path: p }).launchItems || []);
+
+function readAutostart({ consume = false } = {}) {
   const supported = process.platform === 'win32';
-  const plain = loginOpts(false);
+  const o = loginOpts();
   let loginSettings = null;
   if (supported) {
     // getLoginItemSettings не принимает name, а openAtLogin читает значение под AppUserModelId — наш пункт ищем в launchItems.
-    // Ключи (--hidden) Electron в args не отдаёт, поэтому «свёрнутым» берём из settings.json (autostartHidden).
-    try { loginSettings = autostart.interpretLoginSettings(app.getLoginItemSettings({ path: plain.path, args: plain.args }), { name: autostart.LOGIN_ITEM_NAME, path: plain.path, args: plain.args }); } catch { loginSettings = null; }
+    try { loginSettings = autostart.interpretLoginSettings(app.getLoginItemSettings({ path: o.path, args: o.args }), { name: autostart.LOGIN_ITEM_NAME, path: o.path, args: o.args }); } catch { loginSettings = null; }
   }
-  const settingsHidden = (readJson('settings.json', {}) || {}).autostartHidden === true; // raw, без расшифровки секретов
-  return autostart.computeAutostartState({ loginSettings, settingsHidden, supported, portable: plain.portable });
+  const retargeted = autostartRetargeted;
+  if (consume) autostartRetargeted = false; // тост «Автозапуск перенастроен» показываем один раз (читает только IPC)
+  return autostart.computeAutostartState({ loginSettings, supported, portable: !!PORTABLE_FILE, retargeted });
 }
-function writeAutostart({ enabled, hidden }) {
+function writeAutostart({ enabled }) {
   if (process.platform !== 'win32') throw new Error('Автозапуск доступен только в Windows');
-  const o = loginOpts(enabled && hidden);
-  if (!enabled) {
-    // Старые записи без name лежат под AppUserModelId. Electron удаляет значение Run по имени (= AUMID), path/args не учитывает,
-    // поэтому одного вызова достаточно. Наше значение GameLauncher удаляется вызовом ниже (openAtLogin:false с name).
-    if (!process.defaultApp) { try { app.setLoginItemSettings({ openAtLogin: false }); } catch { /* ignore */ } } // в dev-режиме AUMID общий для Electron — не трогаем
+  const o = loginOpts();
+  if (!enabled && !process.defaultApp) {
+    // Старые записи без name лежат под AppUserModelId: Electron удаляет значение Run по имени (= AUMID). Наше значение удаляется вызовом ниже.
+    try { app.setLoginItemSettings({ openAtLogin: false }); } catch { /* ignore */ }
   }
-  // Имя одно и то же — значение Run перезаписывается при смене варианта (plain/hidden), второй пункт не появляется.
-  // enabled:true заодно снимает отключение в Диспетчере задач (StartupApproved).
+  // Имя одно — значение Run перезаписывается. enabled:true заодно снимает отключение в Диспетчере задач (StartupApproved).
   app.setLoginItemSettings({ openAtLogin: enabled, path: o.path, args: o.args, name: autostart.LOGIN_ITEM_NAME });
-  try { writeJson('settings.json', { ...(readJson('settings.json', {}) || {}), autostartHidden: !!(enabled && hidden) }); } catch (e) { console.error(e); }
-  return readAutostart();
+  if (PORTABLE_FILE) { try { patchSettingsRaw({ autostart: { enabled, path: PORTABLE_FILE, version: app.getVersion() } }); } catch (e) { console.error(e); } }
+  autostartRetargeted = false;
+  return readAutostart({ consume: true });
+}
+// При старте portable-файла: миграция с 0.1.x и тихое перенацеливание автозапуска на этот файл (ADR 5.2). Ошибки только в журнал.
+function syncAutostart() {
+  if (process.platform !== 'win32' || !PORTABLE_FILE || process.defaultApp) return;
+  try {
+    const saved = autostart.sanitizeSaved((readJson('settings.json', {}) || {}).autostart);
+    const plan = autostart.planAutostart({
+      saved, portableFile: PORTABLE_FILE, installedFile: INSTALLED_FILE, version: app.getVersion(),
+      itemsAt: loginItemsAt, pathExists: (p) => fs.existsSync(p),
+    });
+    for (const op of plan.ops) {
+      try {
+        if (op.type === 'remove') app.setLoginItemSettings({ openAtLogin: false, name: op.name });
+        else if (op.type === 'write') app.setLoginItemSettings({ openAtLogin: true, path: op.path, args: [autostart.AUTOSTART_ARG], name: autostart.LOGIN_ITEM_NAME, enabled: op.enabled });
+      } catch (e) { console.error('Автозапуск:', e); }
+    }
+    if (JSON.stringify(plan.next) !== JSON.stringify(saved)) patchSettingsRaw({ autostart: plan.next });
+    autostartRetargeted = plan.retargeted;
+  } catch (e) { console.error('Автозапуск:', e); }
 }
 
 // Флаг пишем только после реального показа уведомления: если система его не показала, повторим при следующем закрытии.
@@ -181,39 +249,10 @@ function notifyTrayOnce() {
   } catch (e) { console.error('Уведомление о трее не показано:', e); }
 }
 
-// --- Автообновление (только установленная версия; логика и безопасность — в src/updater.js) ---
-// autoUpdate читаем и пишем как отдельный флаг settings.json, без расшифровки секретов.
-const readAutoUpdate = () => (readJson('settings.json', {}) || {}).autoUpdate !== false; // по умолчанию автопроверка включена
-const updaterOff = () => updaterLib.unsupportedInfo('error', app.getVersion());
-
-function createAppUpdater() {
-  try { updater = buildUpdater(); } catch (e) { console.error('Автообновление недоступно:', e); updater = null; }
-}
-function buildUpdater() {
-  return updaterLib.createUpdater({
-    isPackaged: app.isPackaged,
-    portableFile: process.env.PORTABLE_EXECUTABLE_FILE,
-    platform: process.platform,
-    currentVersion: app.getVersion(),
-    getAutoUpdater: () => {
-      const { autoUpdater } = require('electron-updater'); // грузим только когда обновление поддерживается
-      autoUpdater.logger = { info() {}, debug() {}, warn: (m) => console.warn(m), error: (m) => console.error(m) };
-      return autoUpdater;
-    },
-    getAutoUpdate: readAutoUpdate,
-    onStatus: (st) => {
-      if (win && !win.isDestroyed()) win.webContents.send('update-status', st);
-      if ((st.state === 'downloaded') !== trayShowsUpdate) refreshTrayMenu(); // меню трея пересобираем только при входе/выходе из downloaded
-    },
-    // quitting выставляет только before-quit (и при установке на выходе тоже); откат при сбое касается установки по кнопке «Перезапустить и обновить».
-    log: (...a) => console.error(...a),
-  });
-}
-
 function createWindow() {
+  const b = primaryBounds(); // окно сразу на основном мониторе: без прыжка с обычного размера на весь экран (Q5)
   win = new BrowserWindow({
-    width: 1280,
-    height: 820,
+    ...(b ? { x: b.x, y: b.y, width: b.width, height: b.height } : { width: 1280, height: 820 }),
     minWidth: 860,
     minHeight: 560,
     show: false,
@@ -225,23 +264,20 @@ function createWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
-      additionalArguments: [...(process.argv.includes('--bigpicture') ? ['--bigpicture'] : []), ...(startHidden ? ['--hidden-start'] : [])],
     },
   });
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
-  // --hidden: окно остаётся скрытым только если трей реально создан, иначе его нечем было бы открыть.
-  const trayOk = startHidden ? ensureTray() : true;
   win.once('ready-to-show', () => {
-    if (!startHidden || !trayOk) win.show();
-    scheduleGenreFetch(startHidden && trayOk ? GENRES_HIDDEN_DELAY_MS : GENRES_START_DELAY_MS);
-    if (updater) updater.start({ initialDelayMs: startHidden && trayOk ? updaterLib.HIDDEN_START_DELAY_MS : updaterLib.START_DELAY_MS }); // при --hidden через 60 с, чтобы не мешать сканированию
+    windowEvent('start');
+    scheduleGenreFetch(IS_AUTOSTART ? GENRES_AUTOSTART_DELAY_MS : GENRES_START_DELAY_MS); // при входе в Windows не мешаем стартовому сканированию
   });
+  win.on('focus', () => { if (!win.isDestroyed()) { win.flashFrame(false); windowEvent('focus'); } });
+  win.on('blur', () => windowEvent('blur'));
   win.on('show', () => {
     if (win.isDestroyed()) return;
     win.webContents.send('window-shown');
-    if (pendingFullScreen) { pendingFullScreen = false; win.setFullScreen(true); }
   });
-  win.on('session-end', () => { quitting = true; sessionEnding = true; }); // выключение Windows не блокируем сворачиванием в трей
+  win.on('session-end', () => { quitting = true; }); // выключение Windows не блокируем сворачиванием в трей
   win.on('close', (e) => {
     if (quitting) return;
     let active = false;
@@ -252,8 +288,11 @@ function createWindow() {
     notifyTrayOnce();
   });
   win.on('leave-full-screen', () => {
-    if (muteLeaveFs) return;
-    if (!win.isDestroyed()) win.webContents.send('leave-full-screen');
+    if (muteLeaveFs || win.isDestroyed()) return;
+    // Осознанный выход (меню «Обычный режим», F11, ✕) renderer делает через set-fullscreen(false): mode{bigPicture:false} к этому моменту уже применён.
+    // Если Big Picture ещё включён, fullscreen сняла система (выключение ТВ, смена дисплея): остаёмся в Big Picture и возвращаем весь экран.
+    if (policy.bigPicture) { windowEvent('leaveFullscreen', { minimized: win.isMinimized() }); return; }
+    win.webContents.send('leave-full-screen'); // выход не от renderer (например, системный): renderer выходит из Big Picture сам
   });
 }
 
@@ -320,11 +359,11 @@ async function runScan() {
 
 // ---- Жанры Steam: фоновая загрузка, кеш, события для renderer ----
 const GENRES_START_DELAY_MS = 10000;
-const GENRES_HIDDEN_DELAY_MS = 60000;
+const GENRES_AUTOSTART_DELAY_MS = 60000;
 const GENRES_SEND_CHUNK = 500;
-const readGenreFetch = () => (readJson('settings.json', {}) || {}).genreFetch !== false; // как autoUpdate: без расшифровки секретов
+const readGenreFetch = () => (readJson('settings.json', {}) || {}).genreFetch !== false; // без расшифровки секретов
 let genresCache = null;
-let genresStartAllowed = false; // true через 10 с (60 с при --hidden) после показа окна
+let genresStartAllowed = false; // true через 10 с (60 с при --autostart) после показа окна
 let genresStartTimer = null;
 let progressTimer = null;
 let progressLastSent = 0;
@@ -443,12 +482,14 @@ handle('epic-logout', async () => {
   await session.fromPartition('persist:epic').clearStorageData();
   const raw = readJson('settings.json', {});
   raw.epicAuth = null;
+  for (const k of LEGACY_SETTINGS_KEYS) delete raw[k];
   writeJson('settings.json', raw);
   return publicSettings(loadSettings());
 });
 
 // Opens Epic's login page; the redirect page returns JSON with authorizationCode.
 handle('epic-login', () => new Promise((resolve, reject) => {
+  windowEvent('externalAction', { kind: 'modal' });
   const w = new BrowserWindow({
     width: 520, height: 760, parent: win, modal: true, autoHideMenuBar: true, title: 'Вход в Epic Games',
     webPreferences: { partition: 'persist:epic', sandbox: true, contextIsolation: true, nodeIntegration: false },
@@ -481,42 +522,121 @@ handle('epic-login', () => new Promise((resolve, reject) => {
   w.loadURL(epic.LOGIN_URL);
 }));
 
+// ---- Запуск игр и внешние действия (ADR 4.2) ----
+const SPAWN_WAIT_MS = 10000;     // ждём 'spawn' или 'error'
+const RELEASE_ALIVE_MS = 30000;  // exe жил не меньше - выход освобождает ключ повтора сразу (меньше - загрузчик, см. 'exit')
+const DUPLICATE_MS = 60000;      // повторный запуск той же игры игнорируем
+const recentLaunch = new Map();  // key -> время успешного старта (только запуск игры; установка и прочее в повтор не блокируется)
+const runningExe = new Set();    // ключи игр, чей прямой exe ещё работает (освобождаются по 'exit' процесса)
+const inflightLaunch = new Set();
+const GAME_KINDS = ['launch', 'launchExe']; // установка (install) игрой не считается: ни «Недавних», ни блокировки повтора на 60 с
+
+// spawn без блокировки и без необработанных ошибок: 'error' вешаем до unref. Результат: { child } или { error }.
+function spawnChecked(file, args, opts, onTimeout) {
+  return new Promise((resolve) => {
+    let child;
+    let done = false;
+    let timedOut = false;
+    const finish = (r) => { if (!done) { done = true; clearTimeout(timer); resolve(r); } };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      if (typeof onTimeout === 'function') { try { onTimeout(); } catch { /* ignore */ } } // процесс мог стартовать поздно: повтор запуска не нужен
+      finish({ error: Object.assign(new Error('spawn timeout'), { code: 'ETIMEDOUT' }) });
+    }, SPAWN_WAIT_MS);
+    try { child = spawn(file, args, opts); } catch (e) { return finish({ error: e }); }
+    child.on('error', (e) => { if (done) console.error('Процесс игры:', e && e.code); finish({ error: e }); }); // ошибки после старта только в журнал
+    child.once('spawn', () => { if (timedOut) { try { child.unref(); } catch { /* ignore */ } } finish({ child }); }); // поздний spawn: уже ответили ошибкой, не держим процесс
+  });
+}
+
 handle('run', async (_e, req) => {
-  const action = actions.validateAction(actions.pickAction(library && library.games, req));
-  if (action.type === 'url') {
-    await shell.openExternal(action.url);
-  } else if (action.type === 'exe') {
-    spawn(action.path, [], { cwd: action.cwd, detached: true, stdio: 'ignore' }).unref();
-  } else if (action.type === 'folder') {
-    const err = await shell.openPath(action.path);
-    if (err) throw new Error(err);
+  const key = req && typeof req.key === 'string' ? req.key : '';
+  let action;
+  try { action = actions.validateAction(actions.pickAction(library && library.games, req), undefined, { galaxyClient: library && library.galaxyClient }); } catch (e) { return actions.describeActionError(e); }
+  const isGame = GAME_KINDS.includes(req.kind);
+  const guarded = isGame || req.kind === 'install'; // от двойного нажатия «пока идёт запрос» защищаем и установку
+  if (guarded) {
+    const t = recentLaunch.get(key);
+    if (inflightLaunch.has(key) || (isGame && t !== undefined && Date.now() - t < DUPLICATE_MS)) return { ok: true, duplicate: true };
+    inflightLaunch.add(key);
   }
-  return true;
+  const kind = isGame ? 'game' : req.kind; // 'game' | 'folder' | 'store'
+  try {
+    if (isGame) send('game-state', { key, state: 'launching' });
+    windowEvent('externalAction', { kind, key: isGame ? key : undefined }); // topmost снимаем до самого действия
+    const r = await performAction(action, key, isGame);
+    if (!r.ok) { windowEvent('externalCancel'); return r; }
+    if (isGame) { if (!r.exited) recentLaunch.set(key, Date.now()); send('game-state', { key, state: 'started' }); } // exited: процесс уже завершился, повтор не блокируем
+    return { ok: true };
+  } catch (e) {
+    console.error('Запуск:', e);
+    windowEvent('externalCancel');
+    return { ok: false, code: 'FAILED', message: 'Не удалось запустить игру.' };
+  } finally { inflightLaunch.delete(key); }
 });
+
+async function performAction(action, key, watchExit) {
+  if (action.type === 'url') {
+    if (actions.urlScheme(action.url)) { // steam://, goggalaxy://…: без обработчика Windows показала бы окно «Выберите приложение»
+      let handler = 'x';
+      try { handler = app.getApplicationNameForProtocol(action.url); } catch { /* не удалось узнать - пробуем открыть */ }
+      if (handler === '') return actions.noClient(action.url);
+    }
+    try { await shell.openExternal(action.url); } catch (e) { console.error('openExternal:', e && e.message); return { ok: false, code: 'OPEN_FAILED', message: 'Не удалось открыть клиент платформы.' }; }
+    return { ok: true };
+  }
+  if (action.type === 'exe' || action.type === 'client') { // client: GalaxyClient.exe передаёт команду клиенту и сам скоро завершается - его выход игрой не считаем
+    const r = await spawnChecked(action.type === 'client' ? action.exe : action.path, action.type === 'client' ? action.args : [], { cwd: action.cwd, detached: true, stdio: 'ignore', windowsHide: false, env: portableLib.cleanEnv() }, () => { if (key) recentLaunch.set(key, Date.now()); });
+    if (r.error) { console.error('spawn:', r.error && r.error.code, r.error && r.error.errno); return actions.describeLaunchError(r.error); }
+    const started = Date.now();
+    const result = { ok: true };
+    if (watchExit && action.type === 'exe') {
+      runningExe.add(key);
+      r.child.on('exit', (code, signal) => { // возврат в лаунчер: решает автомат (игра жила < 30 с - загрузчик, ничего не делаем)
+        const aliveMs = Date.now() - started;
+        runningExe.delete(key);
+        // Ключ освобождаем сразу, только если игра жила >= 30 с или упала при старте (код != 0 / сигнал). Быстрый выход с кодом 0 - обычный
+        // загрузчик, настоящая игра уже стартует: ключ освободит returned (раз живого exe нет) или истечение 60 с.
+        if (aliveMs >= RELEASE_ALIVE_MS || code !== 0 || signal) {
+          recentLaunch.delete(key);
+          result.exited = true; // exit пришёл раньше, чем run записал время старта: run его не запишет
+        }
+        send('game-state', { key, state: 'exited', code, signal: signal || null });
+        windowEvent('gameExit', { aliveMs });
+      });
+    }
+    r.child.unref();
+    return result;
+  }
+  if (action.type === 'folder') {
+    const err = await shell.openPath(action.path); // только проверенная папка; для .exe openPath запрещён (UAC)
+    return err ? { ok: false, code: 'OPEN_FAILED', message: 'Не удалось открыть папку.' } : { ok: true };
+  }
+  return { ok: false, code: 'INVALID', message: 'Неизвестный тип действия' };
+}
 
 handle('open-help', async (_e, key) => {
   const url = actions.helpUrl(key);
   if (!url) throw new Error('Неизвестная ссылка');
-  await shell.openExternal(url);
+  windowEvent('externalAction', { kind: 'help' });
+  try { await shell.openExternal(url); } catch (e) { windowEvent('externalCancel'); throw e; }
   return true;
 });
 
-handle('get-autostart', () => readAutostart());
+handle('get-autostart', () => readAutostart({ consume: true }));
 handle('set-autostart', (_e, req) => writeAutostart(autostart.validateRequest(req)));
-handle('get-update-state', () => (updater ? updater.getInfo() : updaterOff()));
-handle('check-for-updates', () => (updater ? updater.checkNow({ manual: true }) : updaterOff()));
-handle('install-update', () => { if (!updater) throw new Error(updaterLib.UNSUPPORTED_TEXT.error); return updater.install(); });
-handle('set-auto-update', (_e, req) => {
-  const { enabled } = updaterLib.validateAutoUpdateRequest(req);
-  writeJson('settings.json', { ...(readJson('settings.json', {}) || {}), autoUpdate: enabled }); // только этот ключ, секреты не перешифровываем
-  if (!updater) return updaterOff();
-  updater.setAutoUpdate(enabled);
-  return updater.getInfo();
+handle('get-app-info', () => ({ version: app.getVersion(), portable: !!PORTABLE_FILE }));
+handle('get-unblock-state', () => portableLib.getUnblockState(PORTABLE_FILE)); // путь только свой, renderer его не передаёт
+handle('unblock-self', () => portableLib.unblockSelf(PORTABLE_FILE));
+handle('open-releases', async () => {
+  windowEvent('externalAction', { kind: 'releases' });
+  try { await shell.openExternal(RELEASES_URL); } catch (e) { windowEvent('externalCancel'); throw e; }
+  return true;
 });
 handle('get-genres-state', () => genresState());
 handle('set-genre-fetch', (_e, req) => {
   const { enabled } = genresSteam.validateFetchRequest(req);
-  writeJson('settings.json', { ...(readJson('settings.json', {}) || {}), genreFetch: enabled }); // только этот ключ, секреты не перешифровываем
+  patchSettingsRaw({ genreFetch: enabled }); // только этот ключ, секреты не перешифровываем
   if (!enabled) {
     genresQueue.cancel(); // немедленная отмена запросов
     if (genresStartTimer) { clearTimeout(genresStartTimer); genresStartTimer = null; }
@@ -535,41 +655,47 @@ handle('clear-genre-cache', () => {
 });
 handle('quit-app', () => { quitting = true; app.quit(); return true; });
 
+handle('minimize-window', () => { windowEvent('minimize'); return true; });
 handle('is-window-visible', () => !!win && !win.isDestroyed() && win.isVisible());
 handle('set-fullscreen', (_e, on) => {
-  if (!win) return true;
-  if (on === true && !win.isVisible()) { pendingFullScreen = true; return true; } // скрытое окно в fullscreen не переводим — дождёмся 'show'
-  pendingFullScreen = false;
-  win.setFullScreen(on === true);
+  if (!win || win.isDestroyed()) return true;
+  windowEvent('mode', { bigPicture: on === true });
+  if (on === true) { if (win.isVisible()) goFullscreen(); } // скрытое окно в fullscreen не переводим: «Открыть» вернёт весь экран
+  else win.setFullScreen(false);
   return true;
 });
 
 app.on('second-instance', (_e, argv) => {
-  if (updater && updater.isInstalling()) return; // идёт установка обновления: окно не поднимаем
-  showWindow();
-  if (autostart.parseArgv(argv).bigpicture && win && !win.isDestroyed()) win.webContents.send('enter-big-picture');
+  if (win && !win.isDestroyed()) windowEvent('secondInstance', { autostart: autostart.parseArgv(argv).autostart }); // AC-28, AC-29
 });
-// Установка скачанного обновления при выходе делаем сами (autoInstallOnAppQuit выключен): перехэш и проверка подписи в updater.installOnQuit().
-// before-quit вызывается и самим quitAndInstall (через app.quit): тогда updater.isInstalling() = true и выход не задерживаем.
-let quitInstallTried = false; // попытка установки при выходе делается один раз за запуск
-app.on('before-quit', (event) => {
+app.on('before-quit', () => {
   quitting = true;
-  try { genresQueue.cancel(); } catch (e) { console.error('Очередь жанров:', e); } // при installOnQuit запросы к Steam не идут
+  try { genresQueue.cancel(); } catch (e) { console.error('Очередь жанров:', e); }
   try { if (genresCache) genresCache.flush(); } catch (e) { console.error('Кеш жанров:', e); }
   flushLibrarySave();
-  if (sessionEnding || quitInstallTried || !updater || !updater.canInstallOnQuit()) return;
-  quitInstallTried = true;
-  event.preventDefault(); // отложить выход до проверки файла (обычно доли секунды)
-  if (win && !win.isDestroyed()) win.hide(); // для пользователя выход происходит сразу
-  const deadline = new Promise((r) => setTimeout(() => r(false), 40000)); // общий дедлайн проверки (PowerShell — до 30 с)
-  Promise.race([updater.installOnQuit(), deadline])
-    .catch((e) => { console.error('Установка при выходе:', e); return false; })
-    .then((started) => {
-      if (!started) app.quit(); // без установки
-      else setTimeout(() => app.exit(0), 15000).unref(); // страховка: библиотека должна закрыть приложение сама
-    });
 });
+// Через 60 с после старта убираем папки распаковки прежних версий portable в %TEMP% (ADR 6.2); в фоне, ошибки в журнал.
+// В собранном Electron `fs` понимает asar (app.asar выглядит каталогом), поэтому уборка идёт через original-fs.
+function cleanupFs() { try { return require('original-fs'); } catch { return fs; } }
+function scheduleTmpCleanup() {
+  if (!PORTABLE_FILE) return;
+  const t = setTimeout(() => {
+    portableLib.cleanOldUnpackDirs({ tmpDir: os.tmpdir(), execPath: process.execPath, fsApi: cleanupFs(), log: (...a) => console.error(...a) }).catch((e) => console.error('Уборка %TEMP%:', e));
+  }, 60000);
+  if (t.unref) t.unref();
+}
+
+// Сон, блокировка экрана, смена мониторов/разрешения/масштаба: вернуть весь экран основного монитора (AC-24, AC-39).
+function watchSystemEvents() {
+  try {
+    powerMonitor.on('resume', () => windowEvent('resume'));
+    powerMonitor.on('unlock-screen', () => windowEvent('unlockScreen'));
+    let t = null;
+    const changed = () => { clearTimeout(t); t = setTimeout(() => windowEvent('displayChange'), 500); }; // события приходят пачкой
+    for (const ev of ['display-added', 'display-removed', 'display-metrics-changed']) screen.on(ev, changed);
+  } catch (e) { console.error('Системные события окна:', e); }
+}
 if (gotLock) {
-  app.whenReady().then(() => { cleanStaleTmp(dataDir()); library = readJson('library-cache.json', null); genresCache = new GenreCache(file('genres-cache.json')).load(); createAppUpdater(); createWindow(); });
+  app.whenReady().then(() => { cleanStaleTmp(dataDir()); try { require('./src/scanners/gog').preloadWasm(); } catch (e) { console.error('sql-wasm:', e && e.message); } library = readJson('library-cache.json', null); syncAutostart(); genresCache = new GenreCache(file('genres-cache.json')).load(); createWindow(); watchSystemEvents(); scheduleTmpCleanup(); });
   app.on('window-all-closed', () => app.quit());
 }

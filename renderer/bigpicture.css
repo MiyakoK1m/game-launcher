@@ -93,6 +93,7 @@ body.bp-on > aside, body.bp-on > main { display: none; }
   z-index: 15 !important;
 }
 .bp-detail ~ .bp-hints, #bp .bp-hints { pointer-events: none; }
+.bp-notice { margin-right: auto; align-self: center; max-width: 55%; color: #f0c674; font-size: 16px; }
 .bp-hint { display: flex; align-items: center; gap: 8px; }
 #bp kbd {
   display: inline-flex;
@@ -142,6 +143,19 @@ body.bp-on > aside, body.bp-on > main { display: none; }
 .bp-btn.primary { background: rgba(79, 140, 255, .22); color: #a8c6ff; font-weight: 700; }
 .bp-btn.focused { background: #fff; color: #0b0d12; transform: scale(1.04); box-shadow: 0 10px 30px rgba(0, 0, 0, .5); }
 .bp-btn.play.focused { background: #3ccf7a; color: #06210f; }
+
+/* Запуск игры: индикатор и сообщение об ошибке */
+.bp-launch { position: absolute !important; inset: 0; z-index: 30 !important; background: rgba(3, 4, 7, .82); display: flex; align-items: center; justify-content: center; }
+.bp-launch-card { width: min(720px, 86vw); background: #141821; border: 1px solid #2a3140; border-radius: 18px; padding: 34px 38px; text-align: center; }
+.bp-launch-card h2 { margin: 0 0 10px; font-size: 30px; }
+.bp-launch-game { margin: 0; font-size: 24px; color: #e8eaf0; overflow-wrap: anywhere; }
+.bp-launch-msg { margin: 6px 0 0; font-size: 22px; line-height: 1.35; color: #f2b8bf; overflow-wrap: anywhere; }
+.bp-launch-hint { margin: 22px 0 0; font-size: 19px; color: #c9cfdb; }
+.bp-launch-spin { width: 44px; height: 44px; margin: 0 auto 18px; border: 5px solid #2a3140; border-top-color: #7ef0ad; border-radius: 50%; animation: bp-spin 1s linear infinite; }
+.bp-launch.error .bp-launch-spin { display: none; }
+.bp-launch.error .bp-launch-card { border-color: #6b2b35; }
+@keyframes bp-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .bp-launch-spin { animation: none; border-top-color: #2a3140; border-left-color: #7ef0ad; } }
 
 /* Menu */
 .bp-menu { position: absolute !important; inset: 0; z-index: 20 !important; background: rgba(3, 4, 7, .78); display: flex; align-items: center; justify-content: center; }

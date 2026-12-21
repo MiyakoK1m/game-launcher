@@ -24,25 +24,30 @@ def lib_default():
 
 MOCK = r"""
 window.__pad={buttons:Array.from({length:17},()=>({pressed:false,value:0})),axes:[0,0,0,0],id:'Xbox Controller',mapping:'standard',connected:true};
-navigator.getGamepads=()=>[window.__pad];
+navigator.getGamepads=()=>window.__nopad?[]:[window.__pad];
 window.__focus=true; document.hasFocus=()=>window.__focus;
-window.__fs=[]; window.__ran=[]; window.__start=false; window.__helps=[]; window.__leaveFs=null; window.__auto={enabled:false,hidden:false,supported:true,portable:false}; window.__autoCalls=[]; window.__hiddenStart=false; window.__shownCb=null; window.__visible=true; window.__updCalls=[]; window.__updCb=null; window.__upd={state:'idle',version:null,supported:true,currentVersion:'0.1.0',autoUpdate:true};
+window.__fs=[]; window.__ran=[]; window.__helps=[]; window.__leaveFs=null; window.__auto={enabled:false,supported:true,portable:false,blockedBySystem:false,retargeted:false}; window.__autoCalls=[];
+window.__rel=0; window.__min=0; window.__quit=0; window.__gsCb=null; window.__runRes=null; window.__runDelay=0;
 const games = __GAMES__;
 window.api = { getState: async()=>({library:{games,notes:[],scannedAt:Date.now()},settings:{steamApiKeySet:false,steamId:'',epicUser:null}}),
  scan: async()=>{window.__scans=(window.__scans||0)+1; return {games,notes:[],scannedAt:Date.now()}}, saveSettings:async s=>s, epicLogin:async()=>({}), epicLogout:async()=>({}),
- run: async(a)=>{window.__ran.push(a);return true}, openHelp: async(k)=>{window.__helps.push(k);return true}, onLeaveFullScreen:(cb)=>{window.__leaveFs=cb}, setFullScreen: async(v)=>{window.__fs.push(v);return true}, startInBigPicture:()=>window.__start, startHidden:()=>window.__hiddenStart, onWindowShown:(cb)=>{window.__shownCb=cb}, isWindowVisible: async()=>window.__visible,
- getAutostart: async()=>({...window.__auto}), setAutostart: async r=>{window.__autoCalls.push(r); window.__auto={...window.__auto,enabled:r.enabled,hidden:r.hidden}; return {...window.__auto}}, onProgress:()=>{},
- getUpdateState: async()=>({...window.__upd}), checkForUpdates: async()=>({...window.__upd}), installUpdate: async()=>{window.__updCalls.push('install');return true}, setAutoUpdate: async r=>({...window.__upd,autoUpdate:r.enabled}), onUpdateStatus: cb=>{window.__updCb=cb} };
+ run: async(a)=>{window.__ran.push(a); if(window.__runDelay) await new Promise(f=>setTimeout(f,window.__runDelay)); if(window.__runThrow) throw new Error("Error invoking remote method 'run': Error: плохой запрос"); const r=window.__runRes||{ok:true}; if(window.__autoAway!==false && window.__gsCb && r.ok!==false) setTimeout(()=>window.__gsCb({key:a.key,state:'away'}),0); return r}, openHelp: async(k)=>{window.__helps.push(k);return true}, onLeaveFullScreen:(cb)=>{window.__leaveFs=cb}, setFullScreen: async(v)=>{window.__fs.push(v);return true},
+ getAutostart: async()=>({...window.__auto}), setAutostart: async r=>{window.__autoCalls.push(r); window.__auto={...window.__auto,enabled:r.enabled}; return {...window.__auto}}, onProgress:()=>{},
+ getAppInfo: async()=>({version:'0.2.0',portable:true}), openReleases: async()=>{window.__rel++; return true}, minimizeWindow: async()=>{window.__min++; return true}, quitApp: async()=>{window.__quit++; return true},
+ onGameState: cb=>{window.__gsCb=cb}, getUnblockState: async()=>({supported:false,marked:false,zoneId:null}), unblockSelf: async()=>({ok:true}) };
 """
 
 results = []  # (id, name, status, detail)
 bugs = []
 
-async def new_page(browser, games, errs, pre='', vp=(1280, 800)):
+async def new_page(browser, games, errs, pre='', vp=(1280, 800), start_bp=False):
+    """Приложение всегда стартует в Big Picture. По умолчанию тесты начинают с обычного режима (bpExit + сброс журнала
+    setFullScreen); start_bp=True оставляет состояние сразу после запуска."""
     pg = await browser.new_page(viewport={'width': vp[0], 'height': vp[1]})
     pg.on('pageerror', lambda e: errs.append(str(e)))
     await pg.add_init_script(MOCK.replace('__GAMES__', json.dumps(games)) + pre)
     await pg.goto(URL); await pg.wait_for_timeout(500)
+    if not start_bp: await pg.evaluate('bpExit(); window.__fs=[]')
     return pg
 
 async def pad(pg, i, hold=60):
@@ -189,11 +194,15 @@ async def t_tabs(b, errs):
     await ev(pg, "bp.focus=3"); await pad(pg, RB); check(await focus(pg) == 0, 'при смене раздела фокус сброшен')
     await pg.close()
 
+MENU_ITEMS = ['Обновить библиотеку', 'Обычный режим', 'Запуск с Windows: выкл', 'Страница релизов', 'Свернуть лаунчер', 'Закрыть лаунчер']
+menu_items = lambda pg: ev(pg, "[...document.querySelectorAll('.bp-menu-list .bp-btn')].map(b=>b.textContent)")
+
 async def t_menu(b, errs):
     pg = await new_page(b, lib_default(), errs); await pad(pg, START)
     await pad(pg, START); check(await screen(pg) == 'menu', 'Start → меню')
-    items = await ev(pg, "[...document.querySelectorAll('.bp-menu-list .bp-btn')].map(b=>b.textContent)")
-    check(items == ['Обновить библиотеку', 'Обычный режим', 'Big Picture при запуске: выкл', 'Запуск с Windows: выкл', 'Закрыть лаунчер'], f'{items}')
+    items = await menu_items(pg)
+    check(items == MENU_ITEMS, f'{items}')
+    check(not any(('Big Picture при запуске' in i or 'Обновить до' in i) for i in items), 'старых пунктов быть не должно')
     await pad(pg, START); check(await screen(pg) == 'library', 'Start закрывает меню')
     await key(pg, 'm'); check(await screen(pg) == 'menu', 'M')
     await pad(pg, B); check(await screen(pg) == 'library' and await active(pg), 'B закрывает меню')
@@ -201,77 +210,127 @@ async def t_menu(b, errs):
     await key(pg, 'm'); await pad(pg, A); await pg.wait_for_timeout(200)
     check(await ev(pg, "window.__scans") == n0 + 1 and await screen(pg) == 'library', 'Обновить библиотеку')
     check('Найдено' in await ev(pg, "document.getElementById('toast').textContent"), 'тост результата сканирования')
-    await key(pg, 'm'); await pad(pg, DOWN); await pad(pg, DOWN); await pad(pg, A)
-    check(await ev(pg, "localStorage.getItem('bpOnStart')") == '1', 'toggle вкл')
-    check('вкл' in await ev(pg, "document.querySelectorAll('.bp-menu-list .bp-btn')[2].textContent"), 'надпись вкл')
-    await pad(pg, A); check(await ev(pg, "localStorage.getItem('bpOnStart')") == '0', 'toggle выкл')
+    # Запуск с Windows: только enabled
+    await key(pg, 'm'); await pad(pg, DOWN); await pad(pg, DOWN); await pad(pg, A); await pg.wait_for_timeout(150)
+    check(await ev(pg, "window.__autoCalls.at(-1)") == {'enabled': True}, 'Запуск с Windows: вкл')
+    check('Запуск с Windows: вкл' == await ev(pg, "document.querySelectorAll('.bp-menu-list .bp-btn')[2].textContent"), 'надпись автозапуска вкл')
+    await pad(pg, A); await pg.wait_for_timeout(150)
+    check(await ev(pg, "window.__autoCalls.at(-1)") == {'enabled': False}, 'Запуск с Windows: выкл')
+    check(await screen(pg) == 'menu', 'переключение автозапуска не закрывает меню')
+    # Страница релизов: меню закрывается, вызывается openReleases
     await pad(pg, DOWN); await pad(pg, A); await pg.wait_for_timeout(100)
-    check(await ev(pg, "window.__autoCalls.at(-1)") == {'enabled': True, 'hidden': False}, 'Запуск с Windows: вкл')
-    check('Запуск с Windows: вкл' == await ev(pg, "document.querySelectorAll('.bp-menu-list .bp-btn')[3].textContent"), 'надпись автозапуска вкл')
-    await pad(pg, A); await pg.wait_for_timeout(100)
-    check(await ev(pg, "window.__autoCalls.at(-1)") == {'enabled': False, 'hidden': False}, 'Запуск с Windows: выкл')
-    await pad(pg, UP)
-    await pad(pg, UP); await pad(pg, A)  # Обычный режим
+    check(await ev(pg, "window.__rel") == 1 and await screen(pg) == 'library', 'Страница релизов')
+    # Свернуть лаунчер
+    await key(pg, 'm'); await pad(pg, UP); await pad(pg, UP); await pad(pg, UP)  # цикл: с 0 вверх на «Закрыть», затем «Свернуть»
+    await ev(pg, "bp.menuFocus=4; bpMenuRender()"); await pad(pg, A); await pg.wait_for_timeout(100)
+    check(await ev(pg, "window.__min") == 1 and await screen(pg) == 'library', 'Свернуть лаунчер → minimizeWindow')
+    # Закрыть лаунчер
+    await key(pg, 'm'); await ev(pg, "bp.menuFocus=5; bpMenuRender()"); await pad(pg, A); await pg.wait_for_timeout(100)
+    check(await ev(pg, "window.__quit") == 1, 'Закрыть лаунчер → quitApp')
+    await pg.close()
+    # Обычный режим
+    pg = await new_page(b, lib_default(), errs); await pad(pg, START); await key(pg, 'm'); await pad(pg, DOWN); await pad(pg, A)
     check(not await active(pg) and (await fsl(pg))[-1] is False, 'Обычный режим')
     await pg.close()
-    # bpOnStart при запуске
-    pg = await new_page(b, lib_default(), errs, "localStorage.setItem('bpOnStart','1');")
-    await pg.reload(); await pg.wait_for_timeout(500)
-    check(await active(pg), 'bpOnStart=1 не включил режим при старте'); await pg.close()
-    pg = await new_page(b, lib_default(), errs, "window.__start=true;"); await pg.wait_for_timeout(300)
-    check(await active(pg), '--bigpicture не включил режим'); await pg.close()
-    # автозапуск свёрнутым: окно скрыто — Big Picture не открываем, пока его не покажут
-    pre = "localStorage.setItem('bpOnStart','1'); window.__hiddenStart=true; window.__visible=false;"
-    pg = await new_page(b, lib_default(), errs, pre); await pg.wait_for_timeout(300)
-    check(not await active(pg), 'при скрытом окне Big Picture не должен открываться')
-    check((await fsl(pg)) == [], 'setFullScreen не должен вызываться для скрытого окна')
-    await ev(pg, "window.__shownCb()"); await pg.wait_for_timeout(200)  # событие window-shown от main
-    check(await active(pg), 'после показа окна Big Picture должен открыться'); await pg.close()
-    # окно уже было показано до загрузки renderer (гонка): isWindowVisible() == true
-    pre = "localStorage.setItem('bpOnStart','1'); window.__hiddenStart=true; window.__visible=true;"
-    pg = await new_page(b, lib_default(), errs, pre); await pg.wait_for_timeout(300)
-    check(await active(pg), 'окно уже видно — Big Picture должен открыться'); await pg.close()
 
-async def t_menu_update(b, errs):
-    pg = await new_page(b, lib_default(), errs); await pad(pg, START)
-    await pad(pg, START); check(await screen(pg) == 'menu', 'меню')
-    items = await ev(pg, "[...document.querySelectorAll('.bp-menu-list .bp-btn')].map(b=>b.textContent)")
-    check(not any('Обновить до' in i for i in items), f'пункта обновления быть не должно: {items}')
-    # обновление загрузилось, пока меню открыто: пункт появляется без перезахода
-    await ev(pg, "window.__updCb({state:'downloaded',version:'0.2.0',percent:100})"); await pg.wait_for_timeout(100)
-    items = await ev(pg, "[...document.querySelectorAll('.bp-menu-list .bp-btn')].map(b=>b.textContent)")
-    check(items[0] == 'Обновить до 0.2.0' and items[-1] == 'Закрыть лаунчер', f'{items}')
+async def t_menu_autostart_blocked(b, errs):  # AC-67 в меню BP
+    pg = await new_page(b, lib_default(), errs, "window.__auto.blockedBySystem=true;", start_bp=True)
+    await key(pg, 'm')
+    check((await menu_items(pg))[2] == 'Запуск с Windows: отключён Windows', f'{await menu_items(pg)}')
+    await ev(pg, "window.api.setAutostart=async r=>{window.__autoCalls.push(r); return {...window.__auto,enabled:false,blockedBySystem:true}}")
+    await ev(pg, "bp.menuFocus=2; bpMenuRender()"); await pad(pg, A); await pg.wait_for_timeout(150)
+    t = await ev(pg, "document.getElementById('toast').textContent")
+    check('Windows отключила автозапуск' in t and 'Диспетчере задач' in t, f'тост: {t!r}')
     await pg.close()
-    pg = await new_page(b, lib_default(), errs); await pad(pg, START); await pad(pg, START)
-    await ev(pg, "window.__updCb({state:'downloaded',version:'0.2.0',percent:100})"); await pg.wait_for_timeout(100)
-    await ev(pg, "bp.menuFocus=0; bpMenuRender()")
-    check(await ev(pg, "document.querySelector('.bp-menu-list .focused').textContent") == 'Обновить до 0.2.0', 'фокус на пункте обновления')
-    await pad(pg, A); await pg.wait_for_timeout(100)
-    check(await ev(pg, "window.__updCalls") == ['install'], 'installUpdate должен вызываться по A')
-    await pg.close()
-    # пункт появился, пока фокус стоял на «Обычный режим»: фокус остаётся на нём (по метке), а не сползает на новый первый пункт
-    pg = await new_page(b, lib_default(), errs); await pad(pg, START); await pad(pg, START)
-    await pad(pg, DOWN)
-    foc = lambda: ev(pg, "document.querySelector('.bp-menu-list .focused').textContent")
-    before = await foc()
-    await ev(pg, "window.__updCb({state:'downloaded',version:'0.2.0',percent:100})"); await pg.wait_for_timeout(100)
-    check(await foc() == before, f'фокус должен остаться на «{before}», а не {await foc()}')
-    await ev(pg, "window.__updCb({state:'checking'})"); await pg.wait_for_timeout(100)
-    check(await foc() == before, 'фокус сохраняется и при исчезновении пункта')
+    # тост про перенацеливание виден в Big Picture
+    pg = await new_page(b, lib_default(), errs, "window.__auto.retargeted=true;", start_bp=True)
+    check(await ev(pg, "document.getElementById('toast').textContent") == 'Автозапуск перенастроен на этот файл', 'тост retargeted в BP')
     await pg.close()
 
-async def t_exit(b, errs):
+async def t_start_in_bp(b, errs):  # AC-3, AC-5, AC-21
+    for pre in ('', "localStorage.setItem('bpOnStart','0');", "localStorage.setItem('bpOnStart','1');"):
+        pg = await new_page(b, lib_default(), errs, pre, start_bp=True)
+        check(await active(pg) and await screen(pg) == 'library', f'старт: сразу Big Picture ({pre!r})')
+        check(await ev(pg, "document.body.classList.contains('bp-on') && !document.getElementById('bp').classList.contains('hidden')"), 'bp виден')
+        await pg.close()
+    # сразу видна сетка из кэша
+    pg = await new_page(b, lib_default(), errs, start_bp=True)
+    check(await ev(pg, "document.querySelectorAll('#bpGrid .bp-card').length") > 0, 'сетка из кэша видна сразу')
+    # старый localStorage не влияет на выход: после «Обычный режим» и перезагрузки снова BP
+    await ev(pg, "bpExit()"); await pg.reload(); await pg.wait_for_timeout(500)
+    check(await active(pg), 'после перезагрузки снова Big Picture')
+    await pg.close()
+    # до прихода библиотеки не показываем «пусто»
+    pg = await new_page(b, lib_default(), errs, "const o=window.api.getState; window.api.getState=()=>new Promise(r=>{window.__release=()=>o().then(r)});", start_bp=True)
+    t = await ev(pg, "document.getElementById('bpGrid').textContent")
+    check('пока пусто' not in t and 'Загрузка' in t, f'до загрузки библиотеки: {t!r}')
+    await ev(pg, "window.__release()"); await pg.wait_for_timeout(200)
+    check(await ev(pg, "document.querySelectorAll('#bpGrid .bp-card').length") == 3, 'после загрузки сетка (установленные во вкладке «Недавние»)')
+    await pg.close()
+
+async def t_focus_recent(b, errs):  # AC-8: выделена последняя играная карточка вкладки «Недавние»
+    games = lib_default(); games[2]['lastPlayed'] = 2000; games[0]['lastPlayed'] = 1000
+    pg = await new_page(b, games, errs, start_bp=True)
+    check(await tabname(pg) == 'Недавние' and await focus(pg) == 0, 'старт: вкладка «Недавние», фокус 0')
+    check(await ev(pg, "bp.list[0].title") == 'Fortnite', 'первой идёт последняя играная')
+    check('focused' in await ev(pg, "document.querySelector('#bpGrid .bp-card').className"), 'карточка выделена')
+    await pg.close()
+
+async def t_pad_notice(b, errs):  # AC-7, AC-9, AC-35, AC-37
+    notice = lambda pg: ev(pg, "(document.querySelector('.bp-notice')||{}).textContent||''")
+    # геймпад не «разбужен»
+    pg = await new_page(b, lib_default(), errs, "window.__nopad=true;", start_bp=True)
+    check(await notice(pg) == 'Нажмите любую кнопку геймпада', f'подсказка: {await notice(pg)!r}')
+    check(await ev(pg, "document.getElementById('bpPad').textContent") == '', 'значка геймпада нет')
+    hints = await ev(pg, "document.getElementById('bpHints').textContent")
+    check('Enter' in hints and 'Esc' not in hints.split('Меню')[0] and 'F11' in hints and 'Start' not in hints, f'подсказки клавиатуры без геймпада: {hints!r}')
+    # первое нажатие: геймпад виден
+    await ev(pg, "window.__nopad=false; window.dispatchEvent(Object.assign(new Event('gamepadconnected'),{gamepad:window.__pad}))"); await pg.wait_for_timeout(120)
+    check(await notice(pg) == '', 'подсказка исчезла')
+    check(await ev(pg, "document.getElementById('bpPad').textContent") == '🎮', 'значок геймпада')
+    hints = await ev(pg, "document.getElementById('bpHints').textContent")
+    check('Start' in hints and 'Enter' not in hints, f'подсказки геймпада после подключения: {hints!r}')
+    # отключили: подсказки клавиатуры, значка нет, подсказка «нажмите» не возвращается
+    await ev(pg, "window.__nopad=true; window.dispatchEvent(new Event('gamepaddisconnected'))"); await pg.wait_for_timeout(100)
+    check(await ev(pg, "document.getElementById('bpPad').textContent") == '' and await notice(pg) == '', 'после отключения')
+    check('Enter' in await ev(pg, "document.getElementById('bpHints').textContent"), 'после отключения - подсказки клавиатуры')
+    await pg.close()
+    # нажали клавишу/мышь: подсказка про геймпад скрывается
+    pg = await new_page(b, lib_default(), errs, "window.__nopad=true;", start_bp=True)
+    await key(pg, 'ArrowRight')
+    check(await notice(pg) == '' and await focus(pg) == 1, 'клавиатура работает, подсказка скрыта')
+    await pg.close()
+    # нестандартная раскладка
+    pg = await new_page(b, lib_default(), errs, "window.__pad.mapping='';", start_bp=True)
+    n = await notice(pg)
+    check(n == 'Геймпад не поддерживается: подключите Xbox-совместимый (XInput) или включите Steam Input', f'нестандартный: {n!r}')
+    await pad(pg, RIGHT); check(await focus(pg) == 0, 'нестандартный геймпад не управляет')
+    await key(pg, 'ArrowRight'); check(await focus(pg) == 1 and await notice(pg) == n, 'клавиатура работает, сообщение остаётся')
+    await pg.close()
+    # стандартный геймпад: сообщений нет, без ошибок
+    pg = await new_page(b, lib_default(), errs, start_bp=True)
+    check(await notice(pg) == '', 'при стандартном геймпаде сообщений нет'); await pg.close()
+    # поиск: подсказка клавиатуры без геймпада (AC-35)
+    pg = await new_page(b, lib_default(), errs, "window.__nopad=true;", start_bp=True)
+    await key(pg, '/'); check(await screen(pg) == 'search', '/ открывает поиск')
+    check('Клавиатура' in await ev(pg, "document.getElementById('bpHints').textContent"), 'подсказка клавиатуры в поиске')
+    await pg.close()
+
+async def t_exit(b, errs):  # AC-20, AC-22: с главного экрана B/Esc/Back не выходят; выход - меню, F11, ✕
     pg = await new_page(b, lib_default(), errs); await pad(pg, START)
-    await pad(pg, BACK); check(not await active(pg) and (await fsl(pg)) == [True, False], 'Back')
+    for name, act in (('Back', lambda: pad(pg, BACK)), ('B', lambda: pad(pg, B)), ('Esc', lambda: key(pg, 'Escape')), ('Backspace', lambda: key(pg, 'Backspace'))):
+        await act(); check(await active(pg) and await screen(pg) == 'library', f'{name} на главном экране не должен выходить')
+    check(await fsl(pg) == [True], f'setFullScreen: {await fsl(pg)}')
+    await key(pg, 'F11'); check(not await active(pg) and (await fsl(pg)) == [True, False], 'F11 выход')
     check(await ev(pg, "document.getElementById('bp').classList.contains('hidden')"), 'bp скрыт')
-    await key(pg, 'F11'); check(await active(pg), 'F11 вход'); await key(pg, 'F11'); check(not await active(pg), 'F11 выход')
-    await key(pg, 'F11'); await pad(pg, B); check(not await active(pg), 'B на главном')
-    await pad(pg, START); await pad(pg, BACK)
-    await pad(pg, START); await ev(pg, "bp.tab=1;bpRender()"); await pad(pg, A); await pad(pg, BACK); check(not await active(pg), 'Back из detail')
-    await pad(pg, START); check(await screen(pg) == 'library', 'повторный вход чистый')
-    await key(pg, 'Escape'); check(not await active(pg), 'Esc на главном')
-    await key(pg, 'F11'); await key(pg, 'm'); await key(pg, 'F11'); check(not await active(pg), 'F11 из меню')
+    await key(pg, 'F11'); check(await active(pg), 'F11 вход')
+    await ev(pg, "bp.tab=1;bpRender()"); await pad(pg, A); check(await screen(pg) == 'detail', 'detail')
+    await pad(pg, BACK); check(await active(pg) and await screen(pg) == 'detail', 'Back на экране игры не выходит')
+    await pad(pg, B); check(await active(pg) and await screen(pg) == 'library', 'B с экрана игры - назад в библиотеку')
+    await key(pg, 'm'); await key(pg, 'F11'); check(not await active(pg), 'F11 из меню')
     await key(pg, 'F11'); await pad(pg, HOME); check(await screen(pg) == 'menu', 'Guide в режиме = меню')
+    await pad(pg, B); await pg.click('#bpExitBtn'); check(not await active(pg), 'кнопка ✕ мышью')
+    await pad(pg, START); check(await active(pg) and await screen(pg) == 'library', 'повторный вход чистый')
     await pg.close()
 
 async def t_focus(b, errs):
@@ -295,7 +354,7 @@ async def t_edge(b, errs):
     for k in (RIGHT, DOWN, UP, LEFT, A, X, RT, LT, RB, LB, RB): await pad(pg, k)
     check(await screen(pg) == 'library' and await active(pg), 'пустая: состояние')
     await pad(pg, START); await pad(pg, A); await pg.wait_for_timeout(200)
-    await pad(pg, B); check(not await active(pg), 'пустая: выход')
+    await pad(pg, B); check(await active(pg), 'пустая: B не выходит'); await ev(pg, 'bpExit()')
     await pg.close()
     # длинные названия, кириллица, спецсимволы, нет обложки, битая обложка
     long = 'Очень длинное название игры ' * 8
@@ -347,12 +406,117 @@ async def t_caps(b, errs):
     await key(pg, 'Shift+M'); check(await screen(pg) == 'menu', 'M с Caps/Shift')
     await pg.close()
 
-async def t_toast(b, errs):
-    pg = await new_page(b, lib_default(), errs); await pad(pg, START); await ev(pg, "bp.tab=1; bpRender()")
-    await pad(pg, X); await pg.wait_for_timeout(200)
-    vis = await ev(pg, """(()=>{const t=document.getElementById('toast');if(t.classList.contains('hidden'))return 'hidden';
-      const r=t.getBoundingClientRect();const el=document.elementFromPoint(r.left+r.width/2,r.top+r.height/2);return t.contains(el)?'top':'covered by '+(el&&(el.id||el.className))})()""")
-    check(vis == 'top', f'тост «Запускаю…» не виден поверх Big Picture: {vis}')
+NOAWAY = 'window.__autoAway=false;'  # заглушка по умолчанию шлёт away сразу после run (игра «появилась»)
+ov_visible = lambda pg: ev(pg, "!document.getElementById('bpLaunch').classList.contains('hidden')")
+ov_text = lambda pg: ev(pg, "document.getElementById('bpLaunch').innerText")
+
+async def t_toast(b, errs):  # AC-10: индикатор «Запускается…» виден поверх Big Picture
+    pg = await new_page(b, lib_default(), errs, NOAWAY); await pad(pg, START); await ev(pg, "bp.tab=1; bpRender()")
+    await pad(pg, X); await pg.wait_for_timeout(100)
+    vis = await ev(pg, """(()=>{const t=document.getElementById('bpLaunch');if(t.classList.contains('hidden'))return 'hidden';
+      const r=t.querySelector('.bp-launch-card').getBoundingClientRect();const el=document.elementFromPoint(r.left+r.width/2,r.top+r.height/2);return t.contains(el)?'top':'covered by '+(el&&(el.id||el.className))})()""")
+    check(vis == 'top', f'оверлей «Запускается…» не виден поверх Big Picture: {vis}')
+    t = await ov_text(pg); check('Запускается' in t and 'Dota 2' in t, f'текст оверлея: {t!r}')
+    await pg.close()
+
+async def t_launch_overlay(b, errs):  # AC-10, AC-11, AC-18, AC-19
+    pg = await new_page(b, lib_default(), errs, NOAWAY + "window.__runDelay=700;"); await pad(pg, START); await ev(pg, "bp.tab=1; bpRender()")
+    t0 = await ev(pg, "performance.now()")
+    await pad(pg, X, 40)
+    check(await ov_visible(pg), 'оверлей не показан до ответа main')
+    # повторное A/X до ответа не шлёт второй run
+    await pad(pg, X); await pad(pg, A); await key(pg, 'Enter'); await key(pg, ' ')
+    check(await ev(pg, "window.__ran.length") == 1, f'повторный run до ответа: {await ev(pg, "window.__ran")}')
+    await pg.wait_for_timeout(800)
+    check(await ov_visible(pg), 'после ok оверлей остаётся до away')
+    check('Игра не появилась' not in await ov_text(pg), 'подсказка про сворачивание раньше срока')
+    # пока оверлей виден, ввод библиотеки заблокирован
+    await pad(pg, RIGHT); await pad(pg, RB)
+    check(await focus(pg) == 0 and await tabname(pg) == 'Установленные', 'ввод библиотеки при оверлее')
+    await pad(pg, A)
+    check(await ev(pg, "window.__min") == 0 and await ov_visible(pg), 'A до 15 с не сворачивает')
+    # away: оверлей скрыт
+    await ev(pg, "window.__gsCb({key:'steam:1',state:'away'})"); await pg.wait_for_timeout(80)
+    check(not await ov_visible(pg), 'away не скрыл оверлей')
+    # returned: игра первая в «Недавних», фокус на ней, зажатая кнопка не нажатие
+    await ev(pg, "window.__pad.buttons[5].pressed=true"); await pg.wait_for_timeout(60)  # RB зажат
+    await ev(pg, "window.__gsCb({key:'epic:3',state:'returned'})"); await pg.wait_for_timeout(120)
+    check(await tabname(pg) == 'Недавние' and await ev(pg, "bp.list[0].title") == 'Fortnite' and await focus(pg) == 0, 'returned: Недавние, игра первая, фокус')
+    await ev(pg, "window.__pad.buttons[5].pressed=false"); await pg.wait_for_timeout(100)
+    check(await tabname(pg) == 'Недавние', 'зажатая при возврате RB не должна переключать вкладку')
+    await pad(pg, RB); check(await tabname(pg) == 'Установленные', 'после отпускания кнопки работают')
+    await pg.close()
+
+async def t_launch_hint(b, errs):  # через 15 с без away - подсказка и A сворачивает
+    pg = await new_page(b, lib_default(), errs, NOAWAY); await pad(pg, START); await ev(pg, "bp.tab=1; bpRender()")
+    await pad(pg, X); await pg.wait_for_timeout(14400)
+    check('Игра не появилась' not in await ov_text(pg), 'подсказка раньше 15 с')
+    await pg.wait_for_timeout(1000)
+    t = await ov_text(pg); check('Игра не появилась? A — свернуть лаунчер' in t, f'подсказка: {t!r}')
+    await pad(pg, A); await pg.wait_for_timeout(100)
+    check(await ev(pg, "window.__min") == 1 and not await ov_visible(pg), 'A: minimizeWindow и оверлей скрыт')
+    await pg.close()
+
+async def t_launch_errors(b, errs):  # AC-15, AC-72
+    msgs = {'ELEVATION': 'Для этой игры нужны права администратора. Запустите её из клиента платформы или от имени администратора.',
+            'NO_CLIENT': 'Не найден клиент Steam. Установите его и попробуйте снова.'}
+    for code, msg in msgs.items():
+        for closer in ('a', 'b', 'enter', 'esc'):
+            pg = await new_page(b, lib_default(), errs, "window.__runRes={ok:false,code:'%s',message:%s};" % (code, json.dumps(msg, ensure_ascii=False)))
+            await pad(pg, START); await ev(pg, "bp.tab=1; bpRender()")
+            await pad(pg, X); await pg.wait_for_timeout(120)
+            t = await ov_text(pg)
+            check(msg in t and 'Не удалось запустить игру' in t, f'{code}: текст {t!r}')
+            check('Запускается' not in t, 'индикатор ожидания должен смениться ошибкой')
+            await pad(pg, RIGHT); await pad(pg, DOWN); check(await focus(pg) == 0 and await ov_visible(pg), 'ввод при ошибке заблокирован')
+            if closer == 'a': await pad(pg, A)
+            elif closer == 'b': await pad(pg, B)
+            elif closer == 'enter': await key(pg, 'Enter')
+            else: await key(pg, 'Escape')
+            check(not await ov_visible(pg), f'{code}: {closer} не закрыл окно ошибки')
+            check(await active(pg) and await screen(pg) == 'library', 'лаунчер продолжает работать')
+            await pad(pg, RIGHT); check(await focus(pg) == 1, 'после закрытия ввод работает')
+            await pg.close()
+    # исключение IPC: понятный текст без префикса
+    pg = await new_page(b, lib_default(), errs, "window.__runThrow=true;"); await pad(pg, START); await ev(pg, "bp.tab=1; bpRender()")
+    await pad(pg, X); await pg.wait_for_timeout(120); t = await ov_text(pg)
+    check('плохой запрос' in t and 'Error invoking' not in t, f'исключение: {t!r}')
+    await pg.close()
+    # ошибка не-игрового действия из экрана игры
+    pg = await new_page(b, lib_default(), errs, "window.__runRes={ok:false,code:'OPEN_FAILED',message:'Не удалось открыть клиент платформы.'};"); await pad(pg, START); await ev(pg, "bp.tab=1; bpRender()")
+    await pad(pg, A); await ev(pg, "bp.detailFocus=2; bpDetailFocus()"); await pad(pg, A); await pg.wait_for_timeout(100)
+    t = await ov_text(pg); check('Не удалось открыть клиент платформы.' in t and 'Не удалось выполнить действие' in t, f'store: {t!r}')
+    await pg.close()
+    # HTML в сообщении не исполняется
+    pg = await new_page(b, lib_default(), errs, "window.__runRes={ok:false,code:'FAILED',message:'<img src=x onerror=window.__xss=1>'};"); await pad(pg, START); await ev(pg, "bp.tab=1; bpRender()")
+    await pad(pg, X); await pg.wait_for_timeout(100)
+    check(await ev(pg, "window.__xss") is None and await ev(pg, "document.querySelector('#bpLaunch img')") is None, 'XSS в message')
+    await pg.close()
+
+async def t_launch_duplicate(b, errs):  # main: duplicate - оверлей не остаётся
+    pg = await new_page(b, lib_default(), errs, "window.__runRes={ok:true,duplicate:true};"); await pad(pg, START); await ev(pg, "bp.tab=1; bpRender()")
+    await pad(pg, X); await pg.wait_for_timeout(150)
+    check(not await ov_visible(pg) and await ev(pg, "window.__ran.length") == 1, 'duplicate: оверлея нет')
+    check(await ev(pg, "recent['steam:1']") is None, 'duplicate не обновляет «Недавние»')
+    toast = await ev(pg, "(()=>{const t=document.querySelector('#toast');return t&&!t.classList.contains('hidden')?t.textContent:''})()")
+    check('уже запускается' in toast, f'duplicate: нет тоста {toast!r}')
+    await pg.close()
+
+async def t_launch_normal_mode(b, errs):  # обычный режим: тост с message, повтор до ответа блокируется
+    pg = await new_page(b, lib_default(), errs, "window.__runRes={ok:false,code:'ELEVATION',message:'Для этой игры нужны права администратора.'}; window.__runDelay=300;")
+    g = "state.games.find(g=>g.title=='Dota 2')"
+    await ev(pg, f"run({g},'launch'); run({g},'launch')"); await pg.wait_for_timeout(500)
+    check(await ev(pg, "window.__ran.length") == 1, 'второй run до ответа')
+    t = await ev(pg, "document.getElementById('toast').textContent"); cls = await ev(pg, "document.getElementById('toast').className")
+    check(t == 'Для этой игры нужны права администратора.' and 'err' in cls, f'тост: {t!r} {cls!r}')
+    await ev(pg, "window.__runRes={ok:true}"); await ev(pg, f"run({g},'launch')"); await pg.wait_for_timeout(100)
+    check('Запускаю' in await ev(pg, "document.getElementById('toast').textContent"), 'успех: тост')
+    await pg.close()
+
+async def t_launch_exit_hides(b, errs):
+    pg = await new_page(b, lib_default(), errs, NOAWAY + "window.__runDelay=2000;"); await pad(pg, START); await ev(pg, "bp.tab=1; bpRender()")
+    await pad(pg, X); check(await ov_visible(pg), 'оверлей'); await key(pg, 'F11')
+    check(not await active(pg) and not await ov_visible(pg), 'выход в обычный режим скрывает оверлей')
     await pg.close()
 
 async def t_menu_detail(b, errs):
@@ -457,6 +621,9 @@ async def t_exe_fallback(b, errs):
     l = await labels(); check('Запустить напрямую (exe)' not in l, f'кнопка при launch=exe: {l}')
     await ev(pg, "bpOpenDetail(bp.list.find(g=>g.id=='nofb'))")
     l = await labels(); check('Запустить напрямую (exe)' not in l, f'кнопка без запасного: {l}')
+    # GOG: запуск через Galaxy (type client) тоже даёт запасной exe без проверки источника
+    await ev(pg, "state.games.push({platform:'gog',id:'77',title:'GOG Game',installed:true,owned:true,launch:{type:'client',exe:'C:\\\\G\\\\GalaxyClient.exe'},launchExeFallback:{type:'exe',path:'C:\\\\g.exe'}}); bpOpenDetail(state.games.at(-1))")
+    l = await labels(); check(l[:2] == ['▶ Играть', 'Запустить напрямую (exe)'], f'GOG client: {l}')
     await pg.close()
 
 
@@ -626,7 +793,7 @@ async def t_s_results_nav(b, errs):
     await ev(pg, "window.__ran.length=0"); await pad(pg, X); await pg.wait_for_timeout(150)
     check(await ev(pg, "window.__ran") == [{'key': 'gog:1', 'kind': 'launch'}], f'запуск: {await ev(pg, "window.__ran")}')
     check(await screen(pg) == 'search' and await zone(pg) == 'results' and await text_of(pg) == 'witcher', 'после запуска поиск остаётся открытым')
-    check('Запускаю' in await ev(pg, "document.getElementById('toast').textContent"), 'тост запуска')
+    check(await screen(pg) == 'search', 'запуск из поиска: экран не меняется (оверлей закрывается событием away)')
     # X на неустановленной -> экран игры, не запуск
     await ev(pg, "window.__ran.length=0; bp.search.resFocus=bp.search.list.findIndex(g=>!g.installed); bpSResFocus(false)")
     await pad(pg, X); check(await screen(pg) == 'detail' and await ev(pg, "window.__ran.length") == 0, 'X на неустановленной -> экран игры')
@@ -973,14 +1140,24 @@ TESTS = [
  ('3', 'Экран игры: кнопки, навигация, A/B/Esc', t_detail),
  ('4', 'X / Пробел — запуск', t_x),
  ('5', 'Разделы LB/RB, Q/E, Tab/Shift+Tab', t_tabs),
- ('6', 'Меню Start/M, bpOnStart, --bigpicture', t_menu),
- ('7', 'Выход: Back, F11, B, Esc', t_exit),
+ ('6', 'Меню Start/M: пункты, автозапуск, релизы, свернуть, закрыть, обычный режим (AC-20, AC-23, AC-33, AC-34)', t_menu),
+ ('6b', 'Меню: автозапуск отключён Windows, тост перенастройки (AC-67)', t_menu_autostart_blocked),
+ ('6c', 'Старт всегда в Big Picture, bpOnStart не влияет (AC-3, AC-5, AC-21)', t_start_in_bp),
+ ('6d', 'Фокус на последней играной во вкладке «Недавние» (AC-8)', t_focus_recent),
+ ('6e', 'Геймпад: «Нажмите любую кнопку», нестандартная раскладка, клавиатура (AC-7, AC-9, AC-35-37)', t_pad_notice),
+ ('7', 'Выход только через меню/F11/✕; B/Esc/Back на библиотеке не выходят (AC-20, AC-22)', t_exit),
  ('8', 'Игнор ввода без фокуса окна', t_focus),
  ('9', 'Краевые: пусто, длинные/кириллица/XSS/без обложки, 2000 игр', t_edge),
  ('+', 'Мышь в режиме', t_mouse),
  ('10', 'Русская раскладка: Q/E/M по e.code', t_cyr),
  ('11', 'Q/E/M при Caps Lock/Shift', t_caps),
- ('12', 'Тост «Запускаю…» виден в режиме', t_toast),
+ ('12', 'Оверлей «Запускается…» виден поверх Big Picture (AC-10)', t_toast),
+ ('12b', 'Запуск: оверлей, повтор, away/returned, зажатая кнопка (AC-10, AC-11, AC-18, AC-19)', t_launch_overlay),
+ ('12c', 'Запуск: через 15 с подсказка «свернуть лаунчер»', t_launch_hint),
+ ('12d', 'Запуск: ELEVATION/NO_CLIENT/исключение, закрытие A/B (AC-15, AC-72)', t_launch_errors),
+ ('12e', 'Запуск: duplicate', t_launch_duplicate),
+ ('12f', 'Запуск: обычный режим - тост с message', t_launch_normal_mode),
+ ('12g', 'Запуск: выход из BP скрывает оверлей', t_launch_exit_hides),
  ('13', 'Меню поверх экрана игры, повторный вход', t_menu_detail),
  ('14', 'Длинное название на экране игры', t_longtitle),
  ('15', 'Выход из полноэкранного режима закрывает Big Picture', t_leavefs),
@@ -990,7 +1167,6 @@ TESTS = [
  ('19', 'Клавиатура: blur при входе, Ctrl+F и «/», Ctrl/Alt, e.repeat', t_kbd_misc),
  ('20', 'После пересканирования вкладка и фокус восстанавливаются', t_rescan_restore),
  ('21', 'Кнопка «Запустить напрямую (exe)» только при URL-запуске и запасном exe', t_exe_fallback),
- ('22', 'Меню: пункт «Обновить до X» при готовом обновлении', t_menu_update),
  ('23', 'Поиск: Y/Ctrl+F/«/» открывают (AC25, AC33), закрытие B', t_s_open),
  ('24', 'Поиск: ввод геймпадом A/X/Y/B, выдача на каждый символ (AC26, AC28)', t_s_type_pad),
  ('25', 'Поиск: раскладки RU/EN, запоминание (AC27)', t_s_lang),

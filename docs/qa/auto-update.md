@@ -1,5 +1,7 @@
 # QA: автообновление из GitHub Releases
 
+> **Устарело: автообновление удалено (ADR 0002).** Документ сохранён как история; описанное поведение в текущей версии не действует.
+
 Дата: 2026-12-19. Область: незакоммиченные изменения (src/updater.js, scripts/update-info.js, main.js, preload.js, renderer, CI, package.json).
 Окружение: Linux, Node 22, `npm ci --ignore-scripts`; Windows и реальный electron-updater не проверялись (см. ручной чек-лист).
 

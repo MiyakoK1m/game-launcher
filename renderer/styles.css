@@ -249,6 +249,8 @@ label input, label textarea { resize: vertical; font-family: inherit; display: b
 label input:focus, label textarea:focus { border-color: var(--accent); }
 .row { display: flex; align-items: center; gap: 10px; }
 .row .muted { flex: 1; }
+#unblockResult { margin: 8px 0 0; }
+#unblockResult.err { color: #f09aa4; }
 
 .toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); background: #2a3141; border: 1px solid var(--line); padding: 10px 16px; border-radius: 8px; z-index: 20; max-width: 70vw; }
 .toast.err { background: #3a1d22; border-color: #6b2b35; }
@@ -261,8 +263,6 @@ body.bp-on .toast { z-index: 100; bottom: 90px; font-size: 22px; padding: 16px 3
 
 .check { display: flex; align-items: center; gap: 8px; margin: 6px 0; cursor: pointer; }
 .check input { width: auto; margin: 0; }
-.check.nested { margin-left: 26px; }
-.check.nested.off { opacity: .5; cursor: default; }
 
 #btnClearGenres.confirm { background: #3a1d22; border-color: #6b2b35; }
 #genreBlock .row { margin-bottom: 6px; }

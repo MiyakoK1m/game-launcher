@@ -8,29 +8,21 @@
   "license": "MIT",
   "scripts": {
     "start": "electron .",
-    "test": "node test/run.js && node test/egstore.test.js && node test/updater.edge.test.js && node test/update-info.test.js && node test/search.test.js && node test/main.genres.test.js && node test/docs.search.test.js",
+    "test": "node test/run.js && node test/egstore.test.js && node test/search.test.js && node test/main.genres.test.js && node test/main.autostart.test.js && node test/window-policy.test.js && node test/main.run.test.js && node test/portable.test.js && node test/docs.search.test.js && node test/check-portable.test.js && node test/qa.console.test.js",
     "dist": "electron-builder --win --publish never"
   },
   "dependencies": {
-    "electron-updater": "6.8.11",
     "sql.js": "^1.17.0"
   },
   "devDependencies": {
     "electron": "^45.8.2",
-    "electron-builder": "26.18.0",
-    "js-yaml": "4.3.3"
+    "electron-builder": "26.18.0"
   },
   "build": {
     "appId": "com.miyakok1m.gamelauncher",
     "productName": "Game Launcher",
     "directories": {
       "output": "dist"
-    },
-    "publish": {
-      "provider": "github",
-      "owner": "MiyakoK1m",
-      "repo": "game-launcher",
-      "releaseType": "release"
     },
     "files": [
       "main.js",
@@ -46,13 +38,8 @@
     ],
     "win": {
       "icon": "build/icon.ico",
+      "requestedExecutionLevel": "asInvoker",
       "target": [
-        {
-          "target": "nsis",
-          "arch": [
-            "x64"
-          ]
-        },
         {
           "target": "portable",
           "arch": [
@@ -61,22 +48,13 @@
         }
       ]
     },
-    "nsis": {
-      "oneClick": false,
-      "allowToChangeInstallationDirectory": true,
-      "shortcutName": "Game Launcher",
-      "artifactName": "GameLauncher-Setup-${version}.${ext}",
-      "perMachine": false,
-      "allowElevation": false,
-      "include": "build/installer.nsh"
-    },
     "portable": {
-      "artifactName": "GameLauncher-Portable-${version}.${ext}"
-    }
-  },
-  "overrides": {
-    "electron-updater": {
-      "semver": "^7.8.6"
-    }
+      "artifactName": "GameLauncher-Portable-${version}.${ext}",
+      "requestExecutionLevel": "user"
+    },
+    "electronLanguages": [
+      "ru",
+      "en-US"
+    ]
   }
 }

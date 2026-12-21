@@ -25,8 +25,8 @@ const games = __GAMES__;
 const gstate = () => window.__gstate || ({enabled:true, canon:__CANON__, features:__FEATS__, progress:{state:'idle',done:0,total:0}, cache:{count:0,bytes:0}, cached:0, total:0});
 window.api = { getState: async()=>({library:{games,notes:[],scannedAt:Date.now()},settings:{steamApiKeySet:false,steamId:'',epicUser:null}}),
  scan: async()=>({games,notes:[],scannedAt:Date.now()}), saveSettings: async s=>s, epicLogin:async()=>({}), epicLogout:async()=>({}),
- run: async(a)=>{window.__ran.push(a);return true}, openHelp: async()=>true, onLeaveFullScreen:()=>{}, setFullScreen: async()=>true, startInBigPicture:()=>false, onProgress:()=>{},
- getAutostart: async()=>({enabled:false,hidden:false,supported:true,portable:false}), getUpdateState: async()=>({state:'idle',supported:true,currentVersion:'0.1.0',autoUpdate:true}), onUpdateStatus:()=>{},
+ run: async(a)=>{window.__ran.push(a);return {ok:true}}, openHelp: async()=>true, onLeaveFullScreen:()=>{}, setFullScreen: async()=>true, onProgress:()=>{},
+ getAutostart: async()=>({enabled:false,supported:true,portable:false,blockedBySystem:false,retargeted:false}),
  getGenresState: async()=>gstate(), setGenreFetch: async r=>({...gstate(), enabled:r.enabled}), clearGenreCache: async()=>gstate(),
  onGenresProgress: cb=>{window.__progCb=cb}, onGenresUpdated: cb=>{window.__updCb=cb} };
 """
@@ -42,6 +42,7 @@ async def page(b, errs, games, vp=(1280, 800), pre='', scale=1, gstate=None):
     gs = ('window.__gstate=' + json.dumps(gstate) + ';') if gstate else ''
     await pg.add_init_script(pre + gs + MOCK.replace('__GAMES__', json.dumps(games)).replace('__CANON__', json.dumps([{'id': i, 'label': l} for i, l in CANON])).replace('__FEATS__', json.dumps([{'id': i, 'label': l} for i, l in FEATS])))
     await pg.goto(URL); await pg.wait_for_timeout(500)
+    await pg.evaluate('bpExit()')  # приложение всегда стартует в Big Picture; тесты начинают с обычного режима
     return pg
 
 def mkgame(i, title, **kw):
@@ -125,9 +126,10 @@ async def t_persist_roundtrip(b, errs):
     pg = await ctx.new_page(); pg.on('pageerror', lambda e: errs.append(str(e)))
     await pg.add_init_script(MOCK.replace('__GAMES__', json.dumps(g)).replace('__CANON__', json.dumps([{'id': i, 'label': l} for i, l in CANON])).replace('__FEATS__', json.dumps([{'id': i, 'label': l} for i, l in FEATS])))
     await pg.goto(URL); await pg.wait_for_timeout(400)
+    await pg.evaluate('bpExit()')  # приложение всегда стартует в Big Picture; тесты начинают с обычного режима
     await pg.click('#statusFilters [data-status="installed"]'); await pg.click('#filterBar .chip[data-id="rpg"]')
     await pg.select_option('#sort', 'size'); await pg.fill('#search', 'game'); await pg.wait_for_timeout(200)
-    await pg.reload(); await pg.wait_for_timeout(500)
+    await pg.reload(); await pg.wait_for_timeout(500); await pg.evaluate('bpExit()')
     check(await pg.input_value('#search') == '', 'поле поиска пусто после перезапуска')
     check(await pg.input_value('#sort') == 'size', 'сортировка сохранена')
     check(await ev(pg, "state.filters.status") == 'installed' and await ev(pg, "state.filters.genres") == ['rpg'], 'фильтры сохранены')

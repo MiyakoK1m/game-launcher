@@ -72,7 +72,7 @@ async function scanAll(settings, { catalogCache, saveEpicAuth, log = () => {}, s
       auth: settings.epicAuth, catalogCache, saveAuth: saveEpicAuth, extraDirs: settings.extraGameDirs || [], rockstarDirs,
       drives: registry.drives, launcherInstalled: !!epic.launcherExeFromCommand(registry.epicCommand),
     }),
-    gog.scan({ regGames: registry.gog }),
+    gog.scan({ regGames: registry.gog, galaxyClient: registry.galaxyClient }),
   ]);
   const o = others.scan({ registry });
   const groups = [s, e, g, ...o];
@@ -81,6 +81,7 @@ async function scanAll(settings, { catalogCache, saveEpicAuth, log = () => {}, s
     games,
     notes: groups.flatMap((x) => x.notes.map((n) => ({ platform: x.platform, text: n }))),
     detectedSteamId: s.steamId,
+    galaxyClient: g.galaxyClient || null, // путь к GalaxyClient.exe из этого скана: validateAction принимает только его
     scannedAt: Date.now(),
   };
 }

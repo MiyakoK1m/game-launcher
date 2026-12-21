@@ -12,17 +12,11 @@ contextBridge.exposeInMainWorld('api', {
   setFullScreen: (on) => ipcRenderer.invoke('set-fullscreen', on),
   getAutostart: () => ipcRenderer.invoke('get-autostart'),
   setAutostart: (req) => {
-    if (!req || typeof req !== 'object') throw new Error('setAutostart: ожидается объект { enabled: boolean, hidden: boolean }');
+    if (!req || typeof req !== 'object') throw new Error('setAutostart: ожидается объект { enabled: boolean }');
     return ipcRenderer.invoke('set-autostart', req); // как есть — строго валидирует main
   },
-  getUpdateState: () => ipcRenderer.invoke('get-update-state'),
-  checkForUpdates: () => ipcRenderer.invoke('check-for-updates'),
-  installUpdate: () => ipcRenderer.invoke('install-update'),
-  setAutoUpdate: (req) => {
-    if (!req || typeof req !== 'object') throw new Error('setAutoUpdate: ожидается объект { enabled: boolean }');
-    return ipcRenderer.invoke('set-auto-update', req); // как есть — строго валидирует main
-  },
-  onUpdateStatus: (cb) => ipcRenderer.on('update-status', (_e, st) => cb(st)),
+  getAppInfo: () => ipcRenderer.invoke('get-app-info'),
+  openReleases: () => ipcRenderer.invoke('open-releases'),
   getGenresState: () => ipcRenderer.invoke('get-genres-state'),
   setGenreFetch: (req) => {
     if (!req || typeof req !== 'object') throw new Error('setGenreFetch: ожидается объект { enabled: boolean }');
@@ -33,10 +27,12 @@ contextBridge.exposeInMainWorld('api', {
   onGenresUpdated: (cb) => ipcRenderer.on('genres-updated', (_e, list) => cb(list)),
   isWindowVisible: () => ipcRenderer.invoke('is-window-visible'),
   onWindowShown: (cb) => ipcRenderer.on('window-shown', () => cb()),
+  getUnblockState: () => ipcRenderer.invoke('get-unblock-state'),
+  unblockSelf: () => ipcRenderer.invoke('unblock-self'),
+  minimizeWindow: () => ipcRenderer.invoke('minimize-window'),
   quitApp: () => ipcRenderer.invoke('quit-app'),
-  startHidden: () => process.argv.includes('--hidden-start'),
   onEnterBigPicture: (cb) => ipcRenderer.on('enter-big-picture', () => cb()),
-  startInBigPicture: () => process.argv.includes('--bigpicture'),
+  onGameState: (cb) => ipcRenderer.on('game-state', (_e, st) => cb(st)), // { key, state: 'launching'|'started'|'away'|'returned'|'exited'|'timeout', code?, signal? }
   onLeaveFullScreen: (cb) => ipcRenderer.on('leave-full-screen', () => cb()),
   onProgress: (cb) => ipcRenderer.on('scan-progress', (_e, m) => cb(m)),
 });

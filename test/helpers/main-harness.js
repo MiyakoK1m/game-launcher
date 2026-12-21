@@ -20,33 +20,50 @@ function createHarness(opts = {}) {
   if (opts.libraryCache) { fs.mkdirSync(userData, { recursive: true }); fs.writeFileSync(path.join(userData, 'library-cache.json'), JSON.stringify(opts.libraryCache)); }
   if (opts.genresCacheRaw !== undefined) { fs.mkdirSync(userData, { recursive: true }); fs.writeFileSync(path.join(userData, 'genres-cache.json'), opts.genresCacheRaw); }
 
+  const loginItems = (opts.loginItems || []).map((i) => ({ args: [], scope: 'user', enabled: true, ...i })); // записи Run, как их отдаёт Electron
+  const loginCalls = [];
+  const shellCalls = [];
   const handlers = new Map();   // канал -> функция ipcMain.handle
   const appHandlers = {};       // события app
   const sent = [];              // [{channel, payload}] из webContents.send
   const fetches = [];           // [{url, init}]
   const winHandlers = {};
+  const winCalls = [];          // вызовы окна: [имя, ...аргументы]
+  let fullScreen = false;       // состояние fullscreen окна: goFullscreen в main идемпотентен
+  const rec = (n) => (...a) => { winCalls.push([n, ...a]); };
   const winOnce = {};
+  const powerHandlers = {};     // события powerMonitor (resume, unlock-screen)
   const webContents = { send: (channel, payload) => sent.push({ channel, payload }), setWindowOpenHandler: noop, on: noop, getURL: () => FILE_URL, isDestroyed: () => false };
   const win = {
     webContents,
-    loadFile: noop, show: noop, hide: noop, focus: noop, restore: noop, destroy: noop,
-    isDestroyed: () => false, isMinimized: () => false, isFullScreen: () => false, isVisible: () => true, setFullScreen: noop,
-    on: (ev, fn) => { winHandlers[ev] = fn; },
+    loadFile: noop, show: rec('show'), hide: rec('hide'), focus: rec('focus'), restore: noop, destroy: noop,
+    minimize: rec('minimize'), setAlwaysOnTop: rec('setAlwaysOnTop'), isFocused: () => (typeof opts.isFocused === 'function' ? opts.isFocused() : true), flashFrame: rec('flashFrame'), setBounds: rec('setBounds'), getBounds: () => ({ x: 0, y: 0, width: 1920, height: 1080 }),
+    isDestroyed: () => false, isMinimized: () => false, isFullScreen: () => fullScreen, isVisible: () => true, setFullScreen: (v) => { fullScreen = !!v; winCalls.push(['setFullScreen', v]); },
+    on: (ev, fn) => { winHandlers[ev] = ev === 'leave-full-screen' ? (...a) => { fullScreen = false; return fn(...a); } : fn; }, // как в Electron: к моменту события окно уже не fullscreen
     once: (ev, fn) => { winOnce[ev] = fn; },
   };
 
   const electron = {
     app: {
-      requestSingleInstanceLock: () => true, quit: noop, getPath: () => userData, getVersion: () => '0.0.0-test', isPackaged: false,
+      requestSingleInstanceLock: () => true, quit: noop, getPath: () => userData, getVersion: () => '0.0.0-test', isPackaged: !!opts.portableFile,
       whenReady: () => Promise.resolve(), on: (ev, fn) => { appHandlers[ev] = fn; },
-      getLoginItemSettings: () => ({}), setLoginItemSettings: noop,
+      getApplicationNameForProtocol: (u) => (opts.protocolHandler ? opts.protocolHandler(u) : 'Handler'),
+      getLoginItemSettings: (o = {}) => ({ launchItems: loginItems.filter((i) => !o.path || i.path.toLowerCase() === String(o.path).toLowerCase()) }),
+      setLoginItemSettings: (o) => {
+        loginCalls.push(o);
+        const name = o.name || 'AUMID';
+        for (let i = loginItems.length - 1; i >= 0; i--) if (loginItems[i].name === name) loginItems.splice(i, 1);
+        if (o.openAtLogin) loginItems.push({ name, path: o.path, args: [], scope: 'user', enabled: o.enabled !== false });
+      },
     },
     BrowserWindow: function BrowserWindow() { return win; },
     ipcMain: { handle: (ch, fn) => handlers.set(ch, fn) },
-    shell: { openExternal: async () => {}, openPath: async () => '' },
+    shell: { openExternal: async (u) => { shellCalls.push(['openExternal', u]); if (opts.openExternal) return opts.openExternal(u); }, openPath: async (p) => { shellCalls.push(['openPath', p]); return ''; } },
     safeStorage: { isEncryptionAvailable: () => true, encryptString: (s) => Buffer.from('ENC:' + s), decryptString: (b) => String(b).replace(/^ENC:/, '') },
     session: { fromPartition: () => ({ clearStorageData: async () => {} }) },
     Tray: function Tray() {}, Menu: { buildFromTemplate: () => ({}) }, Notification: Object.assign(function Notification() {}, { isSupported: () => false }),
+    screen: { getPrimaryDisplay: () => ({ bounds: { x: 0, y: 0, width: 1920, height: 1080 } }), on: noop },
+    powerMonitor: { on: (ev, fn) => { powerHandlers[ev] = fn; } },
     nativeImage: { createFromPath: () => ({ isEmpty: () => true, resize: () => ({ isEmpty: () => true }) }) },
   };
 
@@ -74,6 +91,7 @@ function createHarness(opts = {}) {
   const libPath = require.resolve('../../src/library');
   Module._load = function (request, parent, isMain) {
     if (request === 'electron') return electron;
+    if (request === 'child_process' && parent && parent.filename === MAIN && opts.spawn) return { ...origLoad.apply(this, arguments), spawn: opts.spawn };
     if (parent && parent.filename === MAIN && request === './src/library') return fakeLibrary;
     if (request === libPath) return fakeLibrary;
     return origLoad.apply(this, arguments);
@@ -84,12 +102,26 @@ function createHarness(opts = {}) {
     if (!opts.fetch) throw new Error('fetch не настроен');
     return opts.fetch(String(url), init);
   };
+  // Имитация portable в Windows: платформа, PORTABLE_EXECUTABLE_FILE, execPath во временной папке.
+  const saved = { platform: Object.getOwnPropertyDescriptor(process, 'platform'), execPath: process.execPath, env: process.env.PORTABLE_EXECUTABLE_FILE, local: process.env.LOCALAPPDATA };
+  if (opts.platform) Object.defineProperty(process, 'platform', { value: opts.platform });
+  if (opts.portableFile) { process.env.PORTABLE_EXECUTABLE_FILE = opts.portableFile; process.env.PORTABLE_EXECUTABLE_DIR = path.dirname(opts.portableFile); process.execPath = path.join(os.tmpdir(), 'gl-unpacked', 'Game Launcher.exe'); }
+  if (opts.localAppData) process.env.LOCALAPPDATA = opts.localAppData;
+  const restoreProcess = () => {
+    Object.defineProperty(process, 'platform', saved.platform);
+    process.execPath = saved.execPath;
+    if (saved.env === undefined) delete process.env.PORTABLE_EXECUTABLE_FILE; else process.env.PORTABLE_EXECUTABLE_FILE = saved.env;
+    delete process.env.PORTABLE_EXECUTABLE_DIR;
+    if (saved.local === undefined) delete process.env.LOCALAPPDATA; else process.env.LOCALAPPDATA = saved.local;
+  };
   delete require.cache[MAIN];
   try { require(MAIN); } finally { Module._load = origLoad; }
+  // main.js уже прочитал константы при загрузке; платформа нужна и позже (вызовы IPC), поэтому её возвращаем только в dispose().
+  if (opts.portableFile) { process.execPath = saved.execPath; }
 
   const event = (over = {}) => ({ sender: webContents, senderFrame: { url: FILE_URL }, ...over });
   return {
-    userData, fetches, sent, win, handlers, appHandlers,
+    userData, fetches, sent, win, handlers, appHandlers, loginItems, loginCalls, shellCalls, winHandlers, winCalls, powerHandlers,
     file: (n) => path.join(userData, n),
     // Дожидается whenReady().then(...) и показа окна (запускает таймер жанров).
     async ready() { await new Promise((r) => setImmediate(r)); if (winOnce['ready-to-show']) winOnce['ready-to-show'](); },
@@ -104,6 +136,7 @@ function createHarness(opts = {}) {
       try { await this.invoke('set-genre-fetch', { enabled: false }); } catch { /* не критично */ }
       try { if (raw === null) fs.unlinkSync(settingsFile); else fs.writeFileSync(settingsFile, raw); } catch { /* ignore */ }
       globalThis.fetch = origFetch;
+      restoreProcess();
       delete require.cache[MAIN];
       if (!opts.keepData) { try { fs.rmSync(userData, { recursive: true, force: true }); } catch { /* ignore */ } }
     },

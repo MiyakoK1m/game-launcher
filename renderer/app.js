@@ -492,20 +492,43 @@ function activate(g) {
 }
 
 
-// Запасной запуск exe показываем, только если основной запуск — через URL лаунчера.
-const hasExeFallback = (g) => !!(g.installed && g.launch && g.launch.type === 'url' && g.launchExeFallback);
+// Запасной запуск exe показываем, только если основной запуск — через клиент платформы (url или GOG Galaxy), а не прямой exe.
+const hasExeFallback = (g) => !!(g.installed && g.launch && g.launch.type !== 'exe' && g.launchExeFallback);
 
 // kind: 'launch' | 'launchExe' | 'install' | 'folder' | 'store'. Само действие main берёт из своей копии библиотеки.
+// main отвечает { ok: true, duplicate? } или { ok: false, code, message } (ожидаемые ошибки — объектом, не исключением).
+const runPending = new Set(); // ключи игр, по которым запрос run ещё без ответа (повторное нажатие не шлёт второй run)
 async function run(g, kind) {
+  const key = keyOf(g);
+  const isGame = kind === 'launch' || kind === 'launchExe';
+  if (isGame && runPending.has(key)) return;
+  if (isGame) {
+    runPending.add(key);
+    if (typeof bp !== 'undefined' && bp.active) bpLaunchShow(g); // индикатор сразу, не дожидаясь ответа main (AC-10)
+  }
+  let res;
   try {
-    await window.api.run({ key: keyOf(g), kind });
-    if (kind === 'launch' || kind === 'launchExe') {
-      recent[keyOf(g)] = Date.now();
-      localStorage.setItem('recent', JSON.stringify(recent));
-      toast(`Запускаю «${g.title}»…`);
-    }
+    res = await window.api.run({ key, kind });
   } catch (e) {
-    toast(ipcMsg(e), true);
+    res = { ok: false, code: 'FAILED', message: ipcMsg(e) };
+  } finally {
+    runPending.delete(key);
+  }
+  const inBp = typeof bp !== 'undefined' && bp.active;
+  if (res && res.ok === false) {
+    const msg = res.message || (isGame ? 'Не удалось запустить игру.' : 'Не удалось выполнить действие.');
+    if (inBp) bpLaunchError(g, kind, msg); else toast(msg, true);
+    return;
+  }
+  if (isGame) {
+    if (res && res.duplicate) { // игра уже запускается: оверлей не нужен, но молча не игнорируем
+      if (inBp) bpLaunchDuplicate(key);
+      toast('Игра уже запускается');
+      return;
+    }
+    recent[key] = Date.now();
+    localStorage.setItem('recent', JSON.stringify(recent));
+    if (!inBp) toast(`Запускаю «${g.title}»…`);
   }
 }
 
@@ -546,13 +569,13 @@ function openDetail(g) {
   showModal($('#detail'), box.querySelector('button') || $('#detail .close'));
 }
 
-async function scan() {
+async function scan(silent = false) { // silent: фоновый скан при старте без тоста с итогом
   $('#btnScan').disabled = true;
   $('#progress').classList.remove('hidden');
   $('#progressText').textContent = 'Сканирую…';
   try {
     applyLibrary(await window.api.scan());
-    toast(`Найдено игр: ${state.games.length}, установлено: ${state.games.filter((g) => g.installed).length}`);
+    if (!silent) toast(`Найдено игр: ${state.games.length}, установлено: ${state.games.filter((g) => g.installed).length}`);
   } catch (e) {
     toast(`Ошибка сканирования: ${e.message || e}`, true);
   } finally {
@@ -567,6 +590,7 @@ function applyLibrary(lib) {
   state.games = lib.games || [];
   state.notes = lib.notes || [];
   state.scannedAt = lib.scannedAt;
+  state.loaded = true;
   if (lib.detectedSteamId) $('#sSteamId').placeholder = lib.detectedSteamId;
   renderAll();
   if (snap) bpAfterLibrary(snap);
@@ -594,111 +618,87 @@ function applySettings(s) {
 }
 
 // Автозапуск: состояние читаем из системы (main -> getLoginItemSettings), не из settings.json.
-const autostartState = { enabled: false, hidden: false, supported: true, portable: false, blockedBySystem: false, loaded: false, busy: false };
+const autostartState = { enabled: false, supported: true, portable: false, blockedBySystem: false, retargeted: false, loaded: false, busy: false };
 const AUTOSTART_HINT = 'При включённом автозапуске закрытие окна сворачивает лаунчер в трей; выйти можно из меню значка в трее.';
-const AUTOSTART_BLOCKED_HINT = 'Автозапуск отключён в Диспетчере задач. Включите переключатель заново, чтобы вернуть.';
-const lastAutostartHidden = () => localStorage.getItem('autostartHidden') === '1'; // подсказка для повторного включения; источник истины — ответ main
+const AUTOSTART_BLOCKED_HINT = 'Windows отключила автозапуск: включите его в Диспетчере задач (вкладка «Автозагрузка») или переключите здесь заново.';
+const AUTOSTART_BLOCKED_TOAST = 'Windows отключила автозапуск: включите в Диспетчере задач';
+const AUTOSTART_RETARGETED_TOAST = 'Автозапуск перенастроен на этот файл';
 function renderAutostart() {
   const a = autostartState;
   $('#sAutostart').checked = a.enabled;
   $('#sAutostart').disabled = !a.supported || a.busy;
-  $('#sAutostartHidden').checked = a.enabled && a.hidden;
-  $('#sAutostartHidden').disabled = !a.supported || !a.enabled || a.busy;
-  $('#sAutostartHidden').closest('.check').classList.toggle('off', !a.enabled);
   $('#autostartPortable').classList.toggle('hidden', !a.portable);
   $('#autostartHint').textContent = !a.supported ? 'Автозапуск доступен только в Windows.' : a.blockedBySystem ? AUTOSTART_BLOCKED_HINT : AUTOSTART_HINT;
-  if (typeof bpMenuRefresh === 'function') bpMenuRefresh();
 }
+let retargetedShown = false;
 async function loadAutostart() {
   if (!window.api.getAutostart) return;
   try { Object.assign(autostartState, await window.api.getAutostart(), { loaded: true }); } catch { /* ignore */ }
   renderAutostart();
+  if (autostartState.retargeted && !retargetedShown) { retargetedShown = true; toast(AUTOSTART_RETARGETED_TOAST); } // один раз за запуск
 }
-async function changeAutostart(enabled, hidden) {
-  if (autostartState.busy) return; // пока идёт предыдущий вызов — переключатели заблокированы
+async function changeAutostart(enabled) {
+  if (autostartState.busy) return; // пока идёт предыдущий вызов — переключатель заблокирован
   autostartState.busy = true;
   renderAutostart();
   try {
-    Object.assign(autostartState, await window.api.setAutostart({ enabled, hidden }), { loaded: true });
-    if (enabled && autostartState.enabled) localStorage.setItem('autostartHidden', autostartState.hidden ? '1' : '0'); // запоминаем только применённое main значение
-    if (enabled && !autostartState.enabled && !autostartState.blockedBySystem) toast('Не удалось включить автозапуск', true);
-    else if (enabled && autostartState.blockedBySystem) toast('Автозапуск отключён в Диспетчере задач', true);
-    else if (enabled && hidden && autostartState.enabled && !autostartState.hidden) toast('Не удалось включить запуск свёрнутым', true);
+    Object.assign(autostartState, await window.api.setAutostart({ enabled }), { loaded: true });
+    if (enabled && autostartState.blockedBySystem) toast(AUTOSTART_BLOCKED_TOAST, true);
+    else if (enabled && !autostartState.enabled) toast('Не удалось включить автозапуск', true);
   } catch (e) {
     toast(ipcMsg(e), true);
   }
   autostartState.busy = false;
   renderAutostart();
 }
-$('#sAutostart').onchange = (e) => changeAutostart(e.target.checked, e.target.checked && lastAutostartHidden());
-$('#sAutostartHidden').onchange = (e) => changeAutostart(true, e.target.checked);
+$('#sAutostart').onchange = (e) => changeAutostart(e.target.checked);
 
-// Обновления: состояние приходит из main (get-update-state + событие update-status), URL и канал renderer задать не может.
-const updateState = { state: 'idle', version: null, percent: null, message: null, supported: true, reason: null, currentVersion: null, autoUpdate: true, loaded: false, busy: false };
-const UPDATE_UNSUPPORTED = { dev: 'Режим разработки', portable: 'Портативная версия', platform: 'Не Windows', error: 'Модуль обновления недоступен' };
-function updateText(u) {
-  switch (u.state) {
-    case 'checking': return 'Проверяю обновления…';
-    case 'available': return u.version ? `Доступна версия ${u.version}, загрузка…` : 'Доступна новая версия, загрузка…';
-    case 'downloading': return `Загрузка${u.version ? ` версии ${u.version}` : ''}: ${u.percent == null ? 0 : u.percent}%`;
-    case 'downloaded': return u.message || (u.version ? `Версия ${u.version} загружена, готова к установке` : 'Обновление загружено, готово к установке');
-    case 'not-available': return u.message || 'У вас последняя версия';
-    case 'error': return u.message || 'Не удалось проверить обновления';
-    case 'unsupported': return UPDATE_UNSUPPORTED[u.reason] || u.message || 'Автообновление недоступно';
-    default: return 'Ещё не проверялось';
+// ---------- О программе: версия и страница релизов (фоновых обращений к сети нет) ----------
+async function loadAppInfo() {
+  let v = '—';
+  if (typeof window.api.getAppInfo === 'function') {
+    try { const i = await window.api.getAppInfo(); if (i && i.version) v = String(i.version); } catch { /* ignore */ }
   }
+  $('#aVersion').textContent = v;
+  $('#btnReleases').classList.toggle('hidden', typeof window.api.openReleases !== 'function');
 }
-function renderUpdate() {
-  const u = updateState, ready = u.state === 'downloaded', off = !u.supported;
-  $('#uVersion').textContent = u.currentVersion || '—';
-  $('#uStatus').textContent = updateText(u);
-  $('#sAutoUpdate').checked = !!u.autoUpdate;
-  $('#sAutoUpdate').disabled = off || u.busy;
-  $('#uAutoRow').classList.toggle('hidden', off);
-  $('#uPrivacy').classList.toggle('hidden', off);
-  $('#uUnsupported').classList.toggle('hidden', !off);
-  $('#btnCheckUpdate').classList.toggle('hidden', off || ready);
-  $('#btnCheckUpdate').disabled = u.busy || ['checking', 'available', 'downloading'].includes(u.state);
-  $('#btnInstallUpdate').classList.toggle('hidden', !ready);
-  $('#btnUpdateBadge').classList.toggle('hidden', !ready);
-  $('#btnUpdateBadge').textContent = ready ? `⬆ Обновление${u.version ? ` ${u.version}` : ''} готово — перезапустить` : '';
-  if (typeof bpMenuRefresh === 'function') bpMenuRefresh();
-}
-function applyUpdateStatus(st) {
-  if (!st) return;
-  const was = updateState.state;
-  Object.assign(updateState, { state: st.state, version: st.version ?? null, percent: st.percent ?? null, message: st.message ?? null });
-  if (st.reason) updateState.reason = st.reason;
-  if (st.state === 'downloaded' && st.message) toast(st.message, true); // установка не запустилась: кнопка остаётся доступной
-  else if (st.state === 'downloaded' && was !== 'downloaded') toast(`Обновление${st.version ? ` ${st.version}` : ''} готово — перезапустите лаунчер`);
-  else if (st.state === 'error' && st.manual) toast(updateText(updateState), true); // ошибки фоновой проверки не навязываем — только строка статуса
-  else if (st.state === 'not-available' && st.manual) toast(st.message || 'У вас последняя версия');
-  renderUpdate();
-}
-async function loadUpdate() {
-  if (!window.api.getUpdateState) return;
-  try { Object.assign(updateState, await window.api.getUpdateState(), { loaded: true }); } catch { /* ignore */ }
-  renderUpdate();
-}
-async function installUpdate() {
-  try { await window.api.installUpdate(); } catch (e) { toast(ipcMsg(e), true); }
-}
-$('#sAutoUpdate').onchange = async (e) => {
-  if (updateState.busy) return;
-  const enabled = e.target.checked; // читаем до renderUpdate(), который перерисует переключатель
-  updateState.busy = true; renderUpdate();
-  try { Object.assign(updateState, await window.api.setAutoUpdate({ enabled })); } catch (err) { toast(ipcMsg(err), true); }
-  updateState.busy = false; renderUpdate();
+$('#btnReleases').onclick = async () => {
+  try { await window.api.openReleases(); } catch (e) { toast(ipcMsg(e), true); }
 };
-$('#btnCheckUpdate').onclick = async () => {
-  if (updateState.busy) return;
-  updateState.busy = true; updateState.state = 'checking'; renderUpdate();
-  try { Object.assign(updateState, await window.api.checkForUpdates()); } catch (err) { updateState.state = 'error'; updateState.message = ipcMsg(err); toast(ipcMsg(err), true); }
-  updateState.busy = false; renderUpdate();
+
+// ---------- Пометка Windows «файл из интернета» (Zone.Identifier): снимается только по кнопке, только с файла лаунчера ----------
+const unblockState = { supported: false, marked: false, busy: false, result: null };
+function renderUnblock() {
+  const u = unblockState;
+  $('#unblockBlock').classList.toggle('hidden', !u.supported);
+  $('#unblockStatus').textContent = u.marked ? 'Файл помечен как скачанный из интернета' : 'Пометки нет';
+  $('#btnUnblock').disabled = u.busy || !u.marked;
+  const r = $('#unblockResult');
+  r.textContent = u.result ? u.result.text : '';
+  r.classList.toggle('err', !!(u.result && u.result.err));
+  r.classList.toggle('hidden', !u.result);
+}
+async function loadUnblock() {
+  if (typeof window.api.getUnblockState !== 'function') { unblockState.supported = false; renderUnblock(); return; }
+  try {
+    const s = await window.api.getUnblockState();
+    Object.assign(unblockState, { supported: !!(s && s.supported), marked: !!(s && s.marked) });
+  } catch { unblockState.supported = false; }
+  renderUnblock();
+}
+$('#btnUnblock').onclick = async () => {
+  if (unblockState.busy || typeof window.api.unblockSelf !== 'function') return;
+  unblockState.busy = true; unblockState.result = null; renderUnblock();
+  try {
+    const r = await window.api.unblockSelf();
+    if (r && r.ok) unblockState.result = { text: 'Готово: пометка снята.' };
+    else unblockState.result = { text: (r && r.message) || 'Не удалось снять пометку. Свойства файла → Разблокировать.', err: true };
+  } catch (e) {
+    unblockState.result = { text: ipcMsg(e), err: true };
+  }
+  unblockState.busy = false;
+  await loadUnblock();
 };
-$('#btnInstallUpdate').onclick = installUpdate;
-$('#btnUpdateBadge').onclick = installUpdate;
-if (window.api.onUpdateStatus) window.api.onUpdateStatus(applyUpdateStatus);
 
 // ---------- Жанры: состояние из main (get-genres-state, события genres-progress / genres-updated) ----------
 const fmtBytes = (b) => (b >= 1024 * 1024 ? `${(b / 1024 / 1024).toFixed(1).replace('.', ',')} МБ` : `${Math.max(b > 0 ? 1 : 0, Math.round(b / 1024))} КБ`);
@@ -1056,8 +1056,8 @@ document.addEventListener('click', (e) => {
 let resizeT = 0;
 window.addEventListener('resize', () => { clearTimeout(resizeT); resizeT = setTimeout(() => { if (!$('#filterBar').classList.contains('hidden')) fitGenreChips(); }, 120); });
 
-$('#btnScan').onclick = scan;
-$('#btnSettings').onclick = () => { showModal($('#settings')); loadAutostart(); loadUpdate(); loadGenres(); };
+$('#btnScan').onclick = () => scan();
+$('#btnSettings').onclick = () => { showModal($('#settings')); loadAutostart(); loadAppInfo(); loadUnblock(); loadGenres(); };
 $('#btnSaveSettings').onclick = async () => {
   const patch = { steamId: $('#sSteamId').value, extraGameDirs: $('#sGameDirs').value.split(/\r?\n/) };
   if ($('#sApiKey').value.trim()) patch.steamApiKey = $('#sApiKey').value;
@@ -1086,9 +1086,8 @@ window.api.onProgress((m) => { $('#progressText').textContent = m; });
   const { library, settings } = await window.api.getState();
   applySettings(settings);
   loadAutostart();
-  loadUpdate();
   loadGenres();
   applyLibrary(library);
   renderAll();
-  scan(); // refresh in the background on every start
+  scan(true); // refresh in the background on every start
 })();

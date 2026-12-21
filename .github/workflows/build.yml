@@ -5,6 +5,14 @@ on:
     branches: [main]
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      # Варианты упаковки portable для замера скорости запуска (см. docs/release.md, «Варианты сборки»).
+      # На тегах v* всегда default, вход игнорируется.
+      variant:
+        description: 'Вариант упаковки portable (для замеров; на тегах всегда default)'
+        type: choice
+        options: [default, zip, store]
+        default: default
 
 # По умолчанию — только чтение; запись выдаётся лишь job'у release.
 permissions:
@@ -14,8 +22,8 @@ jobs:
   build:
     runs-on: windows-latest
     outputs:
-      # Артефакт только с .exe: именно он уходит в SignPath (latest.yml и blockmap подписывать нельзя).
-      artifact-id: ${{ steps.upload-exe.outputs.artifact-id }}
+      # Артефакт содержит ровно один .exe: именно он уходит в SignPath.
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -41,7 +49,7 @@ jobs:
         env:
           SIGNPATH_REQUIRED: ${{ vars.SIGNPATH_REQUIRED }}
         run: |
-          # Pre-release не поддерживаются (апдейтер их игнорирует, allowPrerelease = false): теги вида v1.2.3-beta.1 отвергаем.
+          # Публикуются только стабильные релизы: теги вида v1.2.3-beta.1 отвергаем.
           case "$GITHUB_REF_NAME" in
             *-*) echo "::error::Тег $GITHUB_REF_NAME содержит '-': pre-release версии не поддерживаются, используйте vX.Y.Z"; exit 1 ;;
           esac
@@ -52,15 +60,6 @@ jobs:
           fi
           grep -q "product-version=\"$pkg\"" docs/signpath-artifact-configuration.xml \
             || { echo "::error::product-version в docs/signpath-artifact-configuration.xml не равен $pkg"; exit 1; }
-          # Когда подпись обязательна, приложение должно проверять издателя обновлений: без publisherName в build.publish
-          # встроенная проверка подписи отключена, и подписанная сборка принимала бы любые обновления.
-          if [ "$SIGNPATH_REQUIRED" = "true" ]; then
-            node -e '
-              const pub = ((require("./package.json").build || {}).publish) || {};
-              const names = [].concat(pub.publisherName || []).filter((n) => typeof n === "string" && n !== "");
-              if (names.length === 0) { console.error("::error::SIGNPATH_REQUIRED=true, но в package.json нет build.publish.publisherName: приложение не будет проверять подпись обновлений"); process.exit(1); }
-            '
-          fi
 
       - name: Install dependencies
         run: npm ci
@@ -68,61 +67,59 @@ jobs:
       - name: Tests
         run: npm test
 
-      # --publish never: electron-builder ничего не загружает (GH_TOKEN в окружении job не задан),
-      # но при наличии build.publish в package.json всё равно создаёт latest.yml и .blockmap.
-      - name: Build installer and portable exe
-        run: npx electron-builder --win --publish never
+      # Вариант упаковки: только workflow_dispatch на ветке; на тегах и push всегда default.
+      # Значение входа передаётся через env и проверяется по белому списку.
+      - name: Resolve build variant
+        id: variant
+        shell: bash
+        env:
+          INPUT_VARIANT: ${{ github.event.inputs.variant }}
+        run: |
+          v=default
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] && [ "${GITHUB_REF#refs/tags/}" = "$GITHUB_REF" ]; then
+            v="${INPUT_VARIANT:-default}"
+          fi
+          case "$v" in
+            default) extra=""; artifact="GameLauncher-windows" ;;
+            zip)     extra="-c.portable.useZip=true"; artifact="GameLauncher-windows-zip" ;;
+            store)   extra="-c.compression=store"; artifact="GameLauncher-windows-store" ;;
+            *) echo "::error::Неизвестный вариант сборки: $v"; exit 1 ;;
+          esac
+          echo "variant=$v" >> "$GITHUB_OUTPUT"
+          echo "extra=$extra" >> "$GITHUB_OUTPUT"
+          echo "artifact=$artifact" >> "$GITHUB_OUTPUT"
+          echo "Вариант сборки: $v"
+
+      # --publish never: electron-builder ничего не загружает (GH_TOKEN в окружении job не задан).
+      - name: Build portable exe
+        shell: bash
+        run: npx electron-builder --win --publish never $BUILD_EXTRA
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: false
+          BUILD_EXTRA: ${{ steps.variant.outputs.extra }}
 
-      # Проверка метаданных автообновления. Выполняется, только если в package.json задан build.publish
-      # (иначе автообновление не настроено, и latest.yml не обязателен).
-      - name: Verify auto-update metadata
+      # Проверка портативной сборки: один exe с версией в имени, нет установщика и файлов автообновления,
+      # в манифестах asInvoker (лаунчер не вызывает UAC). Имя без setup/install/update/patch (AC-64).
+      - name: Verify portable
+        run: node scripts/check-portable.js dist "$(node -p "require('./package.json').version")"
         shell: bash
+
+      - name: Record artifact size
+        shell: bash
+        env:
+          VARIANT: ${{ steps.variant.outputs.variant }}
         run: |
-          if [ "$(node -p "Boolean((require('./package.json').build || {}).publish)")" = "true" ]; then
-            node scripts/update-info.js check dist "$(node -p "require('./package.json').version")"
-            # Встроенный в приложение app-update.yml: откуда апдейтер берёт обновления и какого издателя требует.
-            node -e '
-              const fs = require("fs");
-              const pub = (require("./package.json").build || {}).publish || {};
-              const f = "dist/win-unpacked/resources/app-update.yml";
-              if (!fs.existsSync(f)) { console.error("::error::нет " + f); process.exit(1); }
-              const t = fs.readFileSync(f, "utf8");
-              const bad = [];
-              if (!/^provider: github\s*$/m.test(t)) bad.push("provider != github");
-              if (!/^owner: MiyakoK1m\s*$/m.test(t)) bad.push("owner != MiyakoK1m");
-              if (!/^repo: game-launcher\s*$/m.test(t)) bad.push("repo != game-launcher");
-              const names = [].concat(pub.publisherName || []);
-              for (const n of names) {
-                if (!t.split(/\r?\n/).some((l) => /^\s*-\s*/.test(l) && l.replace(/^\s*-\s*/, "").replace(/^[\x27\"]|[\x27\"]\s*$/g, "").trim() === n)) {
-                  bad.push("publisherName " + JSON.stringify(n) + " не попал в app-update.yml");
-                }
-              }
-              if (bad.length) { console.error("::error::app-update.yml: " + bad.join("; ")); process.exit(1); }
-              console.log("OK: app-update.yml (github, MiyakoK1m/game-launcher" + (names.length ? ", publisherName: " + names.join(", ") : ", без publisherName") + ")");
-            '
-          else
-            echo "::notice::build.publish не задан в package.json: проверка latest.yml пропущена."
-          fi
+          for f in dist/*.exe; do
+            size="$(stat -c %s "$f")"
+            echo "Вариант $VARIANT: $(basename "$f") = $size байт" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
 
-      # Всё для неподписанного релиза и ручной загрузки.
-      - name: Upload artifacts
+      # Ровно один .exe: вход для SignPath (конфигурация артефакта описывает один файл) и источник релиза.
+      - name: Upload artifact
+        id: upload
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
-          name: GameLauncher-windows
-          path: |
-            dist/*.exe
-            dist/latest.yml
-            dist/*.blockmap
-          if-no-files-found: error
-
-      # Только .exe: вход для SignPath (конфигурация артефакта описывает ровно два .exe).
-      - name: Upload exe for signing
-        id: upload-exe
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
-        with:
-          name: GameLauncher-windows-exe
+          name: ${{ steps.variant.outputs.artifact }}
           path: dist/*.exe
           if-no-files-found: error
 
@@ -206,7 +203,8 @@ jobs:
         shell: pwsh
         run: |
           $files = Get-ChildItem signed -Filter *.exe
-          if ($files.Count -ne 2) { throw "Ожидалось 2 .exe, найдено $($files.Count)" }
+          if ($files.Count -ne 1) { throw "Ожидался 1 .exe, найдено $($files.Count)" }
+          if ($files[0].Name -notlike 'GameLauncher-Portable-*.exe') { throw "Неожиданное имя файла: $($files[0].Name)" }
           foreach ($f in $files) {
             $sig = Get-AuthenticodeSignature -FilePath $f.FullName
             Write-Host "$($f.Name): $($sig.Status); $($sig.SignerCertificate.Subject)"
@@ -215,62 +213,8 @@ jobs:
             if ($cn -ne 'SignPath Foundation') { throw "Неожиданный издатель у $($f.Name): $cn" }
           }
 
-  # После подписи хэш и размер установщика изменились: latest.yml и .blockmap, собранные electron-builder
-  # для неподписанного файла, стали бы неверными (electron-updater отклонил бы обновление по sha512).
-  # Пересчитываем их для подписанного файла и проверяем результат.
-  update-info:
-    needs: [build, sign, verify-signature]
-    if: needs.sign.result == 'success' && needs.verify-signature.result == 'success'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
-        with:
-          node-version: 22
-
-      # Скрипты зависимостей не нужны: берём только app-builder-lib (построение blockmap) и js-yaml.
-      - name: Install dependencies
-        run: npm ci --ignore-scripts
-
-      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
-        with:
-          name: GameLauncher-windows-signed
-          path: signed
-
-      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
-        with:
-          name: GameLauncher-windows
-          path: unsigned
-
-      - name: Recompute latest.yml and blockmap for signed installer
-        run: node scripts/update-info.js refresh unsigned/latest.yml signed final
-
-      # Независимая проверка без Node-кода: хэш в latest.yml == sha512 публикуемого файла.
-      - name: Cross-check hash and names
-        run: |
-          name="$(sed -n 's/^path: *//p' final/latest.yml | tr -d "'\"")"
-          [ -f "final/$name" ] || { echo "::error::final/$name не найден"; exit 1; }
-          [ -f "final/$name.blockmap" ] || { echo "::error::нет final/$name.blockmap"; exit 1; }
-          actual="$(openssl dgst -sha512 -binary "final/$name" | base64 -w0)"
-          expected="$(grep -m1 'sha512:' final/latest.yml | sed 's/.*sha512: *//' | tr -d "'\"")"
-          [ "$actual" = "$expected" ] || { echo "::error::sha512 в latest.yml не совпадает с final/$name"; exit 1; }
-          [ "$(ls final/*.exe | wc -l)" = "2" ] || { echo "::error::ожидалось 2 .exe в final"; exit 1; }
-          echo "OK: $name"
-
-      - name: Upload final release files
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
-        with:
-          name: GameLauncher-windows-final
-          path: final/*
-          if-no-files-found: error
-
   release:
-    needs: [build, signing-check, sign, verify-signature, update-info]
+    needs: [build, signing-check, sign, verify-signature]
     # Подпись включена, но sign/verify не прошли (или signing-check упал) — релиз не публикуем.
     if: >-
       !cancelled() && startsWith(github.ref, 'refs/tags/v')
@@ -278,97 +222,68 @@ jobs:
       && needs.signing-check.result == 'success'
       && (needs.sign.result == 'success' || (needs.sign.result == 'skipped' && needs.signing-check.outputs.enabled != 'true'))
       && (needs.verify-signature.result == 'success' || (needs.verify-signature.result == 'skipped' && needs.signing-check.outputs.enabled != 'true'))
-      && (needs.update-info.result == 'success' || (needs.update-info.result == 'skipped' && needs.signing-check.outputs.enabled != 'true'))
     runs-on: ubuntu-latest
     # Обязательное подтверждение владельца (Settings -> Environments -> release -> Required reviewers).
     environment: release
     permissions:
       contents: write
     steps:
-      # Подписанные .exe + пересчитанные latest.yml и .blockmap (job update-info).
-      - name: Download signed artifacts
-        if: needs.sign.result == 'success'
-        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
-        with:
-          name: GameLauncher-windows-final
-          path: dist
-
-      # Подписанные оригиналы, проверенные verify-signature: нужны для побайтового сравнения с final.
-      - name: Download signed originals (for comparison)
+      # Подписанный .exe (job sign, проверен job verify-signature).
+      - name: Download signed artifact
         if: needs.sign.result == 'success'
         uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
         with:
           name: GameLauncher-windows-signed
-          path: signed
+          path: dist
 
-      - name: Download unsigned artifacts
+      - name: Download unsigned artifact
         if: needs.sign.result != 'success'
         uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
         with:
           name: GameLauncher-windows
           path: dist
 
-      # Независимая проверка перед публикацией (без npm-зависимостей): код dev-зависимостей в update-info
-      # не должен был изменить подписанные файлы, а latest.yml должен описывать именно публикуемый установщик.
+      # Независимая проверка перед публикацией: в релиз уходит ровно один файл с ожидаемым именем.
       - name: Verify files before publishing
-        env:
-          SIGNED: ${{ needs.sign.result == 'success' }}
         run: |
-          if [ "$SIGNED" = "true" ]; then
-            [ "$(ls signed/*.exe | wc -l)" = "2" ] || { echo "::error::ожидалось 2 .exe в signed"; exit 1; }
-            for f in signed/*.exe; do
-              b="$(basename "$f")"
-              [ -f "dist/$b" ] || { echo "::error::в dist нет $b"; exit 1; }
-              cmp -s "$f" "dist/$b" || { echo "::error::dist/$b отличается от подписанного оригинала"; exit 1; }
-            done
-            [ "$(ls dist/*.exe | wc -l)" = "2" ] || { echo "::error::ожидалось ровно 2 .exe в dist"; exit 1; }
-          fi
-          [ -f dist/latest.yml ] || { echo "::error::нет dist/latest.yml"; exit 1; }
-          expected="$(grep -m1 'sha512:' dist/latest.yml | sed 's/.*sha512: *//' | tr -d "'\"")"
-          [ -n "$expected" ] || { echo "::error::в latest.yml нет sha512"; exit 1; }
-          count=0
-          for f in dist/GameLauncher-Setup-*.exe; do
-            [ -f "$f" ] || { echo "::error::нет Setup .exe в dist"; exit 1; }
-            actual="$(openssl dgst -sha512 -binary "$f" | base64 -w0)"
-            [ "$actual" = "$expected" ] || { echo "::error::sha512 $f не совпадает с latest.yml"; exit 1; }
-            count=$((count + 1))
-          done
-          [ "$count" -ge 1 ] || { echo "::error::Setup .exe не найден"; exit 1; }
-          echo "OK: $count Setup .exe совпадает с latest.yml"
+          expected="GameLauncher-Portable-${GITHUB_REF_NAME#v}.exe"
+          [ "$(ls dist | wc -l)" = "1" ] || { echo "::error::ожидался ровно один файл в dist: $(ls dist)"; exit 1; }
+          [ -f "dist/$expected" ] || { echo "::error::нет dist/$expected (есть: $(ls dist))"; exit 1; }
+          echo "OK: $expected"
 
       - name: Prepare release notes
         env:
           SIGNED: ${{ needs.sign.result == 'success' }}
           REPO_URL: ${{ github.server_url }}/${{ github.repository }}
         run: |
+          {
+            echo "Скачайте файл, положите в постоянную папку (не в «Загрузки») и запустите. Установка не нужна."
+            echo "Если Windows блокирует запуск, см. раздел «Если Windows блокирует запуск» в README: $REPO_URL/blob/$GITHUB_REF_NAME/README.md"
+            echo
+          } > release-notes.md
           if [ "$SIGNED" = "true" ]; then
             {
               echo "Code signing policy: $REPO_URL/blob/$GITHUB_REF_NAME/CODE_SIGNING.md"
               echo
               echo "Free code signing provided by SignPath.io, certificate by SignPath Foundation."
-            } > release-notes.md
+            } >> release-notes.md
           else
-            {
-              echo "Эта сборка не подписана. Политика подписи и приватности: $REPO_URL/blob/$GITHUB_REF_NAME/CODE_SIGNING.md"
-            } > release-notes.md
+            echo "Эта сборка не подписана. Политика подписи и приватности: $REPO_URL/blob/$GITHUB_REF_NAME/CODE_SIGNING.md" >> release-notes.md
           fi
 
       # Двухшаговая публикация (требуется для Immutable releases: после публикации файлы менять нельзя).
-      # Шаг 1: черновик со всеми файлами. electron-updater черновики не видит.
+      # Шаг 1: черновик со всеми файлами.
       - name: Create draft release
         uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           draft: true
           prerelease: false
-          files: |
-            dist/*.exe
-            dist/latest.yml
-            dist/*.blockmap
+          files: dist/*.exe
           fail_on_unmatched_files: true
           body_path: release-notes.md
           generate_release_notes: true
 
-      # Шаг 2: публикация. Только после неё релиз становится «Latest» и виден апдейтеру (releaseType: release).
+      # Шаг 2: публикация. Только после неё релиз становится «Latest» (ссылка «Страница релизов» в приложении).
       - name: Publish release (undraft)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

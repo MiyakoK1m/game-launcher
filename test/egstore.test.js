@@ -643,10 +643,11 @@ const REAL = '/mnt/user-data/uploads/EGS/GTAV/.egstore/7E768FFC38265E2F124A46B89
     }
   });
 
-  await test('Ревью круг 2: kind launchExe доступен только записям из .egstore', () => {
+  await test('Ревью круг 2: kind launchExe доступен только записям из .egstore и GOG (ADR 0002, раздел 8)', () => {
     const fb = { type: 'exe', path: 'C:\\G\\g.exe', cwd: 'C:\\G' };
-    const lib = [{ platform: 'gog', id: '1', installed: true, launchExeFallback: fb }];
-    assert.throws(() => actions.pickAction(lib, { key: 'gog:1', kind: 'launchExe' }), /недоступно/);
+    const lib = [{ platform: 'steam', id: '1', installed: true, launchExeFallback: fb }, { platform: 'gog', id: '2', installed: true, launchExeFallback: fb }];
+    assert.throws(() => actions.pickAction(lib, { key: 'steam:1', kind: 'launchExe' }), /недоступно/);
+    assert.strictEqual(actions.pickAction(lib, { key: 'gog:2', kind: 'launchExe' }).path, 'C:\\G\\g.exe');
   });
 
   console.log(`\n${passed} passed (egstore.test.js)`);

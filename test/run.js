@@ -11,8 +11,6 @@ const { merge } = require('../src/library');
 const actions = require('../src/actions');
 const epic = require('../src/scanners/epic');
 const autostart = require('../src/autostart');
-const upd = require('../src/updater');
-const { EventEmitter } = require('events');
 
 // Временные папки теста удаляются при выходе.
 const tmpDirs = [];
@@ -282,26 +280,23 @@ const test = async (name, fn) => {
   });
 
   await test('Автозапуск: argv и path/args для setLoginItemSettings', () => {
-    assert.deepStrictEqual(autostart.parseArgv(['a.exe', '--hidden']), { hidden: true, bigpicture: false });
-    assert.deepStrictEqual(autostart.parseArgv(['a.exe', '--bigpicture']), { hidden: false, bigpicture: true });
-    assert.deepStrictEqual(autostart.parseArgv(undefined), { hidden: false, bigpicture: false });
-    assert.strictEqual(autostart.parseArgv(['--hidden-start']).hidden, false);
+    assert.deepStrictEqual(autostart.parseArgv(['a.exe', '--autostart']), { autostart: true });
+    assert.deepStrictEqual(autostart.parseArgv(['a.exe', '--AutoStart', '--bigpicture']), { autostart: true });
+    assert.deepStrictEqual(autostart.parseArgv(undefined), { autostart: false });
+    assert.strictEqual(autostart.parseArgv(['--hidden']).autostart, false, '--hidden игнорируется');
     const base = { execPath: 'C:\\App\\GL.exe' };
-    assert.deepStrictEqual(autostart.loginItemOptions({ ...base, hidden: false }), { path: 'C:\\App\\GL.exe', args: [], portable: false });
-    assert.deepStrictEqual(autostart.loginItemOptions({ ...base, hidden: true }), { path: 'C:\\App\\GL.exe', args: ['--hidden'], portable: false });
+    assert.deepStrictEqual(autostart.loginItemOptions(base), { path: 'C:\\App\\GL.exe', args: ['--autostart'], portable: false });
     // portable: путь к самому .exe, а не к временной распаковке
-    const p = autostart.loginItemOptions({ execPath: 'C:\\Temp\\x\\GL.exe', portableFile: 'D:\\Games\\GL-Portable.exe', hidden: true, appPath: 'ignored' });
-    assert.deepStrictEqual(p, { path: 'D:\\Games\\GL-Portable.exe', args: ['--hidden'], portable: true });
-    assert.strictEqual(autostart.loginItemOptions({ ...base, portableFile: '  ', hidden: false }).portable, false);
-    assert.deepStrictEqual(autostart.loginItemOptions({ execPath: 'electron.exe', appPath: 'C:\\src', hidden: true }).args, ['C:\\src', '--hidden']);
+    const p = autostart.loginItemOptions({ execPath: 'C:\\Temp\\x\\GL.exe', portableFile: 'D:\\Games\\GL-Portable.exe', appPath: 'ignored' });
+    assert.deepStrictEqual(p, { path: 'D:\\Games\\GL-Portable.exe', args: ['--autostart'], portable: true });
+    assert.strictEqual(autostart.loginItemOptions({ ...base, portableFile: '  ' }).portable, false);
+    assert.deepStrictEqual(autostart.loginItemOptions({ execPath: 'electron.exe', appPath: 'C:\\src' }).args, ['C:\\src', '--autostart']);
   });
 
-  await test('Автозапуск: валидация запроса и объединение состояния', () => {
-    assert.deepStrictEqual(autostart.validateRequest({ enabled: true, hidden: false }), { enabled: true, hidden: false });
-    for (const bad of [null, undefined, 'x', [], {}, { enabled: 1, hidden: false }, { enabled: true }, { enabled: 'true', hidden: false }, { enabled: true, hidden: null }]) assert.throws(() => autostart.validateRequest(bad), JSON.stringify(bad));
-    assert.deepStrictEqual(autostart.combineState(false, false), { enabled: false, hidden: false });
-    assert.deepStrictEqual(autostart.combineState(true, false), { enabled: true, hidden: false });
-    assert.deepStrictEqual(autostart.combineState(false, true), { enabled: true, hidden: true });
+  await test('Автозапуск: валидация запроса (только boolean enabled, hidden игнорируется)', () => {
+    assert.deepStrictEqual(autostart.validateRequest({ enabled: true }), { enabled: true });
+    assert.deepStrictEqual(autostart.validateRequest({ enabled: false, hidden: true }), { enabled: false });
+    for (const bad of [null, undefined, 'x', [], {}, { enabled: 1 }, { enabled: 'true' }, { hidden: true }]) assert.throws(() => autostart.validateRequest(bad), JSON.stringify(bad));
   });
 
   await test('автозапуск: interpretLoginSettings (форма данных Electron: args без ключей)', () => {
@@ -319,7 +314,7 @@ const test = async (name, fn) => {
       ['"EXE" -x --hidden', { args: [] }],
     ];
     for (const [reg, el] of table) assert.deepStrictEqual(I({ launchItems: [item(el)] }), on, reg);
-    assert.deepStrictEqual(autostart.loginItemOptions({ execPath: EXE, hidden: true }).args, ['--hidden']);
+    assert.deepStrictEqual(autostart.loginItemOptions({ execPath: EXE }).args, ['--autostart']);
     // запрошенные args (plain или с --hidden) сравниваются без ключей
     assert.deepStrictEqual(I({ launchItems: [item()] }, { path: EXE, args: ['--hidden'] }), on);
     // регрессия: openAtLogin (под AppUserModelId) false, но наш пункт в launchItems есть
@@ -385,390 +380,228 @@ const test = async (name, fn) => {
     assert.strictEqual(autostart.LOGIN_ITEM_NAME, 'GameLauncher');
   });
 
-  await test('автозапуск: computeAutostartState (hidden из settings.json)', () => {
+  await test('автозапуск: computeAutostartState', () => {
     const C = autostart.computeAutostartState;
     const on = { registered: true, blocked: false }, off = { registered: false, blocked: false }, blk = { registered: true, blocked: true };
-    // регрессия: после setAutostart({enabled:true, hidden:true}) read возвращает hidden:true (Electron ключ --hidden не отдаёт,
-    // registered приходит из launchItems, hidden — из сохранённого settings.autostartHidden)
-    const EXE = 'C:\\GL\\Game Launcher.exe';
-    const req = autostart.validateRequest({ enabled: true, hidden: true });
-    const opts = autostart.loginItemOptions({ execPath: EXE, hidden: req.enabled && req.hidden });
-    assert.deepStrictEqual(opts.args, ['--hidden']);
-    const electronItems = { launchItems: [{ name: 'GameLauncher', path: EXE, args: [], scope: 'user', enabled: true }] };
-    const login = autostart.interpretLoginSettings(electronItems, { path: EXE, args: [] });
-    assert.deepStrictEqual(C({ loginSettings: login, settingsHidden: req.enabled && req.hidden, supported: true, portable: false }),
-      { supported: true, portable: false, enabled: true, hidden: true, blockedBySystem: false });
-    assert.deepStrictEqual(C({ loginSettings: on, settingsHidden: false, supported: true }), { supported: true, portable: false, enabled: true, hidden: false, blockedBySystem: false });
-    // записи в реестре нет — hidden сбрасывается, даже если в настройках true
-    assert.deepStrictEqual(C({ loginSettings: off, settingsHidden: true, supported: true }), { supported: true, portable: false, enabled: false, hidden: false, blockedBySystem: false });
-    // отключено в Диспетчере задач
-    assert.deepStrictEqual(C({ loginSettings: blk, settingsHidden: true, supported: true }), { supported: true, portable: false, enabled: false, hidden: true, blockedBySystem: true });
-    // не Windows
-    assert.deepStrictEqual(C({ loginSettings: on, settingsHidden: true, supported: false }), { supported: false, portable: false, enabled: false, hidden: false, blockedBySystem: false });
-    assert.strictEqual(C({ loginSettings: on, settingsHidden: true, supported: true, portable: true }).portable, true);
-    // settingsHidden — строго true
-    for (const v of [1, 'true', undefined, null]) assert.strictEqual(C({ loginSettings: on, settingsHidden: v, supported: true }).hidden, false, String(v));
-    assert.deepStrictEqual(C(), { supported: false, portable: false, enabled: false, hidden: false, blockedBySystem: false });
-    assert.deepStrictEqual(C({ loginSettings: null, supported: true }), { supported: true, portable: false, enabled: false, hidden: false, blockedBySystem: false });
+    const S = { supported: true, portable: false, enabled: false, blockedBySystem: false, retargeted: false };
+    assert.deepStrictEqual(C({ loginSettings: on, supported: true }), { ...S, enabled: true });
+    assert.deepStrictEqual(C({ loginSettings: off, supported: true }), S);
+    assert.deepStrictEqual(C({ loginSettings: blk, supported: true }), { ...S, blockedBySystem: true });
+    assert.deepStrictEqual(C({ loginSettings: on, supported: false }), { ...S, supported: false });
+    assert.strictEqual(C({ loginSettings: on, supported: true, portable: true }).portable, true);
+    assert.strictEqual(C({ loginSettings: on, supported: true, retargeted: true }).retargeted, true);
+    assert.strictEqual(C({ loginSettings: on, supported: true, retargeted: 'yes' }).retargeted, false);
+    assert.strictEqual(C({ loginSettings: on, supported: false, retargeted: true }).retargeted, false);
+    assert.deepStrictEqual(C(), { ...S, supported: false });
   });
 
-  // --- Автообновление (src/updater.js): чистая логика с фейковым autoUpdater ---
-  const mkFake = () => {
-    const au = new EventEmitter();
-    au.checks = 0; au.installs = []; au.checkImpl = async () => ({ updateInfo: {} });
-    au.checkForUpdates = () => { au.checks++; return au.checkImpl(); };
-    au.quitAndInstall = (...a) => au.installs.push(a);
-    return au;
-  };
-  const mkTimers = () => {
-    const t = { list: [], next: 1 };
-    t.setTimeout = (fn, ms) => { const id = { id: t.next++, fn, ms, cleared: false }; t.list.push(id); return id; };
-    t.clearTimeout = (id) => { if (id) id.cleared = true; };
-    t.pending = () => t.list.filter((x) => !x.cleared && !x.fired);
-    t.fire = async () => { const x = t.pending()[0]; x.fired = true; await x.fn(); };
-    return t;
-  };
-  const mkUpd = (over = {}) => {
-    const au = mkFake(), timers = mkTimers(), sent = [];
-    const ctx = { au, timers, sent, flags: { auto: true, before: 0 } };
-    ctx.u = upd.createUpdater({ isPackaged: true, platform: 'win32', currentVersion: '0.1.0', getAutoUpdater: () => au, getAutoUpdate: () => ctx.flags.auto, onStatus: (s) => sent.push(s), onBeforeInstall: () => { ctx.flags.before++; }, timers, ...over });
-    return ctx;
-  };
-
-  await test('Updater: поддержка только для упакованной установленной версии на Windows', () => {
-    assert.deepStrictEqual(upd.decideSupport({ isPackaged: true, portableFile: undefined, platform: 'win32' }), { supported: true, reason: null });
-    assert.deepStrictEqual(upd.decideSupport({ isPackaged: false, platform: 'win32' }), { supported: false, reason: 'dev' });
-    assert.deepStrictEqual(upd.decideSupport({ isPackaged: true, portableFile: 'D:\\GL.exe', platform: 'win32' }), { supported: false, reason: 'portable' });
-    assert.strictEqual(upd.decideSupport({ isPackaged: true, portableFile: '  ', platform: 'win32' }).supported, true);
-    assert.strictEqual(upd.decideSupport({ isPackaged: true, portableFile: 5, platform: 'win32' }).supported, true);
-    assert.deepStrictEqual(upd.decideSupport({ isPackaged: true, platform: 'linux' }), { supported: false, reason: 'platform' });
-    assert.strictEqual(upd.decideSupport().supported, false);
+  await test('SemVer: compareSemver / sanitizeSaved', () => {
+    const c = autostart.compareSemver;
+    assert.strictEqual(c('0.2.0', '0.1.9'), 1); assert.strictEqual(c('0.1.9', '0.2.0'), -1); assert.strictEqual(c('1.0.0', '1.0.0'), 0);
+    assert.strictEqual(c('0.10.0', '0.9.0'), 1, 'числа, а не строки');
+    assert.strictEqual(c('1.0.0-rc.1', '1.0.0'), -1); assert.strictEqual(c('1.0.0-rc.2', '1.0.0-rc.10'), -1); assert.strictEqual(c('1.0.0-alpha', '1.0.0-1'), 1);
+    assert.strictEqual(c('1.0.0+b1', '1.0.0'), 0);
+    assert.strictEqual(c('x', '1.0.0'), null); assert.strictEqual(c(undefined, '1.0.0'), null);
+    const ok = { enabled: true, path: 'D:\\GL.exe', version: '0.2.0' };
+    assert.deepStrictEqual(autostart.sanitizeSaved(ok), ok);
+    for (const bad of [null, [], 'x', { ...ok, enabled: 'true' }, { ...ok, path: '' }, { ...ok, path: 5 }, { ...ok, version: 'abc' }, { ...ok, path: 'a'.repeat(2000) }]) assert.strictEqual(autostart.sanitizeSaved(bad), null, JSON.stringify(bad).slice(0, 40));
   });
 
-  await test('Updater: маппинг событий autoUpdater в статусы', () => {
-    assert.deepStrictEqual(upd.mapEvent('checking-for-update'), { state: 'checking' });
-    assert.deepStrictEqual(upd.mapEvent('update-available', { version: '1.2.3' }), { state: 'available', version: '1.2.3' });
-    assert.deepStrictEqual(upd.mapEvent('update-not-available', {}), { state: 'not-available' });
-    assert.deepStrictEqual(upd.mapEvent('download-progress', { percent: 42.6 }), { state: 'downloading', percent: 43 });
-    assert.strictEqual(upd.mapEvent('download-progress', { percent: 400 }).percent, 100);
-    assert.strictEqual(upd.mapEvent('download-progress', { percent: 'x' }).percent, 0);
-    assert.deepStrictEqual(upd.mapEvent('update-downloaded', { version: '1.2.3' }), { state: 'downloaded', version: '1.2.3', percent: 100 });
-    assert.strictEqual(upd.mapEvent('update-available', { version: { evil: 1 } }).version, null);
-    assert.strictEqual(upd.mapEvent('something-else'), null);
-    const net = upd.mapEvent('error', new Error('net::ERR_INTERNET_DISCONNECTED\n  at stack'));
-    assert.strictEqual(net.state, 'error'); assert.ok(/GitHub/.test(net.message) && !/stack/.test(net.message));
-    const other = upd.mapEvent('error', new Error('boom\n  at secret/path.js:1'));
-    assert.ok(other.message.includes('boom') && !other.message.includes('secret'), other.message);
-    assert.ok(upd.mapEvent('error', null).message.length > 0);
-    assert.ok(upd.mapEvent('error', new Error('x'.repeat(500))).message.length < 200);
+  await test('Автозапуск: planAutostart (миграция, перенацеливание, версии, Диспетчер задач)', () => {
+    const NEW = 'D:\\Games\\GameLauncher-Portable-0.2.0.exe', OLD = 'D:\\Games\\GameLauncher-Portable-0.1.0.exe';
+    const INST = 'C:\\Users\\Me\\AppData\\Local\\Programs\\Game Launcher\\Game Launcher.exe';
+    const it = (p, o = {}) => ({ name: 'GameLauncher', path: p, args: [], scope: 'user', enabled: true, ...o });
+    const mk = (map) => (p) => map[p] || [];
+    const run = (o) => autostart.planAutostart({ portableFile: NEW, installedFile: INST, version: '0.2.0', pathExists: () => true, itemsAt: mk({}), ...o });
+    const writes = (r) => r.ops.filter((x) => x.type === 'write');
+    // миграция: нет записей — выключено, ничего не пишем
+    let r = run({ saved: null });
+    assert.deepStrictEqual(r, { next: { enabled: false, path: NEW, version: '0.2.0' }, ops: [], retargeted: false });
+    // миграция: запись установленной версии -> перенацелить на portable, AUMID-записи удалить
+    r = run({ saved: null, itemsAt: mk({ [INST]: [it(INST), it(INST, { name: 'com.miyakok1m.gamelauncher' })] }) });
+    assert.deepStrictEqual(r.ops, [{ type: 'remove', name: 'com.miyakok1m.gamelauncher' }, { type: 'write', path: NEW, enabled: true }]);
+    assert.deepStrictEqual(r.next, { enabled: true, path: NEW, version: '0.2.0' }); assert.strictEqual(r.retargeted, true);
+    // миграция: запись уже на текущий файл — без перенацеливания и тоста
+    r = run({ saved: null, itemsAt: mk({ [NEW]: [it(NEW)] }) });
+    assert.deepStrictEqual(r.next, { enabled: true, path: NEW, version: '0.2.0' }); assert.strictEqual(r.retargeted, false);
+    // миграция: отключено в Диспетчере задач остаётся отключённым
+    r = run({ saved: null, itemsAt: mk({ [INST]: [it(INST, { enabled: false })] }) });
+    assert.deepStrictEqual(writes(r), [{ type: 'write', path: NEW, enabled: false }]);
+    // L2: запись чужого scope (machine) под старым именем не удаляется; scope user / без scope - удаляется
+    r = run({ saved: null, itemsAt: mk({ [INST]: [it(INST), it(INST, { name: 'com.a', scope: 'machine' }), it(INST, { name: 'com.b', scope: undefined }), it(INST, { name: 'com.c' })] }) });
+    assert.deepStrictEqual(r.ops.filter((x) => x.type === 'remove'), [{ type: 'remove', name: 'com.b' }, { type: 'remove', name: 'com.c' }]);
+    // enabled:false — ничего не делаем
+    r = run({ saved: { enabled: false, path: OLD, version: '0.1.0' }, itemsAt: mk({ [OLD]: [it(OLD)] }) });
+    assert.deepStrictEqual(r, { next: { enabled: false, path: OLD, version: '0.1.0' }, ops: [], retargeted: false });
+    // запись на текущий файл есть и версия та же — no-op
+    const same = { enabled: true, path: NEW, version: '0.2.0' };
+    r = run({ saved: same, itemsAt: mk({ [NEW]: [it(NEW)] }) });
+    assert.deepStrictEqual(r, { next: same, ops: [], retargeted: false });
+    // новая версия, прежний файл существует -> перенацеливание (тихо, с тостом)
+    const old = { enabled: true, path: OLD, version: '0.1.0' };
+    r = run({ saved: old, itemsAt: mk({ [OLD]: [it(OLD)] }) });
+    assert.deepStrictEqual(writes(r), [{ type: 'write', path: NEW, enabled: true }]); assert.strictEqual(r.retargeted, true);
+    assert.deepStrictEqual(r.next, { enabled: true, path: NEW, version: '0.2.0' });
+    // старая версия не перехватывает автозапуск
+    r = run({ saved: { enabled: true, path: NEW, version: '0.2.0' }, portableFile: OLD, version: '0.1.0', itemsAt: mk({ [NEW]: [it(NEW)] }) });
+    assert.deepStrictEqual(r.ops, []); assert.strictEqual(r.retargeted, false); assert.strictEqual(r.next.path, NEW);
+    // старая версия, но записанный файл удалён -> перенацеливание
+    r = run({ saved: { enabled: true, path: NEW, version: '0.2.0' }, portableFile: OLD, version: '0.1.0', pathExists: (p) => p !== NEW });
+    assert.deepStrictEqual(writes(r), [{ type: 'write', path: OLD, enabled: true }]); assert.strictEqual(r.retargeted, true);
+    // отключено в Диспетчере задач у прежней записи -> остаётся отключённым
+    r = run({ saved: old, itemsAt: mk({ [OLD]: [it(OLD, { enabled: false })] }) });
+    assert.deepStrictEqual(writes(r), [{ type: 'write', path: NEW, enabled: false }]);
+    // запись на текущий файл пропала, версия та же -> это выключение пользователем: не восстанавливаем, фиксируем enabled:false
+    r = run({ saved: same });
+    assert.deepStrictEqual(r, { next: { enabled: false, path: NEW, version: '0.2.0' }, ops: [], retargeted: false });
+    // регистр/слэши в пути не создают дубля и тоста
+    r = run({ saved: { enabled: true, path: NEW.toUpperCase().replace(/\\/g, '/'), version: '0.2.0' }, itemsAt: mk({ [NEW]: [it(NEW)] }) });
+    assert.deepStrictEqual(r.ops, []);
+    // неразборчивая версия файла не перехватывает, пока прежний файл на месте
+    r = run({ saved: old, version: 'dev', itemsAt: mk({ [OLD]: [it(OLD)] }) });
+    assert.deepStrictEqual(writes(r), []);
+    // itemsAt бросает (разовая ошибка чтения) — ничего не меняем и не записываем enabled:false
+    const boom = () => { throw new Error('x'); };
+    r = run({ saved: null, itemsAt: boom });
+    assert.deepStrictEqual(r, { next: null, ops: [], retargeted: false });
+    r = run({ saved: same, itemsAt: boom });
+    assert.deepStrictEqual(r, { next: same, ops: [], retargeted: false });
+    r = run({ saved: old, itemsAt: boom });
+    assert.deepStrictEqual(r, { next: old, ops: [], retargeted: false });
+    r = run({ saved: old, itemsAt: (p) => { if (p === OLD) throw new Error('x'); return []; } }); // сбой на чтении прежней записи
+    assert.deepStrictEqual(r, { next: old, ops: [], retargeted: false });
   });
 
-  await test('Updater: валидация set-auto-update', () => {
-    assert.deepStrictEqual(upd.validateAutoUpdateRequest({ enabled: false }), { enabled: false });
-    assert.deepStrictEqual(upd.validateAutoUpdateRequest({ enabled: true, url: 'http://evil', feed: 'x' }), { enabled: true });
-    for (const bad of [null, undefined, 1, 'true', true, [], () => {}, {}, { enabled: 1 }, { enabled: 'true' }, { enabled: null }, { enabled: new Boolean(true) }]) assert.throws(() => upd.validateAutoUpdateRequest(bad), JSON.stringify(bad));
+  await test('Portable: detectPortable и takePortableEnv', () => {
+    const portable = require('../src/portable');
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gl-pt-'));
+    const exe = path.join(tmp, 'GL.exe'); fs.writeFileSync(exe, 'x');
+    const unp = path.join(os.tmpdir(), 'abc', 'Game Launcher.exe');
+    const base = { portableFile: exe, isPackaged: true, execPath: unp, tmpDir: os.tmpdir() };
+    assert.strictEqual(portable.detectPortable(base), exe);
+    assert.strictEqual(portable.detectPortable({ ...base, isPackaged: false }), null, 'dev');
+    assert.strictEqual(portable.detectPortable({ ...base, execPath: path.join(tmp, '..', '..', 'opt', 'x.exe') }), null, 'win-unpacked');
+    assert.strictEqual(portable.detectPortable({ ...base, portableFile: path.join(tmp, 'none.exe') }), null);
+    assert.strictEqual(portable.detectPortable({ ...base, portableFile: 'rel.exe' }), null);
+    assert.strictEqual(portable.detectPortable({ ...base, portableFile: tmp }), null);
+    assert.strictEqual(portable.detectPortable({ ...base, portableFile: undefined }), null);
+    const env = { PORTABLE_EXECUTABLE_FILE: 'F', PORTABLE_EXECUTABLE_DIR: 'D', PORTABLE_EXECUTABLE_APP_FILENAME: 'A', KEEP: '1' };
+    assert.strictEqual(portable.takePortableEnv(env), 'F');
+    assert.deepStrictEqual(env, { KEEP: '1' });
+    assert.strictEqual(portable.takePortableEnv({}), '');
+    fs.rmSync(tmp, { recursive: true, force: true });
   });
 
-  await test('Updater: настройка autoUpdater и поток событий до downloaded', () => {
-    const c = mkUpd();
-    assert.strictEqual(c.au.autoDownload, true); assert.strictEqual(c.au.autoInstallOnAppQuit, false);
-    assert.strictEqual(c.au.allowPrerelease, false); assert.strictEqual(c.au.allowDowngrade, false);
-    c.au.emit('checking-for-update'); c.au.emit('update-available', { version: '0.2.0' });
-    c.au.emit('download-progress', { percent: 10.2 }); c.au.emit('download-progress', { percent: 99.9 }); c.au.emit('update-downloaded', { version: '0.2.0' });
-    assert.deepStrictEqual(c.sent.map((s) => s.state), ['checking', 'available', 'downloading', 'downloading', 'downloaded']);
-    assert.strictEqual(c.sent[2].version, '0.2.0'); assert.strictEqual(c.sent[2].percent, 10); assert.strictEqual(c.sent[4].version, '0.2.0');
-    c.au.emit('error', new Error('late')); c.au.emit('checking-for-update'); // позднее событие не затирает готовое обновление
-    assert.strictEqual(c.u.getStatus().state, 'downloaded');
-    const info = c.u.getInfo(); assert.strictEqual(info.currentVersion, '0.1.0'); assert.strictEqual(info.supported, true); assert.strictEqual(info.autoUpdate, true);
-  });
-
-  await test('Updater: unsupported (dev / portable) — autoUpdater не трогается, проверок нет', async () => {
-    for (const [over, reason] of [[{ isPackaged: false }, 'dev'], [{ portableFile: 'D:\\GL.exe' }, 'portable']]) {
-      let loaded = 0;
-      const c = mkUpd({ ...over, getAutoUpdater: () => { loaded++; return mkFake(); } });
-      assert.strictEqual(loaded, 0);
-      assert.strictEqual(c.u.getStatus().state, 'unsupported'); assert.strictEqual(c.u.getStatus().reason, reason);
-      c.u.start(); assert.strictEqual(c.timers.pending().length, 0);
-      assert.strictEqual(c.sent.at(-1).state, 'unsupported');
-      assert.strictEqual((await c.u.checkNow({ manual: true })).supported, false);
-      await assert.rejects(() => c.u.install());
-      assert.strictEqual(c.au.checks, 0);
-    }
-  });
-
-  await test('Updater: расписание — старт через задержку, затем каждые 6 часов; учитывает настройку', async () => {
-    const c = mkUpd();
-    c.u.start({ initialDelayMs: 10000 });
-    assert.deepStrictEqual(c.timers.pending().map((t) => t.ms), [10000]);
-    await c.timers.fire();
-    assert.strictEqual(c.au.checks, 1);
-    assert.deepStrictEqual(c.timers.pending().map((t) => t.ms), [upd.CHECK_INTERVAL_MS]); assert.strictEqual(upd.CHECK_INTERVAL_MS, 6 * 3600 * 1000);
-    await c.timers.fire(); assert.strictEqual(c.au.checks, 2);
-    // выключили — таймер снят, проверка по таймеру не выполняется
-    c.flags.auto = false; c.u.setAutoUpdate(false);
-    assert.strictEqual(c.timers.pending().length, 0);
-    // включили — проверка вскоре
-    c.flags.auto = true; c.u.setAutoUpdate(true);
-    assert.strictEqual(c.timers.pending().length, 1); await c.timers.fire(); assert.strictEqual(c.au.checks, 3);
-    // отключено в настройках на момент срабатывания — не проверяем
-    const d = mkUpd(); d.u.start({ initialDelayMs: 0 }); d.flags.auto = false; await d.timers.fire();
-    assert.strictEqual(d.au.checks, 0); assert.strictEqual(d.timers.pending().length, 0);
-    // автопроверка выключена с самого начала — таймера нет, ручная проверка работает
-    const e = mkUpd(); e.flags.auto = false; e.u.start(); assert.strictEqual(e.timers.pending().length, 0);
-    await e.u.checkNow({ manual: true }); assert.strictEqual(e.au.checks, 1);
-    // повторный start не плодит таймеры
-    const f = mkUpd(); f.u.start(); f.u.start(); assert.strictEqual(f.timers.pending().length, 1);
-  });
-
-  await test('Updater: ручная проверка — флаг manual, ошибки сети, защита от параллельных проверок', async () => {
-    const c = mkUpd();
-    c.au.checkImpl = async () => { c.au.emit('checking-for-update'); c.au.emit('update-not-available', {}); return {}; };
-    await c.u.checkNow({ manual: true });
-    assert.strictEqual(c.sent.at(-1).state, 'not-available'); assert.strictEqual(c.sent.at(-1).manual, true);
-    await c.u.checkNow({ manual: false }); assert.strictEqual(c.sent.at(-1).manual, false);
-    // ошибка: событие 'error' + reject — один статус error
-    c.sent.length = 0;
-    c.au.checkImpl = async () => { const e = new Error('net::ERR_NAME_NOT_RESOLVED'); c.au.emit('error', e); throw e; };
-    await c.u.checkNow({ manual: false });
-    assert.deepStrictEqual(c.sent.map((s) => s.state), ['error']); assert.strictEqual(c.sent[0].manual, false);
-    // reject без события
-    const d = mkUpd(); d.au.checkImpl = async () => { throw new Error('boom'); };
-    await d.u.checkNow({ manual: true }); assert.strictEqual(d.sent.at(-1).state, 'error'); assert.strictEqual(d.sent.at(-1).manual, true);
-    // updater неактивен (null) — не зависаем в checking
-    const e = mkUpd(); e.au.checkImpl = async () => { e.au.emit('checking-for-update'); return null; };
-    await e.u.checkNow(); assert.strictEqual(e.u.getStatus().state, 'not-available');
-    // параллельная проверка игнорируется
-    const g = mkUpd(); let release; g.au.checkImpl = () => new Promise((r) => { release = r; });
-    const p1 = g.u.checkNow({ manual: true }); await g.u.checkNow({ manual: true }); assert.strictEqual(g.au.checks, 1);
-    release({}); await p1;
-    // во время загрузки и после неё новые проверки не стартуют
-    g.au.emit('update-available', { version: '9.9.9' }); g.au.emit('download-progress', { percent: 5 });
-    await g.u.checkNow({ manual: true }); assert.strictEqual(g.au.checks, 1);
-  });
-
-  // sha512 (base64) для фейковых установщиков
-  const sha = (buf) => require('crypto').createHash('sha512').update(buf).digest('base64');
-  const downloadedPayload = (version, buf, file = 'C:\\cache\\GameLauncher-Setup-' + version + '.exe') => ({ version, downloadedFile: file, files: [{ url: `GameLauncher-Setup-${version}.exe`, sha512: sha(buf), size: buf.length }] });
-
-  await test('Updater: установка только после downloaded; перед quitAndInstall — проверка sha512 и onBeforeInstall', async () => {
-    const buf = Buffer.from('installer-bytes');
-    const c = mkUpd({ hashFile: async () => sha(buf) });
-    await assert.rejects(() => c.u.install(), /не загружено/);
-    c.au.emit('update-available', { version: '0.2.0' });
-    await assert.rejects(() => c.u.install()); assert.strictEqual(c.au.installs.length, 0); assert.strictEqual(c.flags.before, 0);
-    c.au.emit('update-downloaded', downloadedPayload('0.2.0', buf));
-    let orderOk = false; const au = c.au; const orig = au.quitAndInstall; au.quitAndInstall = (...a) => { orderOk = c.flags.before === 1; return orig(...a); };
-    assert.strictEqual(await c.u.install(), true);
-    assert.ok(orderOk, 'onBeforeInstall должен вызываться до quitAndInstall'); assert.deepStrictEqual(au.installs, [[true, true]]);
-    assert.strictEqual(c.u.isInstalling(), true);
-  });
-
-  await test('Updater: sha512 не совпал / нет контрольной суммы / файл не читается — установка отклонена, статус downloaded с сообщением', async () => {
-    const buf = Buffer.from('good');
-    for (const [hash, payload, re] of [
-      [async () => sha(Buffer.from('evil')), downloadedPayload('0.2.0', buf), /контрольная сумма не совпала/],
-      [async () => sha(buf), { version: '0.2.0', downloadedFile: 'C:\\x\\a.exe', files: [] }, /Нет контрольной суммы/],
-      [async () => { throw new Error('EACCES'); }, downloadedPayload('0.2.0', buf), /Не удалось прочитать/],
-    ]) {
-      const c = mkUpd({ hashFile: hash, onInstallFailed: () => { c.failed = (c.failed || 0) + 1; } });
-      c.au.emit('update-downloaded', payload);
-      await assert.rejects(() => c.u.install(), re);
-      assert.strictEqual(c.au.installs.length, 0); assert.strictEqual(c.flags.before, 0); assert.strictEqual(c.failed, 1);
-      assert.strictEqual(c.u.getStatus().state, 'downloaded'); assert.ok(re.test(c.u.getStatus().message)); assert.strictEqual(c.u.isInstalling(), false);
-    }
-  });
-
-  await test('Updater: expectedInstallerSha512 — выбор записи по имени файла, запасной sha512', () => {
-    const h1 = sha(Buffer.from('1')), h2 = sha(Buffer.from('2'));
-    const info = { files: [{ url: 'A-Setup-1.exe', sha512: h1 }, { url: 'B-Portable-1.exe', sha512: h2 }] };
-    assert.strictEqual(upd.expectedInstallerSha512(info, 'C:\\cache\\B-Portable-1.exe'), h2);
-    assert.strictEqual(upd.expectedInstallerSha512(info, 'C:\\cache\\other.exe'), null);
-    assert.strictEqual(upd.expectedInstallerSha512({ sha512: h1 }, 'C:\\a.exe'), h1);
-    assert.strictEqual(upd.expectedInstallerSha512({ files: [{ url: 'A.exe', sha512: 'not-base64' }] }, 'A.exe'), null);
-    assert.strictEqual(upd.expectedInstallerSha512(null, 'A.exe'), null);
-  });
-
-  await test('Updater: сбой установки — quitAndInstall бросает или эмитит error: откат onInstallFailed, сообщение, кнопка снова доступна', async () => {
-    const buf = Buffer.from('ok');
-    for (const mode of ['throw', 'event', 'sync-event']) {
-      const c = mkUpd({ hashFile: async () => sha(buf), onInstallFailed: () => { c.failed = (c.failed || 0) + 1; } });
-      c.au.emit('update-downloaded', downloadedPayload('0.2.0', buf));
-      if (mode === 'throw') { c.au.quitAndInstall = () => { throw new Error('spawn EACCES'); }; await assert.rejects(() => c.u.install(), /Не удалось запустить установку: spawn EACCES/); }
-      else if (mode === 'sync-event') { c.au.quitAndInstall = () => { c.au.emit('error', new Error('No update filepath')); }; assert.strictEqual(await c.u.install(), false); }
-      else { c.au.quitAndInstall = () => {}; assert.strictEqual(await c.u.install(), true); assert.strictEqual(c.u.isInstalling(), true); c.au.emit('error', new Error('Cannot run installer')); }
-      assert.strictEqual(c.failed, 1, mode); assert.strictEqual(c.u.isInstalling(), false, mode);
-      const st = c.u.getStatus(); assert.strictEqual(st.state, 'downloaded'); assert.strictEqual(st.version, '0.2.0'); assert.match(st.message, /Не удалось запустить установку/);
-      assert.strictEqual(c.sent.at(-1).state, 'downloaded');
-      c.au.quitAndInstall = (...a) => c.au.installs.push(a); // повторная попытка возможна
-      assert.strictEqual(await c.u.install(), true); assert.strictEqual(c.au.installs.length, 1);
-    }
-  });
-
-  await test('Updater: установка при выходе — перехэш, quitAndInstall(true,false); autoInstallOnAppQuit выключен', async () => {
-    const buf = Buffer.from('quit-install');
-    const c = mkUpd({ hashFile: async () => sha(buf) });
-    assert.strictEqual(c.u.canInstallOnQuit(), false); assert.strictEqual(await c.u.installOnQuit(), false); // ещё не скачано
-    c.au.emit('update-downloaded', downloadedPayload('0.2.0', buf));
-    assert.strictEqual(c.u.canInstallOnQuit(), true);
-    assert.strictEqual(await c.u.installOnQuit(), true);
-    assert.deepStrictEqual(c.au.installs, [[true, false]]); assert.strictEqual(c.u.isInstalling(), true);
-    assert.strictEqual(c.u.canInstallOnQuit(), false); // повторный before-quit от самого quitAndInstall: не зацикливаемся
-    assert.strictEqual(await c.u.installOnQuit(), false); assert.strictEqual(c.au.installs.length, 1);
-  });
-
-  await test('Updater: установка при выходе — sha512 не совпал, подпись отклонена или проверка упала: не ставим, не бросаем, выходим', async () => {
-    const buf = Buffer.from('q2'); const logs = [];
-    for (const [hash, verifySig] of [
-      [async () => sha(Buffer.from('evil')), null],
-      [async () => sha(buf), async () => 'Подпись установщика недействительна (NotSigned)'],
-      [async () => sha(buf), async () => { throw new Error('powershell'); }],
-    ]) {
-      const c = mkUpd({ hashFile: hash, log: (...a) => logs.push(a) });
-      if (verifySig) c.au.verifySignature = verifySig;
-      c.au.emit('update-downloaded', downloadedPayload('0.2.0', buf));
-      assert.strictEqual(await c.u.installOnQuit(), false);
-      assert.strictEqual(c.au.installs.length, 0); assert.strictEqual(c.flags.before, 0); assert.strictEqual(c.u.isInstalling(), false);
-      assert.strictEqual(c.u.getStatus().state, 'downloaded');
-    }
-    assert.ok(logs.length >= 3);
-  });
-
-  await test('Updater: подпись проверяется и при установке по кнопке (когда у библиотеки есть publisherName)', async () => {
-    const buf = Buffer.from('sig'); const seen = [];
-    const c = mkUpd({ hashFile: async () => sha(buf) });
-    c.au.verifySignature = async (f) => { seen.push(f); return null; };
-    c.au.emit('update-downloaded', downloadedPayload('0.2.0', buf));
-    assert.strictEqual(await c.u.install(), true); assert.deepStrictEqual(seen, ['C:\\cache\\GameLauncher-Setup-0.2.0.exe']);
-    assert.deepStrictEqual(c.au.installs, [[true, true]]);
-    const c2 = mkUpd({ hashFile: async () => sha(buf) });
-    c2.au.verifySignature = async () => 'Установщик подписан другим издателем';
-    c2.au.emit('update-downloaded', downloadedPayload('0.2.0', buf));
-    await assert.rejects(() => c2.u.install(), /другим издателем/); assert.strictEqual(c2.au.installs.length, 0);
-  });
-
-  await test('Updater: quitAndInstall проигнорирован — через таймаут откат (failInstall), quitAndInstallCalled сброшен, повтор возможен', async () => {
-    const buf = Buffer.from('to'); const c = mkUpd({ hashFile: async () => sha(buf), onInstallFailed: () => { c.failed = (c.failed || 0) + 1; } });
-    c.au.emit('update-downloaded', downloadedPayload('0.2.0', buf));
-    c.au.quitAndInstall = () => { c.au.quitAndInstallCalled = true; }; // молча ничего не делает
-    assert.strictEqual(await c.u.install(), true); assert.strictEqual(c.u.isInstalling(), true);
-    const t = c.timers.pending().find((x) => x.ms === upd.INSTALL_START_TIMEOUT_MS); assert.ok(t, 'таймаут установки взведён');
-    t.fired = true; t.fn();
-    assert.strictEqual(c.u.isInstalling(), false); assert.strictEqual(c.failed, 1); assert.strictEqual(c.au.quitAndInstallCalled, false);
-    assert.match(c.u.getStatus().message, /Установка не запустилась/); assert.strictEqual(c.u.getStatus().state, 'downloaded');
-    c.au.quitAndInstall = (...a) => c.au.installs.push(a); assert.strictEqual(await c.u.install(), true);
-  });
-
-  await test('Updater: после await проверки пришёл error — установка не запускается (installing сброшен)', async () => {
-    const buf = Buffer.from('race'); let c;
-    c = mkUpd({ hashFile: async () => { c.au.emit('error', new Error('x')); return sha(buf); } });
-    c.au.emit('update-downloaded', downloadedPayload('0.2.0', buf));
-    c.u.install().catch(() => {}); c.u.getStatus();
-    // эмулируем: error во время перехэша при installing=true откатывает флаг, дальше quitAndInstall вызываться не должен
-    await new Promise((r) => setImmediate(r)); await new Promise((r) => setImmediate(r));
-    assert.strictEqual(c.au.installs.length, 0); assert.strictEqual(c.u.isInstalling(), false);
-  });
-
-  await test('main.js: before-quit устанавливает через updater.installOnQuit, session-end отключает установку', () => {
-    const src = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
-    assert.ok(/installOnQuit\(\)/.test(src) && /event\.preventDefault\(\)/.test(src) && /sessionEnding = true/.test(src));
-  });
-
-  await test('Updater: getAutoUpdater бросает — состояние unsupported (reason error), без исключений', async () => {
-    const logs = [];
-    const c = mkUpd({ getAutoUpdater: () => { throw new Error("Cannot find module 'electron-updater'"); }, log: (...a) => logs.push(a) });
-    const i = c.u.getInfo(); assert.strictEqual(i.supported, false); assert.strictEqual(i.reason, 'error'); assert.strictEqual(i.state, 'unsupported'); assert.strictEqual(i.message, upd.UNSUPPORTED_TEXT.error);
-    c.u.start(); assert.strictEqual(c.timers.pending().length, 0); c.u.setAutoUpdate(true); assert.strictEqual(c.timers.pending().length, 0);
-    assert.strictEqual((await c.u.checkNow({ manual: true })).state, 'unsupported'); await assert.rejects(() => c.u.install());
-    assert.ok(logs.length >= 1);
-    assert.strictEqual(upd.unsupportedInfo('error', '0.1.0').supported, false);
-  });
-
-  await test('Updater: настройка autoUpdater — disableWebInstaller, без setFeedURL, подпись подключена', () => {
-    const c = mkUpd(); assert.strictEqual(c.au.disableWebInstaller, true); assert.strictEqual(c.au.autoDownload, true);
-    assert.strictEqual(typeof c.au.verifyUpdateCodeSignature, 'function');
-  });
-
-  await test('Updater: тайминги — фоновая ошибка: повтор через 15 минут, затем 6 часов; успех сбрасывает', async () => {
-    assert.strictEqual(upd.RETRY_AFTER_ERROR_MS, 15 * 60 * 1000); assert.strictEqual(upd.HIDDEN_START_DELAY_MS, 60 * 1000);
-    const c = mkUpd(); c.au.checkImpl = async () => { const e = new Error('ENOTFOUND'); c.au.emit('error', e); throw e; };
-    c.u.start({ initialDelayMs: 0 });
-    await c.timers.fire(); assert.deepStrictEqual(c.timers.pending().map((t) => t.ms), [upd.RETRY_AFTER_ERROR_MS]);
-    await c.timers.fire(); assert.deepStrictEqual(c.timers.pending().map((t) => t.ms), [upd.CHECK_INTERVAL_MS], 'второй сбой подряд — обычный интервал');
-    c.au.checkImpl = async () => { c.au.emit('update-not-available', {}); return {}; };
-    await c.timers.fire(); assert.deepStrictEqual(c.timers.pending().map((t) => t.ms), [upd.CHECK_INTERVAL_MS]);
-  });
-
-  await test('Updater: колбэк таймера не даёт unhandled rejection и всегда перепланируется', async () => {
-    const c = mkUpd(); let boom = true; const orig = c.au.checkForUpdates;
-    c.au.checkForUpdates = () => { if (boom) throw new Error('sync boom'); return orig(); };
-    c.u.start({ initialDelayMs: 0 }); await c.timers.fire(); assert.strictEqual(c.timers.pending().length, 1);
-    // getAutoUpdate бросает в колбэке
-    const d = mkUpd(); let n = 0; const logs = []; d.flags.auto = true;
-    const e = upd.createUpdater({ isPackaged: true, platform: 'win32', getAutoUpdater: () => d.au, getAutoUpdate: () => { if (++n === 2) throw new Error('settings'); return true; }, timers: d.timers, log: (...a) => logs.push(a) });
-    e.start({ initialDelayMs: 0 }); await d.timers.fire(); assert.ok(logs.length >= 1);
-  });
-
-  await test('Updater: ручная проверка во время фоновой — manual выставляется, результат помечен manual', async () => {
-    const c = mkUpd(); let release; c.au.checkImpl = () => new Promise((r) => { release = r; });
-    const p = c.u.checkNow({ manual: false }); await c.u.checkNow({ manual: true }); assert.strictEqual(c.au.checks, 1);
-    c.au.emit('update-not-available', {}); release({}); await p; assert.strictEqual(c.sent.at(-1).manual, true);
-    c.au.checkImpl = async () => { c.au.emit('checking-for-update'); return {}; }; await c.u.checkNow({ manual: false }); assert.strictEqual(c.u.getStatus().manual, false);
-  });
-
-  await test('Updater: во время available (идёт загрузка) новые проверки не стартуют', async () => {
-    const c = mkUpd(); c.au.emit('update-available', { version: '0.2.0' }); await c.u.checkNow({ manual: true }); assert.strictEqual(c.au.checks, 0);
-  });
-
-  await test('Updater: evaluateSignatureOutput — только Valid + CN издателя + ProductName', () => {
-    const ok = JSON.stringify({ status: 'Valid', cn: 'SignPath Foundation', productName: 'Game Launcher' });
-    const names = ['SignPath Foundation'];
-    assert.strictEqual(upd.evaluateSignatureOutput(ok, names), null);
-    assert.strictEqual(upd.evaluateSignatureOutput('\uFEFF' + ok + '\r\n', names), null);
-    const bad = (o, n = names) => assert.ok(typeof upd.evaluateSignatureOutput(JSON.stringify(o), n) === 'string', JSON.stringify(o));
-    bad({ status: 'NotSigned', cn: null, productName: 'Game Launcher' });
-    bad({ status: 'HashMismatch', cn: 'SignPath Foundation', productName: 'Game Launcher' });
-    bad({ status: 'UnknownError', cn: 'SignPath Foundation', productName: 'Game Launcher' });
-    bad({ status: 'Valid', cn: 'Evil Corp', productName: 'Game Launcher' });
-    bad({ status: 'Valid', cn: 'SignPath Foundation Evil', productName: 'Game Launcher' });
-    bad({ status: 'Valid', cn: 'SignPath Foundation', productName: 'Other' });
-    bad({ status: 'Valid', cn: 'SignPath Foundation' });
-    bad({ status: 'Valid', cn: 'SignPath Foundation', productName: 'Game Launcher' }, []);
-    bad({ status: 'Valid', cn: 'SignPath Foundation', productName: 'Game Launcher' }, null);
-    bad({ status: 0, cn: 'SignPath Foundation', productName: 'Game Launcher' });
-    for (const junk of ['', 'null', '[]', '42', 'not json', undefined, null]) assert.ok(typeof upd.evaluateSignatureOutput(junk, names) === 'string', String(junk));
-  });
-
-  await test('Updater: verifyInstallerSignature — путь через окружение, полный путь powershell, ошибка/таймаут = отказ', async () => {
-    const ok = JSON.stringify({ status: 'Valid', cn: 'SignPath Foundation', productName: 'Game Launcher' });
-    let call;
-    const mk = (cb) => (cmd, args, opts, done) => { call = { cmd, args, opts }; cb(done); };
-    assert.strictEqual(await upd.verifyInstallerSignature(['SignPath Foundation'], "C:\\t\\a';calc;'.exe", { execFile: mk((d) => d(null, ok, '')) }), null);
-    assert.ok(/powershell\.exe$/i.test(call.cmd) && /[\\/]/.test(call.cmd)); assert.strictEqual(call.opts.env.GL_UPDATE_FILE, "C:\\t\\a';calc;'.exe");
-    assert.ok(!call.args.join(' ').includes('calc'), 'имя файла не попадает в текст команды');
-    assert.ok(call.opts.timeout > 0 && call.opts.windowsHide === true);
-    assert.match(await upd.verifyInstallerSignature(['SignPath Foundation'], 'x.exe', { execFile: mk((d) => d(Object.assign(new Error('t'), { killed: true }), '', '')) }), /время/);
-    assert.ok(await upd.verifyInstallerSignature(['SignPath Foundation'], 'x.exe', { execFile: mk((d) => d(new Error('exit 1'), '', '')) }));
-    assert.ok(await upd.verifyInstallerSignature(['SignPath Foundation'], 'x.exe', { execFile: () => { throw new Error('ENOENT'); } }));
-    assert.ok(await upd.verifyInstallerSignature(['SignPath Foundation'], '', { execFile: mk((d) => d(null, ok, '')) }));
-    assert.ok(await upd.verifyInstallerSignature(['SignPath Foundation'], 'x.exe', { execFile: mk((d) => d(null, 'garbage', '')) }));
-  });
-
-  await test('Updater: конфигурация сборки — publish только github этого репозитория, без publisherName; nsis.perMachine=false; overrides semver', () => {
+  await test('Сборка: только portable, без установщика и автообновления; оба уровня прав asInvoker/user', () => {
     const pkg = require('../package.json');
-    assert.deepStrictEqual(pkg.build.publish, { provider: 'github', owner: 'MiyakoK1m', repo: 'game-launcher', releaseType: 'release' });
-    assert.ok(pkg.dependencies['electron-updater']);
-    assert.strictEqual(pkg.build.publish.publisherName, undefined, 'publisherName добавлять только после появления подписи SignPath');
-    assert.strictEqual(pkg.build.win.publisherName, undefined);
-    assert.strictEqual(pkg.build.nsis.perMachine, false); assert.strictEqual(pkg.build.nsis.oneClick, false);
-    assert.strictEqual(pkg.build.nsis.allowElevation, false); assert.strictEqual(pkg.build.nsis.allowToChangeInstallationDirectory, true);
-    assert.strictEqual(pkg.build.nsis.include, 'build/installer.nsh');
-    const nsh = fs.readFileSync(path.join(__dirname, '..', 'build', 'installer.nsh'), 'utf8');
-    assert.ok(/!macro customInstallMode\s+StrCpy \$isForceCurrentInstall "1"\s+!macroend/.test(nsh), 'installer.nsh принудительно включает установку для текущего пользователя');
-    assert.strictEqual(pkg.overrides['electron-updater'].semver, '^7.8.6');
+    const json = JSON.stringify(pkg);
+    assert.strictEqual(pkg.build.nsis, undefined);
+    assert.strictEqual(pkg.build.publish, undefined);
+    assert.strictEqual(pkg.overrides, undefined);
+    assert.ok(!/electron-updater|js-yaml/.test(json), 'электронных апдейтеров и js-yaml в зависимостях нет');
+    assert.deepStrictEqual(pkg.build.win.target, [{ target: 'portable', arch: ['x64'] }]);
+    assert.strictEqual(pkg.build.win.requestedExecutionLevel, 'asInvoker');
+    assert.strictEqual(pkg.build.portable.requestExecutionLevel, 'user');
+    assert.strictEqual(pkg.build.portable.artifactName, 'GameLauncher-Portable-${version}.${ext}');
+    assert.ok(!/setup|install|update|patch/i.test(pkg.build.portable.artifactName), 'имя файла без setup/install/update/patch');
+    assert.deepStrictEqual(pkg.build.electronLanguages, ['ru', 'en-US']);
     assert.ok(/^\d+\.\d+\.\d+$/.test(pkg.devDependencies['electron-builder']), 'electron-builder закреплён точной версией');
-    assert.ok(pkg.devDependencies['js-yaml'], 'js-yaml нужен scripts/update-info.js и тестам');
-    const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'updater.js'), 'utf8');
-    assert.ok(!/setFeedURL/.test(src.replace(/\/\/.*$/gm, '')), 'setFeedURL не должен вызываться');
+    assert.ok(!fs.existsSync(path.join(__dirname, '..', 'build', 'installer.nsh')));
+    for (const f of ['main.js', 'preload.js']) assert.ok(!/updater|latest\.yml|installer\.nsh/i.test(fs.readFileSync(path.join(__dirname, '..', f), 'utf8')), f);
+  });
+
+  // --- GOG через Galaxy (ADR 8, AC-68) ---
+  const gogDir = mkTmp('gogc-');
+  const GAME_DIR = path.join(gogDir, 'Games', 'The Witcher 3'); fs.mkdirSync(GAME_DIR, { recursive: true });
+  const GAME_EXE = path.join(GAME_DIR, 'witcher3.exe'); fs.writeFileSync(GAME_EXE, 'x');
+  const CLIENT_DIR = path.join(gogDir, 'GOG Galaxy'); fs.mkdirSync(CLIENT_DIR, { recursive: true });
+  const CLIENT_EXE = path.join(CLIENT_DIR, 'GalaxyClient.exe'); fs.writeFileSync(CLIENT_EXE, 'x');
+  const REG_GAME = { _key: '1207658924', gameID: '1207658924', gameName: 'The Witcher 3', path: GAME_DIR, exe: GAME_EXE };
+  const NO_DB = path.join(gogDir, 'none.db');
+
+  await test('GOG: Galaxy есть — launch=client с аргументами, прямой exe — запасной (launchExeFallback)', async () => {
+    const gog = require('../src/scanners/gog');
+    const r = await gog.scan({ regGames: [REG_GAME], galaxyDb: NO_DB, galaxyClient: CLIENT_DIR });
+    assert.strictEqual(r.galaxyClient, CLIENT_EXE);
+    const g = r.games[0];
+    assert.deepStrictEqual(g.launch, { type: 'client', exe: CLIENT_EXE, args: ['/command=runGame', '/gameId=1207658924', `/path=${GAME_DIR}`], cwd: CLIENT_DIR });
+    assert.deepStrictEqual(g.launchExeFallback, { type: 'exe', path: GAME_EXE, cwd: GAME_DIR });
+    assert.strictEqual(g.install.url, 'goggalaxy://openGameView/gog_1207658924');
+    // значение реестра может быть и самим exe; кавычки отбрасываются
+    assert.strictEqual(gog.resolveGalaxyClient(`"${CLIENT_EXE}"`), CLIENT_EXE);
+  });
+
+  await test('GOG: Galaxy не найден (нет значения, нет файла, мусор) — запуск напрямую exe, как раньше', async () => {
+    const gog = require('../src/scanners/gog');
+    for (const bad of [null, undefined, '', 5, 'relative\\GOG', path.join(gogDir, 'нет такой папки'), CLIENT_DIR + '\0x']) {
+      const r = await gog.scan({ regGames: [REG_GAME], galaxyDb: NO_DB, galaxyClient: bad });
+      assert.strictEqual(r.galaxyClient, null, String(bad));
+      assert.deepStrictEqual(r.games[0].launch, { type: 'exe', path: GAME_EXE, cwd: GAME_DIR });
+      assert.strictEqual(r.games[0].launchExeFallback, undefined);
+    }
+    // без папки игры через клиент не запускаем (нечего передать в /path)
+    const r = await gog.scan({ regGames: [{ ...REG_GAME, path: undefined }], galaxyDb: NO_DB, galaxyClient: CLIENT_DIR });
+    assert.strictEqual(r.games[0].launch.type, 'exe');
+    // нецифровой id - не через клиент
+    const r2 = await gog.scan({ regGames: [{ ...REG_GAME, gameID: '12;calc', _key: 'k' }], galaxyDb: NO_DB, galaxyClient: CLIENT_DIR });
+    assert.strictEqual(r2.games[0].launch.type, 'exe');
+  });
+
+  await test('GOG: pickAction/validateAction — client принимается только строго по правилам', async () => {
+    const gog = require('../src/scanners/gog');
+    const r = await gog.scan({ regGames: [REG_GAME], galaxyDb: NO_DB, galaxyClient: CLIENT_DIR });
+    const games = merge([r], r.extra);
+    const ctx = { galaxyClient: r.galaxyClient };
+    const picked = actions.pickAction(games, { key: 'gog:1207658924', kind: 'launch' });
+    const v = actions.validateAction(picked, undefined, ctx);
+    assert.deepStrictEqual(v, { type: 'client', exe: CLIENT_EXE, args: ['/command=runGame', '/gameId=1207658924', `/path=${GAME_DIR}`], cwd: CLIENT_DIR });
+    // «Запустить напрямую (exe)» разрешён для GOG
+    assert.strictEqual(actions.validateAction(actions.pickAction(games, { key: 'gog:1207658924', kind: 'launchExe' })).path, GAME_EXE);
+    // нет контекста клиента / другой клиент
+    assert.throws(() => actions.validateAction(picked), /Galaxy/);
+    assert.throws(() => actions.validateAction(picked, undefined, { galaxyClient: path.join(gogDir, 'Other', 'GalaxyClient.exe') }), /Galaxy/);
+    const mut = (o) => ({ ...picked, ...o });
+    const evil = path.join(gogDir, 'evil.exe'); fs.writeFileSync(evil, 'x');
+    const BAD = [
+      mut({ exe: evil }),                                                           // чужой exe
+      mut({ exe: path.join(gogDir, 'Games', 'GalaxyClient.exe') }),                 // то же имя, но не клиент из скана
+      mut({ args: ['/command=runGame', '/gameId=12;calc', `/path=${GAME_DIR}`] }),  // не цифровой id
+      mut({ args: ['/command=runGame', '/gameId=1', `/path=${GAME_DIR}`] }),        // чужой id
+      mut({ args: ['/command=runGame', '/gameId=1207658924', `/path=${path.join(gogDir, 'нет')}`], root: path.join(gogDir, 'нет') }), // папки нет
+      mut({ args: ['/command=runGame', '/gameId=1207658924', `/path=${gogDir}`] }), // не папка этой игры
+      mut({ args: ['/command=runGame', '/gameId=1207658924', `/path=${GAME_DIR}" /x "`] }), // кавычка
+      mut({ args: ['/command=runGame', '/gameId=1207658924', `/path=${GAME_DIR}`, '/extra'] }),
+      mut({ args: ['/command=exec', '/gameId=1207658924', `/path=${GAME_DIR}`] }),
+      mut({ args: 'x' }), mut({ args: undefined }), mut({ root: undefined }), mut({ exe: 5 }),
+    ];
+    for (const b of BAD) assert.throws(() => actions.validateAction(b, undefined, ctx), (e) => e instanceof Error, JSON.stringify(b.args));
+    // путь папки из скана, но папки уже нет -> NOT_FOUND
+    const gone = path.join(gogDir, 'gone'); fs.mkdirSync(gone);
+    const g2 = actions.pickAction([{ platform: 'gog', id: '5', installed: true, installPath: gone, launch: { type: 'client', exe: CLIENT_EXE, args: ['/command=runGame', '/gameId=5', `/path=${gone}`] } }], { key: 'gog:5', kind: 'launch' });
+    fs.rmdirSync(gone);
+    assert.throws(() => actions.validateAction(g2, undefined, ctx), (e) => e.code === 'NOT_FOUND');
+    // client у игры другой платформы или без installPath - отклоняется сразу
+    assert.throws(() => actions.pickAction([{ platform: 'steam', id: '1', installed: true, installPath: GAME_DIR, launch: picked }], { key: 'steam:1', kind: 'launch' }));
+    assert.throws(() => actions.pickAction([{ platform: 'gog', id: '1', installed: true, launch: picked }], { key: 'gog:1', kind: 'launch' }));
+  });
+
+  await test('GOG: скан проходит, если sql-wasm.wasm удалён после старта (читается один раз в память)', async () => {
+    const gog = require('../src/scanners/gog');
+    const initSqlJs = require('sql.js');
+    const SQL = await initSqlJs();
+    const db = new SQL.Database();
+    db.run(`CREATE TABLE LibraryReleases (releaseKey TEXT, userId INT); CREATE TABLE GamePieceTypes (id INT, type TEXT); CREATE TABLE GamePieces (releaseKey TEXT, gamePieceTypeId INT, userId INT, value TEXT);
+            INSERT INTO GamePieceTypes VALUES (1,'title'); INSERT INTO LibraryReleases VALUES ('gog_77',1); INSERT INTO GamePieces VALUES ('gog_77',1,1,'{"title":"From DB"}');`);
+    const dbp = path.join(gogDir, 'galaxy.db'); fs.writeFileSync(dbp, Buffer.from(db.export()));
+    const wasm = path.join(gogDir, 'sql-wasm.wasm');
+    fs.copyFileSync(path.join(path.dirname(require.resolve('sql.js')), 'sql-wasm.wasm'), wasm);
+    gog.resetSqlForTests();
+    assert.ok(gog.preloadWasm(wasm) > 1000);
+    fs.unlinkSync(wasm);                        // файл исчез (повторная распаковка portable)
+    const r = await gog.scan({ regGames: [], galaxyDb: dbp });
+    assert.deepStrictEqual(r.notes, []);
+    assert.deepStrictEqual(r.games.map((g) => g.title), ['From DB']);
+    gog.resetSqlForTests();                     // дальше тесты читают настоящий файл
   });
 
   // ---- Жанры (D1/D2): Galaxy meta, canon, merge, annotate ----

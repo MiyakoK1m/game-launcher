@@ -13,15 +13,32 @@ const PREFIX_TO_PLATFORM = {
   battlenet: 'battlenet', xboxone: 'xbox', amazon: 'amazon', rockstar: 'rockstar',
 };
 
-function gogUrls(id, exe, dir) {
+const CLIENT_EXE = 'GalaxyClient.exe';
+
+// Путь к GalaxyClient.exe из значения реестра (папка клиента или сам exe). null - клиента нет или файл не найден.
+function resolveGalaxyClient(value, fsApi = fs) {
+  if (typeof value !== 'string' || !value.trim() || value.includes('\0')) return null;
+  const v = value.trim().replace(/^"+|"+$/g, '');
+  if (!path.win32.isAbsolute(v) && !path.isAbsolute(v)) return null;
+  const exe = path.basename(v).toLowerCase() === CLIENT_EXE.toLowerCase() ? v : path.join(v, CLIENT_EXE);
+  try { return fsApi.statSync(exe).isFile() ? exe : null; } catch { return null; }
+}
+
+// Запуск через клиент Galaxy: GalaxyClient.exe /command=runGame /gameId=<id> /path=<папка игры> (ADR 8).
+// goggalaxy://openGameView/... только открывает страницу игры. Аргументы собирает сканер, main их перепроверяет (validateAction).
+function gogUrls(id, exe, dir, client, gameDir) {
+  const view = { type: 'url', url: `goggalaxy://openGameView/gog_${id}` };
+  const viaClient = client && gameDir && /^\d+$/.test(String(id));
   return {
-    launch: exe ? { type: 'exe', path: exe, cwd: dir } : { type: 'url', url: `goggalaxy://openGameView/gog_${id}` },
-    install: { type: 'url', url: `goggalaxy://openGameView/gog_${id}` },
+    launch: viaClient ? { type: 'client', exe: client, args: ['/command=runGame', `/gameId=${id}`, `/path=${gameDir}`], cwd: path.dirname(client) }
+      : exe ? { type: 'exe', path: exe, cwd: dir } : view,
+    ...(viaClient && exe ? { launchExeFallback: { type: 'exe', path: exe, cwd: dir } } : {}), // «Запустить напрямую (exe)»
+    install: view,
     store: 'https://www.gog.com/account',
   };
 }
 
-function scanInstalled(regGames) {
+function scanInstalled(regGames, client) {
   return regGames
     .filter((g) => g.gameName && (g.path || g.exe))
     .map((g) => {
@@ -33,7 +50,7 @@ function scanInstalled(regGames) {
         installed: true,
         owned: true,
         installPath: g.path,
-        ...gogUrls(id, g.exe, g.workingDir || g.path),
+        ...gogUrls(id, g.exe, g.workingDir || g.path, client, g.path),
       };
     });
 }
@@ -81,10 +98,30 @@ function parseMeta(value) {
 
 const RELEASE_KEY_RE = /^[a-z0-9]+_[\w.-]{1,64}$/i;
 
+// sql-wasm.wasm читается с диска один раз (при старте приложения) и дальше берётся из памяти: повторный запуск того же
+// portable-файла перезаписывает папку распаковки, и файл на диске может исчезнуть (ADR 6.2).
+let wasmBinary = null;
+let sqlPromise = null;
+const defaultWasmPath = () => path.join(path.dirname(require.resolve('sql.js')), 'sql-wasm.wasm');
+function preloadWasm(wasmPath = defaultWasmPath()) {
+  if (!wasmBinary) wasmBinary = fs.readFileSync(wasmPath);
+  return wasmBinary.length;
+}
+function getSql() {
+  if (!sqlPromise) {
+    sqlPromise = (async () => {
+      preloadWasm();
+      return require('sql.js')({ wasmBinary });
+    })();
+    sqlPromise.catch(() => { sqlPromise = null; }); // сбой не кешируем
+  }
+  return sqlPromise;
+}
+const resetSqlForTests = () => { wasmBinary = null; sqlPromise = null; };
+
 async function readGalaxy(dbPath) {
   if (!fs.existsSync(dbPath)) return [];
-  const initSqlJs = require('sql.js');
-  const SQL = await initSqlJs({ locateFile: (f) => path.join(path.dirname(require.resolve('sql.js')), f) });
+  const SQL = await getSql();
   let buf;
   try {
     buf = fs.readFileSync(dbPath);
@@ -137,8 +174,10 @@ async function readGalaxy(dbPath) {
 }
 
 // galaxyDb — путь к базе Galaxy (по умолчанию из %ProgramData%; параметр нужен тестам, чтобы не подменять process.env).
-async function scan({ regGames, galaxyDb = GALAXY_DB }) {
-  const result = { platform: 'gog', found: regGames.length > 0 || fs.existsSync(galaxyDb), games: scanInstalled(regGames), extra: [], notes: [] };
+// galaxyClient - значение реестра GalaxyClient\paths\client (папка клиента).
+async function scan({ regGames, galaxyDb = GALAXY_DB, galaxyClient = null }) {
+  const client = resolveGalaxyClient(galaxyClient);
+  const result = { platform: 'gog', found: regGames.length > 0 || fs.existsSync(galaxyDb), games: scanInstalled(regGames, client), extra: [], notes: [], galaxyClient: client };
   try {
     for (const g of await readGalaxy(galaxyDb)) {
       const platform = Object.prototype.hasOwnProperty.call(PREFIX_TO_PLATFORM, g.prefix) ? PREFIX_TO_PLATFORM[g.prefix] : undefined;
@@ -158,4 +197,4 @@ async function scan({ regGames, galaxyDb = GALAXY_DB }) {
   return result;
 }
 
-module.exports = { scan, parseMeta };
+module.exports = { scan, parseMeta, resolveGalaxyClient, preloadWasm, resetSqlForTests };
