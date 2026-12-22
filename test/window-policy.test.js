@@ -386,4 +386,52 @@ test('focus-check отменяется внешним действием, сво
   assert.deepStrictEqual(y.h('timer', { id: 'focus-check' }), []);
 });
 
+// ---- ADR 0005 5.5: удержание Start на геймпаде ----
+const PAD = ['restore', 'fullscreen', 'timer:focus-check', 'bringToFront', 'enterBigPicture'];
+
+test('padHotkey в фокусе: команд окна нет', () => {
+  const { p, h } = home();
+  assert.deepStrictEqual(h('padHotkey'), []);
+  assert.strictEqual(p.state, 'home');
+});
+test('padHotkey из away, трея, свёрнутого и обычного режима: на весь экран, bringToFront(force), Big Picture', () => {
+  for (const [name, prepare] of [
+    ['away', (x) => x.h('blur')],
+    ['трей', (x) => x.h('hidden')],
+    ['свёрнуто', (x) => { x.h('minimize'); x.h('blur'); }],
+    ['обычный режим', (x) => { x.h('mode', { bigPicture: false }); x.h('blur'); }],
+  ]) {
+    const x = home(); prepare(x);
+    const cmds = x.h('padHotkey');
+    assert.deepStrictEqual(names(cmds), PAD, name);
+    assert.strictEqual(cmds.find((c) => c.cmd === 'bringToFront').force, true);
+    assert.strictEqual(x.p.state, 'away');
+    assert.strictEqual(x.p.bigPicture, true);
+    x.h('focus');
+    assert.strictEqual(x.p.state, 'home', name);
+  }
+});
+test('padHotkey поверх игры из лаунчера: activeKey сохранён, по focus уходит returned', () => {
+  const { p, h } = home();
+  h('externalAction', { kind: 'game', key: 'steam:7' }); h('blur');
+  h('padHotkey');
+  assert.strictEqual(p.activeKey, 'steam:7');
+  assert.deepStrictEqual(h('focus').find((c) => c.cmd === 'gameState'), { cmd: 'gameState', key: 'steam:7', state: 'returned' });
+});
+test('padHotkey: Windows не отдал фокус - topmost снят и мигание', () => {
+  const { h } = home(); h('blur'); h('padHotkey');
+  assert.deepStrictEqual(names(h('timer', { id: 'focus-check' })), ['topmost:false', 'flashFrame']);
+});
+test('padHotkey прекращает удержание автозапуска и таймеры запуска', () => {
+  const a = mk({ autostart: true }); a.h('start');
+  assert.ok(names(a.h('padHotkey')).includes('cancelTimer:refocus'));
+  a.h('focus'); a.tick(100);
+  assert.ok(!names(a.h('blur')).includes('timer:refocus'));
+  assert.deepStrictEqual(a.h('timer', { id: 'refocus' }), []);
+  for (const [kind, id] of [['game', 'launch-wait'], ['store', 'minimize-check']]) {
+    const x = home(); x.h('externalAction', { kind, key: 'x:1' });
+    assert.ok(names(x.h('padHotkey')).includes('cancelTimer:' + id), id);
+  }
+});
+
 console.log(`\n${passed} passed, ${failed} failed (window-policy.test.js)`);

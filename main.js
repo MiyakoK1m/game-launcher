@@ -11,6 +11,7 @@ const autostart = require('./src/autostart');
 const portableLib = require('./src/portable');
 const { createPolicy, FOCUS_CHECK_MS } = require('./src/window-policy');
 const { createForeground } = require('./src/win/foreground');
+const { createPadHotkey } = require('./src/pad-hotkey');
 const { createStartupLog, sanitizeRendererEvent } = require('./src/startup-log');
 const genresSteam = require('./src/genres/steam');
 const { GenreCache, writeFileAtomic, cleanStaleTmp } = require('./src/genres/cache');
@@ -83,6 +84,7 @@ function loadSettings() {
     epicAuth: epicAuth ? JSON.parse(epicAuth) : null,
     extraGameDirs: safeDirs(raw.extraGameDirs),
     genreFetch: raw.genreFetch !== false, // по умолчанию загрузка жанров Steam включена
+    padHotkey: raw.padHotkey !== false, // удержание Start (ADR 0005), по умолчанию включено
   };
 }
 function saveSettings(s) {
@@ -93,12 +95,14 @@ function saveSettings(s) {
     epicAuth: enc(s.epicAuth ? JSON.stringify(s.epicAuth) : null),
     extraGameDirs: s.extraGameDirs || [], // не секрет — хранится открыто
     genreFetch: s.genreFetch !== false,
+    padHotkey: s.padHotkey !== false,
     ...(autostart.sanitizeSaved(prev.autostart) ? { autostart: prev.autostart } : {}), // не теряем при пересохранении
   });
 }
 const publicSettings = (s) => ({
   steamApiKeySet: !!s.steamApiKey,
   steamId: s.steamId,
+  padHotkey: s.padHotkey,
   extraGameDirs: s.extraGameDirs || [],
   epicUser: s.epicAuth ? s.epicAuth.displayName || 'аккаунт подключён' : null,
 });
@@ -177,6 +181,29 @@ function onGameReturned(key) {
 function windowEvent(event, data) {
   try { applyWindowCommands(policy.handle(event, data)); } catch (e) { console.error('Окно:', event, e); }
 }
+
+// --- Удержание Start на геймпаде (ADR 0005): XInput читается в main, koffi загружается только при включении на Windows ---
+// Системный диалог выбора папки/файла - не BrowserWindow: пока он открыт, getFocusedWindow() его не видит, поэтому считаем сами.
+let openDialogs = 0;
+const trackedDialog = {
+  showOpenDialog: async (...args) => {
+    openDialogs++;
+    try { return await dialog.showOpenDialog(...args); } finally { openDialogs--; }
+  },
+};
+// Впереди сам лаунчер: главное окно, любое другое наше окно (вход Epic) или открытый диалог.
+const launcherActive = () => policy.focused || openDialogs > 0 || !!BrowserWindow.getFocusedWindow();
+function onPadHold() {
+  if (!win || win.isDestroyed() || launcherActive()) return; // лаунчер уже активен: не выдёргиваем главное окно
+  send('pad-hotkey'); // до команд окна: renderer получит сигнал раньше фокуса (проглатывание зажатой кнопки)
+  windowEvent('padHotkey');
+}
+const padHotkey = createPadHotkey({ platform: process.platform, onHold: onPadHold, log: (code) => {
+  console.error('XInput недоступен:', code);
+  if (code === 'timeout') startupLog.log('xinput', { reason: code }); // пишется, только если журнал старта ещё активен
+} });
+const readPadHotkey = () => (readJson('settings.json', {}) || {}).padHotkey !== false; // по умолчанию включено
+let screenLocked = false; // после сна 'resume' приходит и при заблокированном экране: опрос ждёт 'unlock-screen'
 
 // Скрыть в трей. Из полноэкранного Big Picture сначала выходим из fullscreen; при показе («Открыть») автомат вернёт весь экран.
 function hideToTray() {
@@ -374,7 +401,7 @@ let platformLib = null; // то же без игр «ПК»: последний 
 // Игры без лаунчера в выбранных папках (ADR 0004).
 const pc = createPcService({
   fsApi: cleanupFs(), // original-fs: app.asar в папках игр - файл, а не каталог
-  file, readJson, writeAtomic: writeFileAtomic, dialog, autostart: IS_AUTOSTART,
+  file, readJson, writeAtomic: writeFileAtomic, dialog: trackedDialog, autostart: IS_AUTOSTART,
   sysDirs: sysDirsFromEnv(process.env, { tmpdir: os.tmpdir(), self: [PORTABLE_FILE, process.execPath], realpath: fs.realpathSync }),
   getPlatformLib: () => platformLib,
   getWindow: () => win,
@@ -544,11 +571,14 @@ handle('get-state', () => ({ library, settings: publicSettings(loadSettings()) }
 handle('scan', () => runScan());
 
 handle('save-settings', (_e, patch) => {
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw new Error('Неверный запрос');
   const s = loadSettings();
   if (typeof patch.steamApiKey === 'string') s.steamApiKey = patch.steamApiKey.trim();
   if (typeof patch.steamId === 'string') s.steamId = patch.steamId.trim();
   if (patch.extraGameDirs !== undefined) s.extraGameDirs = actions.sanitizeGameDirs(patch.extraGameDirs);
+  if (typeof patch.padHotkey === 'boolean') s.padHotkey = patch.padHotkey;
   saveSettings(s);
+  if (typeof patch.padHotkey === 'boolean') padHotkey.setEnabled(patch.padHotkey);
   return publicSettings(s);
 });
 
@@ -749,6 +779,7 @@ app.on('second-instance', (_e, argv) => {
 });
 app.on('before-quit', () => {
   quitting = true;
+  padHotkey.setEnabled(false);
   try { genresQueue.cancel(); } catch (e) { console.error('Очередь жанров:', e); }
   try { if (genresCache) genresCache.flush(); } catch (e) { console.error('Кеш жанров:', e); }
   pc.abortAll();
@@ -768,8 +799,10 @@ function scheduleTmpCleanup() {
 // Сон, блокировка экрана, смена мониторов/разрешения/масштаба: вернуть весь экран основного монитора (AC-24, AC-39).
 function watchSystemEvents() {
   try {
-    powerMonitor.on('resume', () => windowEvent('resume'));
-    powerMonitor.on('unlock-screen', () => windowEvent('unlockScreen'));
+    powerMonitor.on('resume', () => { windowEvent('resume'); if (!screenLocked) padHotkey.resume(); });
+    powerMonitor.on('unlock-screen', () => { screenLocked = false; windowEvent('unlockScreen'); padHotkey.resume(); });
+    powerMonitor.on('lock-screen', () => { screenLocked = true; padHotkey.pause(); }); // AC-91
+    powerMonitor.on('suspend', () => padHotkey.pause());
     let t = null;
     const changed = () => { clearTimeout(t); t = setTimeout(() => windowEvent('displayChange'), 500); }; // события приходят пачкой
     for (const ev of ['display-added', 'display-removed', 'display-metrics-changed']) screen.on(ev, changed);
@@ -784,6 +817,6 @@ function loadPcGames() {
 }
 
 if (gotLock) {
-  app.whenReady().then(() => { startupLog.log('start'); cleanStaleTmp(dataDir()); try { require('./src/scanners/gog').preloadWasm(); } catch (e) { console.error('sql-wasm:', e && e.message); } library = readJson('library-cache.json', null); loadPcGames(); syncAutostart(); genresCache = new GenreCache(file('genres-cache.json')).load(); createWindow(); watchSystemEvents(); scheduleTmpCleanup(); });
+  app.whenReady().then(() => { startupLog.log('start'); cleanStaleTmp(dataDir()); try { require('./src/scanners/gog').preloadWasm(); } catch (e) { console.error('sql-wasm:', e && e.message); } library = readJson('library-cache.json', null); loadPcGames(); syncAutostart(); genresCache = new GenreCache(file('genres-cache.json')).load(); createWindow(); watchSystemEvents(); padHotkey.setEnabled(readPadHotkey()); scheduleTmpCleanup(); });
   app.on('window-all-closed', () => app.quit());
 }

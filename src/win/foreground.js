@@ -57,4 +57,4 @@ function createForeground({ platform = process.platform, loadNative = () => requ
   return { get available() { return !!load(); }, force, isForeground };
 }
 
-module.exports = { createForeground, MIN_INTERVAL_MS };
+module.exports = { createForeground, loadReason, MIN_INTERVAL_MS };

@@ -112,7 +112,7 @@ test('Настоящая загрузка вне Windows не трогает kof
   assert.ok(!Object.keys(require.cache).some((k) => /koffi|win[\\/]user32/.test(k)), 'koffi загружен');
 });
 
-test('user32.js: только неназначенный VK 0xE8 (не Alt) и три функции user32; koffi нигде больше', () => {
+test('user32.js: только неназначенный VK 0xE8 (не Alt) и три функции user32; koffi только в user32.js и xinput.js', () => {
   const src = path.join(__dirname, '..', 'src');
   const user32 = fs.readFileSync(path.join(src, 'win', 'user32.js'), 'utf8');
   assert.match(user32, /VK_DUMMY = 0xE8;/);
@@ -120,7 +120,7 @@ test('user32.js: только неназначенный VK 0xE8 (не Alt) и �
   assert.deepStrictEqual([...user32.matchAll(/u\.func\('__stdcall', '(\w+)'/g)].map((m) => m[1]), ['SendInput', 'SetForegroundWindow', 'GetForegroundWindow']);
   const users = [path.join(__dirname, '..', 'main.js'), ...fs.readdirSync(src, { recursive: true }).map((p) => path.join(src, p))]
     .filter((p) => p.endsWith('.js') && /require\(['"]koffi['"]\)/.test(fs.readFileSync(p, 'utf8')));
-  assert.deepStrictEqual(users, [path.join(src, 'win', 'user32.js')]);
+  assert.deepStrictEqual(users.sort(), [path.join(src, 'win', 'user32.js'), path.join(src, 'win', 'xinput.js')]);
 });
 
 console.log(`\n${passed} passed, ${failed} failed (foreground.test.js)`);

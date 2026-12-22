@@ -9,6 +9,7 @@
 // Команды: { cmd: 'fullscreen' }       - bounds основного монитора + setFullScreen(true)
 //          { cmd: 'show' } { cmd: 'restore' } { cmd: 'minimize' } { cmd: 'flashFrame' }
 //          { cmd: 'focus', force }     - force: забрать передний план у системы (ADR 0003 5.2), пользователь ждёт лаунчер
+//                                        (автозапуск, «Открыть», второй запуск, удержание Start на геймпаде)
 //          { cmd: 'topmost', value }   - setAlwaysOnTop(value, 'screen-saver')
 //          { cmd: 'bringToFront', force } - restore, topmost(true), show, focus. Активация асинхронна: проверяем через таймер 'focus-check';
 //                                        события focus не было - topmost(false) и flashFrame (topmost вернёт событие focus)
@@ -55,7 +56,8 @@ function createPolicy({ now = () => Date.now(), autostart = false } = {}) {
 
   // force: true только там, где пользователь явно ждёт лаунчер: автозапуск, удержание после него, «Открыть», второй запуск.
   // Таймер ставим ДО команды: событие focus может прийти прямо во время неё и должно его отменить.
-  function bringToFront(force) { setTimer('focus-check', FOCUS_CHECK_MS); emit({ cmd: 'bringToFront', force }); }
+  // Окно выводим вперёд - оно больше не «свёрнутое нами», иначе focus-check промолчит и topmost без фокуса останется (BUG-1).
+  function bringToFront(force) { minimized = false; setTimer('focus-check', FOCUS_CHECK_MS); emit({ cmd: 'bringToFront', force }); }
 
   function show() { emit({ cmd: 'restore' }); emit({ cmd: 'fullscreen' }); emit({ cmd: 'show' }); emit({ cmd: 'focus', force: true }); emit({ cmd: 'enterBigPicture' }); bigPicture = true; visible = true; minimized = false; }
 
@@ -152,6 +154,15 @@ function createPolicy({ now = () => Date.now(), autostart = false } = {}) {
     },
     // «Открыть» из трея / второй экземпляр: показать, вернуть весь экран, фокус, Big Picture.
     open() { endGuard(); endLaunchTimers(); state = 'away'; activeKey = null; show(); },
+    // Удержание Start на геймпаде (ADR 0005 5.5): пользователь сам зовёт лаунчер поверх чужого окна.
+    // activeKey не сбрасываем: событие focus отправит 'returned' для игры на экране.
+    padHotkey() {
+      endGuard(); endLaunchTimers();
+      if (focused) return;
+      if (state === 'normal') state = 'away';
+      emit({ cmd: 'restore' }); emit({ cmd: 'fullscreen' }); bringToFront(true); emit({ cmd: 'enterBigPicture' });
+      bigPicture = true; visible = true;
+    },
     // Пробуждение, разблокировка, смена мониторов: вернуть bounds; фокус - только если мы были впереди.
     refresh({ wasHome } = {}) {
       if (!visible || !bigPicture || minimized || gameOnScreen()) return; // свёрнуто или идёт игра: окно не трогаем

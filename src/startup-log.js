@@ -10,9 +10,9 @@ const WINDOW_MS = 120 * 1000;
 // Команды автомата окна (src/window-policy.js) пишутся как 'cmd:<имя>'.
 const COMMANDS = ['fullscreen', 'show', 'focus', 'restore', 'minimize', 'topmost', 'bringToFront', 'flashFrame', 'enterBigPicture', 'timer', 'cancelTimer', 'gameState'];
 const RENDERER_CODES = ['gamepad-connected', 'first-poll'];
-const CODES = new Set(['start', 'ready-to-show', 'show', 'focus', 'blur', 'force', 'check', ...RENDERER_CODES, ...COMMANDS.map((c) => 'cmd:' + c)]);
+const CODES = new Set(['start', 'ready-to-show', 'show', 'focus', 'blur', 'force', 'check', 'xinput', ...RENDERER_CODES, ...COMMANDS.map((c) => 'cmd:' + c)]);
 const KEYS = new Set(['value', 'force', 'ms', 'ok', 'step', 'error', 'reason', 'winFocused', 'wcFocused', 'foreground', 'mapping', 'hasFocus', 'visible']);
-const WORDS = new Set(['standard', 'unavailable', 'input', 'set', 'done', 'throttled', 'MODULE_NOT_FOUND', 'ERR_DLOPEN_FAILED', 'not_found', 'dlopen', 'other']);
+const WORDS = new Set(['standard', 'unavailable', 'input', 'set', 'done', 'throttled', 'MODULE_NOT_FOUND', 'ERR_DLOPEN_FAILED', 'not_found', 'dlopen', 'other', 'timeout']);
 const RENDERER_KEYS = new Set(['mapping', 'hasFocus', 'visible']);
 
 const okValue = (v) => typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v)) || (typeof v === 'string' && WORDS.has(v));

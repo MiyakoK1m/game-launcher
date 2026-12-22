@@ -43,6 +43,9 @@ function createHarness(opts = {}) {
     getForeground: () => HWND,
   } : null;
   require.cache[user32Path] = { id: user32Path, filename: user32Path, loaded: true, exports: fakeUser32 };
+  // Поддельный src/win/xinput.js: opts.xinput - { getState }; нет - «недоступно», настоящий koffi не грузится.
+  const xinputPath = require.resolve('../../src/win/xinput');
+  require.cache[xinputPath] = { id: xinputPath, filename: xinputPath, loaded: true, exports: opts.xinput || null };
   const powerHandlers = {};     // события powerMonitor (resume, unlock-screen)
   let wcFocused = opts.wcFocused !== false; // false: окно активно, а webContents без фокуса (ADR 0003 5.3)
   const wcCalls = [];
@@ -71,7 +74,7 @@ function createHarness(opts = {}) {
         if (o.openAtLogin) loginItems.push({ name, path: o.path, args: [], scope: 'user', enabled: o.enabled !== false });
       },
     },
-    BrowserWindow: function BrowserWindow() { return win; },
+    BrowserWindow: Object.assign(function BrowserWindow() { return win; }, { getFocusedWindow: () => (opts.focusedWindow ? opts.focusedWindow() : null) }),
     ipcMain: { handle: (ch, fn) => handlers.set(ch, fn) },
     dialog: { showOpenDialog: async (w, o) => { dialogCalls.push(o); return opts.dialog ? opts.dialog(o) : { canceled: true, filePaths: [] }; } },
     shell: { openExternal: async (u) => { shellCalls.push(['openExternal', u]); if (opts.openExternal) return opts.openExternal(u); }, openPath: async (p) => { shellCalls.push(['openPath', p]); return ''; } },
@@ -157,6 +160,7 @@ function createHarness(opts = {}) {
       restoreProcess();
       delete require.cache[MAIN];
       delete require.cache[user32Path];
+      delete require.cache[xinputPath];
       if (!opts.keepData) { try { fs.rmSync(userData, { recursive: true, force: true }); } catch { /* ignore */ } }
     },
   };
