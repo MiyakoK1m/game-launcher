@@ -1,6 +1,11 @@
 'use strict';
 const { contextBridge, ipcRenderer } = require('electron');
 
+const object = (name, req) => {
+  if (!req || typeof req !== 'object') throw new Error(`${name}: ожидается объект`);
+  return req; // содержимое строго проверяет main
+};
+
 contextBridge.exposeInMainWorld('api', {
   getState: () => ipcRenderer.invoke('get-state'),
   scan: () => ipcRenderer.invoke('scan'),
@@ -36,4 +41,17 @@ contextBridge.exposeInMainWorld('api', {
   onGameState: (cb) => ipcRenderer.on('game-state', (_e, st) => cb(st)), // { key, state: 'launching'|'started'|'away'|'returned'|'exited'|'timeout', code?, signal? }
   onLeaveFullScreen: (cb) => ipcRenderer.on('leave-full-screen', () => cb()),
   onProgress: (cb) => ipcRenderer.on('scan-progress', (_e, m) => cb(m)),
+  // Игры без лаунчера, платформа «ПК» (ADR 0004, раздел 12). Пути для запуска и обхода из renderer не передаются.
+  getPcFolders: () => ipcRenderer.invoke('get-pc-folders'),
+  addPcFolder: () => ipcRenderer.invoke('add-pc-folder'),
+  removePcFolder: (req) => ipcRenderer.invoke('remove-pc-folder', object('removePcFolder', req)), // { path }
+  addPcExe: () => ipcRenderer.invoke('add-pc-exe'),
+  getPcCandidates: (req) => ipcRenderer.invoke('get-pc-candidates', object('getPcCandidates', req)), // { key }
+  setPcExe: (req) => ipcRenderer.invoke('set-pc-exe', object('setPcExe', req)), // { key, rel }
+  hidePcGame: (req) => ipcRenderer.invoke('hide-pc-game', object('hidePcGame', req)), // { key }
+  unhidePcGame: (req) => ipcRenderer.invoke('unhide-pc-game', object('unhidePcGame', req)), // { id }
+  renamePcGame: (req) => ipcRenderer.invoke('rename-pc-game', object('renamePcGame', req)), // { key, title }
+  onPcFolders: (cb) => ipcRenderer.on('pc-folders', (_e, s) => cb(s)),
+  onLibraryUpdated: (cb) => ipcRenderer.on('library-updated', (_e, lib) => cb(lib)),
+  onGameIcons: (cb) => ipcRenderer.on('game-icons', (_e, list) => cb(list)),
 });

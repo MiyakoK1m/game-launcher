@@ -609,6 +609,23 @@ const REAL = '/mnt/user-data/uploads/EGS/GTAV/.egstore/7E768FFC38265E2F124A46B89
     } finally { fs.promises.stat = origStat; }
   });
 
+  await test('B3: зависший диск - один незавершённый вызов на все повторные сканы; .egstore проверяется без readdirSync по подпапкам', async () => {
+    const tmp = tmpRoot();
+    mkGame(path.join(tmp, 'EGS'), 'G', { app: 'game' });
+    fs.mkdirSync(path.join(tmp, 'EGS', 'Plain'));
+    const origStat = fs.promises.stat;
+    const origSync = fs.readdirSync;
+    let hung = 0;
+    const synced = [];
+    fs.promises.stat = (p, ...a) => (p.startsWith('Q:') ? (hung++, new Promise(() => {})) : origStat.call(fs.promises, p, ...a));
+    fs.readdirSync = (p, ...a) => { synced.push(String(p)); return origSync.call(fs, p, ...a); };
+    try {
+      for (let i = 0; i < 3; i++) assert.strictEqual((await epic.scanEgstore(['Q:\\a', 'Q:\\b', path.join(tmp, 'EGS')], { timeoutMs: 30 })).length, 1);
+      assert.strictEqual(hung, 1);
+      assert.ok(!synced.some((p) => p.includes('Plain')), 'подпапка без .egstore синхронно не читается');
+    } finally { fs.promises.stat = origStat; fs.readdirSync = origSync; }
+  });
+
   await test('Ревью #6: корень из *.item — родитель installPath (соседние игры без .item находятся)', async () => {
     const tmp = tmpRoot();
     const root = path.join(tmp, 'Epic Games');

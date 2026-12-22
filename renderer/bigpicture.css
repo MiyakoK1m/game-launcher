@@ -164,6 +164,18 @@ body.bp-on > aside, body.bp-on > main { display: none; }
 .bp-menu-list { display: flex; flex-direction: column; gap: 10px; }
 .bp-menu-list .bp-btn { width: 100%; }
 
+/* Игры «ПК»: выбор файла запуска, подтверждение, папки. Ниже подсказок (z-index 15), выше карточки игры */
+.bp-pc { position: absolute !important; inset: 0; z-index: 12 !important; background: rgba(3, 4, 7, .86); display: flex; align-items: center; justify-content: center; padding: 20px 0 76px; box-sizing: border-box; }
+.bp-pc-card { width: min(860px, 90vw); max-height: 100%; box-sizing: border-box; display: flex; flex-direction: column; background: #141821; border: 1px solid #2a3140; border-radius: 18px; padding: 24px 28px; }
+.bp-pc-card h2 { margin: 0; font-size: 28px; }
+.bp-pc-text { margin: 8px 0 0; font-size: 19px; color: #aab2c2; line-height: 1.4; overflow-wrap: anywhere; }
+.bp-pc-list { display: flex; flex-direction: column; gap: 8px; margin-top: 16px; min-height: 0; overflow-y: auto; padding: 4px 16px; scrollbar-width: none; }
+.bp-pc-list .bp-btn { flex: none; display: flex; flex-direction: column; gap: 2px; overflow-wrap: anywhere; padding: 12px 20px; }
+.bp-pc-list .bp-btn small { font-size: 16px; opacity: .75; }
+.bp-pc-list .bp-btn.info { background: transparent; border: 1px solid #2a3140; font-size: 19px; }
+.bp-pc-list .bp-btn.current { border: 2px solid #3ccf7a; }
+.bp-pc-list .bp-btn.focused { background: #fff; color: #0b0d12; transform: scale(1.02); }
+
 @media (max-height: 760px) {
   .bp-d-meta { margin-bottom: 18px; }
   .bp-d-actions { gap: 8px; }

@@ -3,6 +3,7 @@
 'use strict';
 const fs = require('fs');
 const path = require('path');
+const { normPath, within } = require('./scanners/folders');
 
 const KINDS = ['launch', 'launchExe', 'install', 'folder', 'store'];
 
@@ -36,6 +37,7 @@ function pickAction(games, req) {
   if (!KINDS.includes(req.kind)) throw new Error('Неизвестное действие');
   const g = findGame(games, req.key);
   if (!g) throw new Error('Игра не найдена в библиотеке — обновите её');
+  if (g.platform === 'pc') return pickPcAction(g, req.kind);
   let action = null;
   switch (req.kind) {
     case 'launch': action = g.installed ? g.launch : null; break;
@@ -57,6 +59,16 @@ function pickAction(games, req) {
     return { ...action, root: g.installPath, gameId: String(g.id) };
   }
   return action;
+}
+
+// Игра «ПК» (ADR 0004, раздел 8): только запуск своего exe и открытие папки. Права на запуск проверяет validatePcExe.
+function pickPcAction(g, kind) {
+  if (kind === 'folder' && g.installPath) return { type: 'folder', path: g.installPath };
+  if (kind === 'launch' && g.installed && g.launch && g.launch.type === 'exe') {
+    const info = g.pc || {};
+    return { type: 'exe', path: g.launch.path, cwd: g.launch.cwd, pc: { id: g.id, root: info.root || null, gameDir: g.installPath, manual: info.manual === true } };
+  }
+  throw new Error('Для этой игры такое действие недоступно');
 }
 
 // true, если target лежит строго внутри base (не равен base и не выходит наверх ни через «..», ни через другой диск).
@@ -96,6 +108,7 @@ function validateAction(action, fsApi = fs, ctx = {}) {
     if (!ok) throw fail('NOT_FOUND', 'Папка игры не найдена. Обновите библиотеку (Start → «Обновить библиотеку»).');
     return { type: 'folder', path: action.path };
   }
+  if (action.type === 'exe' && action.pc !== undefined) return validatePcExe(action, fsApi, ctx);
   if (action.type === 'exe') {
     if (typeof action.path !== 'string' || !/\.exe$/i.test(action.path)) throw fail('INVALID', 'Можно запускать только .exe');
     let ok = false;
@@ -111,6 +124,52 @@ function validateAction(action, fsApi = fs, ctx = {}) {
   }
   if (action.type === 'client') return validateClientAction(action, fsApi, ctx);
   throw fail('INVALID', 'Неизвестный тип действия');
+}
+
+const PC_GONE_TEXT = 'Папка этой игры удалена из списка. Обновите библиотеку.';
+
+// Запуск игры «ПК»: ctx.pc = { roots, manual } - текущее состояние хранилища, а не данные из записи игры (FS-39, FS-56).
+// Необязательные ctx.pc.isHung(path) - диск не отвечает; ctx.pc.checkExe(real) - годится ли раскрытый путь ручной игры.
+function validatePcExe(action, fsApi, ctx) {
+  const bad = (m) => fail('INVALID', m || 'Запуск разрешён только из папки игры');
+  const p = action.path;
+  const pc = action.pc || {};
+  const allowed = ctx && ctx.pc;
+  if (typeof p !== 'string' || p.includes('\0') || !/\.exe$/i.test(p)) throw bad('Можно запускать только .exe');
+  // Только локальный диск с буквой; вне Windows (тесты) - абсолютный путь.
+  const P = /^[A-Za-z]:[\\/]/.test(p) ? path.win32 : process.platform !== 'win32' && /^\/(?!\/)/.test(p) ? path.posix : null;
+  if (!P || !allowed) throw bad();
+  const n = normPath(p);
+  if (pc.manual) {
+    if (!allowed.manual.some((m) => normPath(m) === n)) throw bad(PC_GONE_TEXT);
+  } else {
+    if (typeof pc.root !== 'string' || !allowed.roots.some((r) => normPath(r) === normPath(pc.root))) throw bad(PC_GONE_TEXT);
+    if (typeof pc.gameDir !== 'string' || !within(normPath(pc.root), normPath(pc.gameDir))) throw bad();
+    if (n === normPath(pc.gameDir) || !within(normPath(pc.gameDir), n)) throw bad();
+  }
+  // Синхронные обращения к зависшему диску остановили бы всё окно.
+  if (allowed.isHung && allowed.isHung(p)) throw fail('NOT_FOUND', 'Диск недоступен. Проверьте, что он подключён и отвечает, и попробуйте ещё раз.');
+  let st;
+  try { st = fsApi.lstatSync(p); } catch { throw fail('NOT_FOUND', NOT_FOUND_TEXT); }
+  if (!st.isFile() || st.isSymbolicLink()) throw bad();
+  // Защита от junction, подложенного после обхода.
+  let real;
+  let realDir = null;
+  let realRoot = null;
+  try {
+    real = fsApi.realpathSync(p);
+    if (!pc.manual) {
+      realDir = fsApi.realpathSync(pc.gameDir);
+      realRoot = fsApi.realpathSync(pc.root); // саму выбранную папку разрешено задать ссылкой
+    }
+  } catch { throw fail('NOT_FOUND', NOT_FOUND_TEXT); }
+  if (!/\.exe$/i.test(real)) throw bad();
+  if (pc.manual) {
+    // Путь ведёт в другое место: повторяем правила добавления (Windows, %TEMP%, сам лаунчер, сеть).
+    if (normPath(real) !== n && !(allowed.checkExe && allowed.checkExe(real))) throw bad('Файл игры ведёт в недопустимое место');
+  } else if (!within(normPath(realRoot), normPath(realDir)) || !within(normPath(realDir), normPath(real))) throw bad();
+  // Запускаем ровно проверенный путь: подмена ссылки между проверкой и spawn на него не влияет.
+  return { type: 'exe', path: real, cwd: P.dirname(real) };
 }
 
 const samePath = (a, b) => typeof a === 'string' && typeof b === 'string' && path.resolve(a).replace(/[\\/]+$/, '').toLowerCase() === path.resolve(b).replace(/[\\/]+$/, '').toLowerCase();

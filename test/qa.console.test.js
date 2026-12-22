@@ -9,6 +9,7 @@ const { createPolicy } = require('../src/window-policy');
 const root = path.join(__dirname, '..');
 const preload = fs.readFileSync(path.join(root, 'preload.js'), 'utf8');
 const main = fs.readFileSync(path.join(root, 'main.js'), 'utf8');
+const pcService = fs.readFileSync(path.join(root, 'src', 'pc', 'service.js'), 'utf8'); // IPC «ПК» регистрируется там (pc.registerIpc)
 
 let passed = 0, failed = 0;
 const test = (name, fn) => {
@@ -17,7 +18,8 @@ const test = (name, fn) => {
 
 test('IPC: каждый invoke из preload.js имеет handle() в main.js и наоборот', () => {
   const inv = new Set([...preload.matchAll(/ipcRenderer\.invoke\('([\w-]+)'/g)].map((m) => m[1]));
-  const handled = new Set([...main.matchAll(/^handle\('([\w-]+)'/gm)].map((m) => m[1]));
+  const handled = new Set([...(main + pcService).matchAll(/^\s*handle\('([\w-]+)'/gm)].map((m) => m[1]));
+  assert.match(main, /^pc\.registerIpc\(handle\);/m);
   assert.deepStrictEqual([...inv].filter((c) => !handled.has(c)), [], 'invoke без handle');
   assert.deepStrictEqual([...handled].filter((c) => !inv.has(c)), [], 'handle без invoke в preload');
 });
@@ -29,7 +31,7 @@ test('IPC: каждое событие, которое слушает preload.js
 });
 
 test('IPC: preload не экспортирует методов обновлений и «свёрнутым»', () => {
-  assert.ok(!/update|hidden|updater/i.test(preload.replace(/onGenresUpdated|genres-updated/g, '')), 'в preload остались следы обновлений');
+  assert.ok(!/update|hidden|updater/i.test(preload.replace(/onGenresUpdated|genres-updated|onLibraryUpdated|library-updated/g, '')), 'в preload остались следы обновлений');
 });
 
 test('game-state: все состояния, которые шлёт main, обрабатывает renderer', () => {

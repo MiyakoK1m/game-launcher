@@ -17,12 +17,14 @@ function createHarness(opts = {}) {
   const userData = opts.userData || fs.mkdtempSync(path.join(os.tmpdir(), 'gl-main-'));
   const settingsFile = path.join(userData, 'settings.json');
   if (opts.settings) { fs.mkdirSync(userData, { recursive: true }); fs.writeFileSync(settingsFile, JSON.stringify(opts.settings)); }
+  for (const [name, data] of Object.entries(opts.userFiles || {})) { fs.mkdirSync(userData, { recursive: true }); fs.writeFileSync(path.join(userData, name), JSON.stringify(data)); }
   if (opts.libraryCache) { fs.mkdirSync(userData, { recursive: true }); fs.writeFileSync(path.join(userData, 'library-cache.json'), JSON.stringify(opts.libraryCache)); }
   if (opts.genresCacheRaw !== undefined) { fs.mkdirSync(userData, { recursive: true }); fs.writeFileSync(path.join(userData, 'genres-cache.json'), opts.genresCacheRaw); }
 
   const loginItems = (opts.loginItems || []).map((i) => ({ args: [], scope: 'user', enabled: true, ...i })); // записи Run, как их отдаёт Electron
   const loginCalls = [];
   const shellCalls = [];
+  const dialogCalls = [];
   const handlers = new Map();   // канал -> функция ipcMain.handle
   const appHandlers = {};       // события app
   const sent = [];              // [{channel, payload}] из webContents.send
@@ -59,6 +61,7 @@ function createHarness(opts = {}) {
     app: {
       requestSingleInstanceLock: () => true, quit: noop, getPath: () => userData, getVersion: () => '0.0.0-test', isPackaged: !!opts.portableFile,
       whenReady: () => Promise.resolve(), on: (ev, fn) => { appHandlers[ev] = fn; },
+      getFileIcon: async (p, o) => { if (!opts.getFileIcon) throw new Error('getFileIcon не настроен'); return opts.getFileIcon(p, o); },
       getApplicationNameForProtocol: (u) => (opts.protocolHandler ? opts.protocolHandler(u) : 'Handler'),
       getLoginItemSettings: (o = {}) => ({ launchItems: loginItems.filter((i) => !o.path || i.path.toLowerCase() === String(o.path).toLowerCase()) }),
       setLoginItemSettings: (o) => {
@@ -70,6 +73,7 @@ function createHarness(opts = {}) {
     },
     BrowserWindow: function BrowserWindow() { return win; },
     ipcMain: { handle: (ch, fn) => handlers.set(ch, fn) },
+    dialog: { showOpenDialog: async (w, o) => { dialogCalls.push(o); return opts.dialog ? opts.dialog(o) : { canceled: true, filePaths: [] }; } },
     shell: { openExternal: async (u) => { shellCalls.push(['openExternal', u]); if (opts.openExternal) return opts.openExternal(u); }, openPath: async (p) => { shellCalls.push(['openPath', p]); return ''; } },
     safeStorage: { isEncryptionAvailable: () => true, encryptString: (s) => Buffer.from('ENC:' + s), decryptString: (b) => String(b).replace(/^ENC:/, '') },
     session: { fromPartition: () => ({ clearStorageData: async () => {} }) },
@@ -85,7 +89,8 @@ function createHarness(opts = {}) {
   const { annotate } = require('../../src/genres');
   const fakeLibrary = {
     ...library,
-    scanAll: async (_settings, { steamCache } = {}) => {
+    scanAll: async (_settings, { steamCache, pcEpicDirs } = {}) => {
+      if (opts.onScan) await opts.onScan({ pcEpicDirs });
       const groups = [];
       let extra = [];
       if (opts.galaxyDb) {
@@ -134,7 +139,7 @@ function createHarness(opts = {}) {
 
   const event = (over = {}) => ({ sender: webContents, senderFrame: { url: FILE_URL }, ...over });
   return {
-    userData, fetches, sent, win, handlers, appHandlers, loginItems, loginCalls, shellCalls, winHandlers, winCalls, wcCalls, powerHandlers,
+    userData, fetches, sent, win, handlers, appHandlers, loginItems, loginCalls, shellCalls, dialogCalls, winHandlers, winCalls, wcCalls, powerHandlers,
     file: (n) => path.join(userData, n),
     // Дожидается whenReady().then(...) и показа окна (запускает таймер жанров).
     async ready() { await new Promise((r) => setImmediate(r)); if (winOnce['ready-to-show']) winOnce['ready-to-show'](); },

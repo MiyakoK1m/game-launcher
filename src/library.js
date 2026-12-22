@@ -61,7 +61,7 @@ function merge(groups, extra = []) {
 }
 
 // steamCache — кеш жанров Steam (см. src/genres/index.js); по умолчанию пустой: жанры только из Galaxy.
-async function scanAll(settings, { catalogCache, saveEpicAuth, log = () => {}, steamCache } = {}) {
+async function scanAll(settings, { catalogCache, saveEpicAuth, log = () => {}, steamCache, pcEpicDirs = [] } = {}) {
   log('Читаю реестр Windows…');
   const registry = await readRegistry();
   const rockstarDirs = (registry.rockstar || []).map((r) => r.InstallFolderEpic).filter((p) => typeof p === 'string' && /^[A-Za-z]:[\\/]/.test(p));
@@ -69,7 +69,7 @@ async function scanAll(settings, { catalogCache, saveEpicAuth, log = () => {}, s
   const [s, e, g] = await Promise.all([
     steam.scan({ regSteamPath: registry.steamPath, apiKey: settings.steamApiKey, steamId: settings.steamId }),
     epic.scan({
-      auth: settings.epicAuth, catalogCache, saveAuth: saveEpicAuth, extraDirs: settings.extraGameDirs || [], rockstarDirs,
+      auth: settings.epicAuth, catalogCache, saveAuth: saveEpicAuth, extraDirs: [...(settings.extraGameDirs || []), ...pcEpicDirs], rockstarDirs,
       drives: registry.drives, launcherInstalled: !!epic.launcherExeFromCommand(registry.epicCommand),
     }),
     gog.scan({ regGames: registry.gog, galaxyClient: registry.galaxyClient }),

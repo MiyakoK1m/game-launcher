@@ -57,7 +57,7 @@ function writeFileAtomic(filePath, data) {
 }
 
 // Удаляет остатки наших временных файлов (после аварийного завершения). Только известные имена: <файл>.json.<pid>.tmp.
-const STALE_TMP_RE = /^(settings|library-cache|epic-catalog|ui-state|genres-cache)\.json\.\d+\.tmp$/;
+const STALE_TMP_RE = /^(settings|library-cache|epic-catalog|ui-state|genres-cache|pc-games|pc-scan-cache|pc-icons)\.json\.\d+\.tmp$/;
 function cleanStaleTmp(dir) {
   let n = 0;
   let names;

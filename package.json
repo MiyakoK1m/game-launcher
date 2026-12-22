@@ -8,7 +8,7 @@
   "license": "MIT",
   "scripts": {
     "start": "electron .",
-    "test": "node test/run.js && node test/egstore.test.js && node test/search.test.js && node test/main.genres.test.js && node test/main.autostart.test.js && node test/window-policy.test.js && node test/startup-log.test.js && node test/foreground.test.js && node test/user32.test.js && node test/qa.gamepad.test.js && node test/main.run.test.js && node test/portable.test.js && node test/docs.search.test.js && node test/check-portable.test.js && node test/qa.console.test.js",
+    "test": "node test/run.js && node test/egstore.test.js && node test/search.test.js && node test/main.genres.test.js && node test/main.autostart.test.js && node test/window-policy.test.js && node test/startup-log.test.js && node test/foreground.test.js && node test/user32.test.js && node test/qa.gamepad.test.js && node test/main.run.test.js && node test/portable.test.js && node test/docs.search.test.js && node test/check-portable.test.js && node test/qa.console.test.js && node test/folders.test.js && node test/pc-store.test.js && node test/pc-compose.test.js && node test/pc-service.test.js && node test/pc-recheck.test.js && node test/pc-icons.test.js && node test/qa.pc.test.js",
     "dist": "electron-builder --win --publish never"
   },
   "dependencies": {

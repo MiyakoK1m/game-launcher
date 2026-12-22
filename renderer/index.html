@@ -149,11 +149,24 @@
       </div>
 
       <div class="set-block">
-        <h3>Папки с играми</h3>
+        <h3>Папки с играми (Epic)</h3>
         <p class="hint">Если игры Epic установлены без Epic Games Launcher (например, C:\EGS), добавьте папку здесь. По одной папке в строке, до 20. Поиск идёт на один уровень вглубь: добавляйте папку, внутри которой лежат папки игр, или саму папку игры.</p>
         <label>Дополнительные папки
           <textarea id="sGameDirs" rows="3" spellcheck="false" placeholder="C:\EGS&#10;D:\Game\Epic Games"></textarea>
         </label>
+      </div>
+
+      <div class="set-block hidden" id="pcBlock">
+        <h3><span class="dot" style="--c: var(--pc)"></span>Игры без лаунчера</h3>
+        <p class="hint">Отдельный список для игр, установленных без лаунчера (платформа «ПК»). Изменения здесь применяются сразу.</p>
+        <p class="hint hidden" id="pcEmpty">Добавьте папку, внутри которой лежат папки игр, например D:\Games. Одна подпапка — одна игра. Если выбрать папку самой игры, она добавится как одна игра.</p>
+        <ul id="pcFolders" class="pc-list" aria-label="Папки с играми без лаунчера"></ul>
+        <div class="row pc-add">
+          <button type="button" class="btn" id="btnPcAddFolder">Добавить папку</button>
+          <button type="button" class="btn" id="btnPcAddExe">Добавить игру (.exe)</button>
+        </div>
+        <div id="pcManualWrap" class="hidden"><h4>Добавленные вручную</h4><ul id="pcManual" class="pc-list"></ul></div>
+        <div id="pcExcludedWrap" class="hidden"><h4>Скрытые («Это не игра»)</h4><ul id="pcExcluded" class="pc-list"></ul></div>
       </div>
 
       <div class="set-block">
@@ -164,6 +177,15 @@
       <div class="actions">
         <button class="btn primary" id="btnSaveSettings">Сохранить и обновить</button>
       </div>
+    </div>
+  </div>
+
+  <!-- Окно поверх карточки игры «ПК»: выбор файла запуска, переименование, подтверждение -->
+  <div id="pcDialog" class="modal hidden" aria-labelledby="pcDTitle">
+    <div class="modal-card pc-dialog-card">
+      <button class="close" data-close aria-label="Закрыть">✕</button>
+      <h2 id="pcDTitle"></h2>
+      <div id="pcDBody"></div>
     </div>
   </div>
 
@@ -210,6 +232,14 @@
       </div>
     </div>
 
+    <div id="bpPc" class="bp-pc hidden" role="dialog" aria-modal="true" aria-labelledby="bpPcTitle">
+      <div class="bp-pc-card">
+        <h2 id="bpPcTitle"></h2>
+        <p id="bpPcText" class="bp-pc-text"></p>
+        <div id="bpPcList" class="bp-pc-list"></div>
+      </div>
+    </div>
+
     <div id="bpFmenu" class="bp-fmenu hidden" role="dialog" aria-modal="true" aria-labelledby="bpFmTitle">
       <div class="bp-fmenu-card">
         <h2 id="bpFmTitle"></h2>
@@ -238,6 +268,7 @@
 
   <script src="lib/search.js"></script>
   <script src="app.js"></script>
+  <script src="pc.js"></script>
   <script src="bigpicture.js"></script>
 </body>
 </html>

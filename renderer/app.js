@@ -9,6 +9,7 @@ const PLATFORMS = {
   xbox: { name: 'Xbox', short: 'XBOX' },
   amazon: { name: 'Amazon Games', short: 'AMAZON' },
   rockstar: { name: 'Rockstar', short: 'R★' },
+  pc: { name: 'ПК', short: 'ПК' }, // игры без лаунчера (ADR 0004)
 };
 const pinfo = (p) => PLATFORMS[p] || { name: p, short: p.toUpperCase() };
 
@@ -83,8 +84,13 @@ function toast(msg, err = false) {
 
 const ipcMsg = (e) => String((e && e.message) || e).replace(/^Error invoking remote method '[\w-]+': (Error: )?/, '');
 
+// Значок exe (игры «ПК»): только PNG в data:-ссылке, всё остальное игнорируется.
+const ICON_RE = /^data:image\/png;base64,[A-Za-z0-9+/=]+$/;
+const hasIcon = (g) => typeof g.icon === 'string' && ICON_RE.test(g.icon);
 function coverHtml(g) {
-  const ph = `<div class="ph">${esc(g.title)}</div>`;
+  const ph = !g.cover && hasIcon(g)
+    ? `<div class="ph has-icon"><img class="gicon" src="${g.icon}" alt=""><span>${esc(g.title)}</span></div>`
+    : `<div class="ph">${esc(g.title)}</div>`;
   if (!g.cover) return ph;
   const fb = g.coverFallback ? ` data-fallback="${esc(g.coverFallback)}"` : '';
   return `${ph}<img src="${esc(g.cover)}"${fb} loading="lazy" alt="">`;
@@ -533,9 +539,14 @@ async function run(g, kind) {
 }
 
 let detailOpener = null; // ключ карточки, с которой открыли подробности (для возврата фокуса)
-function openDetail(g) {
-  const op = document.activeElement && document.activeElement.closest ? document.activeElement.closest('.card') : null;
-  detailOpener = op ? op.dataset.key : null;
+function openDetail(g, refresh = false) { // refresh: перерисовать уже открытую карточку, сохранив фокус
+  const act = document.activeElement;
+  const keepAct = refresh && act && $('#dActions').contains(act) ? act.dataset.act : null;
+  if (!refresh) {
+    const op = act && act.closest ? act.closest('.card') : null;
+    detailOpener = op ? op.dataset.key : null;
+  }
+  $('#detail').dataset.key = keyOf(g);
   const p = pinfo(g.platform);
   $('#dCover').innerHTML = coverHtml(g);
   $('#dTitle').textContent = g.title;
@@ -546,7 +557,7 @@ function openDetail(g) {
     ['Время в игре', fmtTime(g.playtime)],
     ['Последний запуск', g.lastPlayed || recent[keyOf(g)] ? new Date(Math.max(g.lastPlayed || 0, recent[keyOf(g)] || 0)).toLocaleDateString('ru-RU') : null],
     ['Папка', g.installPath],
-    ['ID', g.id],
+    ['ID', g.platform === 'pc' ? null : g.id], // у игр «ПК» это внутренний хэш
   ].filter(([, v]) => v);
   $('#dMeta').innerHTML = meta.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('');
 
@@ -562,10 +573,25 @@ function openDetail(g) {
     const b = document.createElement('button');
     b.className = cls;
     b.textContent = label;
+    b.dataset.act = kind;
     b.onclick = () => run(g, kind);
     box.appendChild(b);
   }
-  if (!acts.length) box.innerHTML = `<span class="muted">Откройте ${esc(p.name)}, чтобы установить игру.</span>`;
+  const extra = typeof pcActions === 'function' ? pcActions(g) : [];
+  for (const x of extra) {
+    const b = document.createElement('button');
+    b.className = 'btn';
+    b.textContent = x.label;
+    b.dataset.act = x.act;
+    b.onclick = () => PC_DIALOGS[x.act](g);
+    box.appendChild(b);
+  }
+  if (!acts.length && !extra.length) box.innerHTML = `<span class="muted">Откройте ${esc(p.name)}, чтобы установить игру.</span>`;
+  if (refresh) {
+    const b = keepAct && box.querySelector(`[data-act="${keepAct}"]`);
+    if (b) b.focus();
+    return;
+  }
   showModal($('#detail'), box.querySelector('button') || $('#detail .close'));
 }
 
@@ -594,6 +620,7 @@ function applyLibrary(lib) {
   if (lib.detectedSteamId) $('#sSteamId').placeholder = lib.detectedSteamId;
   renderAll();
   if (snap) bpAfterLibrary(snap);
+  if (typeof pcAfterLibrary === 'function') pcAfterLibrary();
   warmSearchIndex();
 }
 // Индекс поиска строим в простое: первый символ запроса не платит за его построение.
@@ -1001,6 +1028,7 @@ function closeModal(m) {
   }
   m._returnTo = null;
   if (m.id === 'settings') disarmClear();
+  if (m.id === 'pcDialog' && typeof pcDialogClosed === 'function') pcDialogClosed(m);
 }
 // Модальное окно: фокус внутрь, role=dialog, Tab не уходит за окно (ловушка фокуса в keydown/focusin ниже).
 const FOCUSABLE = 'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])';
@@ -1025,7 +1053,7 @@ document.addEventListener('keydown', (e) => {
   const open = [...document.querySelectorAll('.modal')].filter((m) => !m.classList.contains('hidden'));
   if (e.key === 'Escape') {
     if (genreClear.armed) { disarmClear(); return; } // Esc отменяет подтверждение очистки кеша
-    if (open.length) { open.forEach(closeModal); return; }
+    if (open.length) { closeModal(open[open.length - 1]); return; } // только верхнее окно
     if (typeof bp !== 'undefined' && bp.active) return;
     const a = document.activeElement;
     if (a === searchEl) { if (searchEl.value) setQuery('', false); else searchEl.blur(); } else if (a && a.classList && a.classList.contains('card')) searchEl.focus();
@@ -1057,7 +1085,12 @@ let resizeT = 0;
 window.addEventListener('resize', () => { clearTimeout(resizeT); resizeT = setTimeout(() => { if (!$('#filterBar').classList.contains('hidden')) fitGenreChips(); }, 120); });
 
 $('#btnScan').onclick = () => scan();
-$('#btnSettings').onclick = () => { showModal($('#settings')); loadAutostart(); loadAppInfo(); loadUnblock(); loadGenres(); };
+function openSettings(focusEl) {
+  if (typeof pcRenderSettings === 'function') { pcRenderSettings(); pcLoadFolders(); }
+  showModal($('#settings'), focusEl);
+  loadAutostart(); loadAppInfo(); loadUnblock(); loadGenres();
+}
+$('#btnSettings').onclick = () => openSettings();
 $('#btnSaveSettings').onclick = async () => {
   const patch = { steamId: $('#sSteamId').value, extraGameDirs: $('#sGameDirs').value.split(/\r?\n/) };
   if ($('#sApiKey').value.trim()) patch.steamApiKey = $('#sApiKey').value;

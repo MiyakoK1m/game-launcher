@@ -1241,5 +1241,44 @@ const test = async (name, fn) => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
+  await test('Actions «ПК»: pickAction - только запуск и папка; validatePcExe (FS-39, FS-40, FS-56)', () => {
+    const base = fs.realpathSync(mkTmp('gl-pc-run-'));
+    const root = path.join(base, 'Games'); const dir = path.join(root, 'A'); const sub = path.join(dir, 'bin');
+    fs.mkdirSync(sub, { recursive: true });
+    const exe = path.join(sub, 'a.exe'); fs.writeFileSync(exe, 'x');
+    const outside = path.join(root, 'out.exe'); fs.writeFileSync(outside, 'x');
+    const rec = { platform: 'pc', id: 'd0000000000000001', installed: true, installPath: dir, launch: { type: 'exe', path: exe, cwd: sub }, pc: { root, manual: false } };
+    const key = 'pc:d0000000000000001';
+    const picked = actions.pickAction([rec], { key, kind: 'launch' });
+    assert.deepStrictEqual(picked, { type: 'exe', path: exe, cwd: sub, pc: { id: rec.id, root, gameDir: dir, manual: false } });
+    assert.deepStrictEqual(actions.pickAction([rec], { key, kind: 'folder' }), { type: 'folder', path: dir });
+    for (const kind of ['launchExe', 'install', 'store']) assert.throws(() => actions.pickAction([rec], { key, kind }), /недоступно/, kind);
+    assert.throws(() => actions.pickAction([{ ...rec, launch: { type: 'url', url: 'steam://rungameid/1' } }], { key, kind: 'launch' }), /недоступно/);
+    const ctx = { pc: { roots: [root], manual: [] } };
+    assert.deepStrictEqual(actions.validateAction({ ...picked, cwd: base }, fs, ctx), { type: 'exe', path: exe, cwd: sub }, 'рабочая папка - папка exe');
+    const code = (patch, info, c = ctx) => {
+      try { actions.validateAction({ ...picked, ...patch, pc: { ...picked.pc, ...info } }, fs, c); return 'ok'; } catch (e) { return e.code; }
+    };
+    assert.strictEqual(code({}, {}, {}), 'INVALID', 'нет ctx.pc');
+    assert.strictEqual(code({}, {}, { pc: { roots: [], manual: [] } }), 'INVALID', 'папку удалили из списка');
+    assert.strictEqual(code({ path: outside }, {}), 'INVALID', 'exe вне папки игры');
+    assert.strictEqual(code({}, { gameDir: base }), 'INVALID', 'папка игры вне выбранной');
+    assert.strictEqual(code({ path: path.join(sub, '..', '..', 'out.exe') }, {}), 'INVALID', '«..»');
+    const txt = path.join(sub, 'a.txt'); fs.writeFileSync(txt, 'x');
+    assert.strictEqual(code({ path: txt }, {}), 'INVALID');
+    assert.strictEqual(code({ path: path.join(sub, 'none.exe') }, {}), 'NOT_FOUND');
+    assert.strictEqual(code({ path: '\\\\srv\\a.exe' }, {}), 'INVALID');
+    const link = path.join(sub, 'link.exe');
+    let linked = true;
+    try { fs.symlinkSync(outside, link); } catch { linked = false; } // в Windows без прав ссылку не создать
+    if (linked) assert.strictEqual(code({ path: link }, {}), 'INVALID', 'ссылка вместо файла');
+    let dirLinked = true;
+    try { fs.symlinkSync(base, path.join(dir, 'jump'), 'junction'); } catch { dirLinked = false; }
+    if (dirLinked) assert.strictEqual(code({ path: path.join(dir, 'jump', 'Games', 'out.exe') }, {}), 'INVALID', 'junction наружу');
+    // Ручная игра
+    assert.strictEqual(code({ path: outside }, { manual: true, root: null, gameDir: root }), 'INVALID', 'не в списке ручных');
+    assert.strictEqual(code({ path: outside }, { manual: true, root: null, gameDir: root }, { pc: { roots: [], manual: [outside] } }), 'ok');
+  });
+
   console.log(`\n${passed} passed`);
 })();

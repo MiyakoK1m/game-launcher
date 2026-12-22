@@ -1,5 +1,5 @@
 'use strict';
-const { app, BrowserWindow, ipcMain, shell, safeStorage, session, Tray, Menu, Notification, nativeImage, screen, powerMonitor } = require('electron');
+const { app, BrowserWindow, ipcMain, shell, dialog, safeStorage, session, Tray, Menu, Notification, nativeImage, screen, powerMonitor } = require('electron');
 const { spawn } = require('child_process');
 const os = require('os');
 const fs = require('fs');
@@ -17,6 +17,8 @@ const { GenreCache, writeFileAtomic, cleanStaleTmp } = require('./src/genres/cac
 const { createQueue } = require('./src/genres/queue');
 const { annotate } = require('./src/genres');
 const canon = require('./src/genres/canon');
+const { createPcService } = require('./src/pc/service');
+const { sysDirsFromEnv } = require('./src/pc/store');
 
 // Один экземпляр: второй запуск только показывает уже открытое окно.
 const gotLock = app.requestSingleInstanceLock();
@@ -34,8 +36,13 @@ const RELEASES_URL = 'https://github.com/MiyakoK1m/game-launcher/releases';
 const dataDir = () => app.getPath('userData');
 const file = (n) => path.join(dataDir(), n);
 
+// Кеши игр «ПК» не разбираем, если они раздуты: долгий JSON.parse задержал бы старт.
+const MAX_JSON_BYTES = { 'pc-scan-cache.json': 16 * 1024 * 1024, 'pc-icons.json': 12 * 1024 * 1024 };
 function readJson(name, def) {
-  try { return JSON.parse(fs.readFileSync(file(name), 'utf8')); } catch { return def; }
+  try {
+    if (MAX_JSON_BYTES[name] && fs.statSync(file(name)).size > MAX_JSON_BYTES[name]) return def;
+    return JSON.parse(fs.readFileSync(file(name), 'utf8'));
+  } catch { return def; }
 }
 // Атомарная запись (tmp + fsync + rename): сбой посреди записи не портит прежний файл. compact — без отступов (большие кеши).
 function writeJson(name, data, { compact = false } = {}) {
@@ -363,30 +370,65 @@ function handle(channel, fn) {
 
 // Копия библиотеки в памяти: действия над играми берём отсюда, а не из renderer.
 let library = null; // загружается из library-cache.json при старте приложения
+let platformLib = null; // то же без игр «ПК»: последний результат сканирования платформ
+// Игры без лаунчера в выбранных папках (ADR 0004).
+const pc = createPcService({
+  fsApi: cleanupFs(), // original-fs: app.asar в папках игр - файл, а не каталог
+  file, readJson, writeAtomic: writeFileAtomic, dialog, autostart: IS_AUTOSTART,
+  sysDirs: sysDirsFromEnv(process.env, { tmpdir: os.tmpdir(), self: [PORTABLE_FILE, process.execPath], realpath: fs.realpathSync }),
+  getPlatformLib: () => platformLib,
+  getWindow: () => win,
+  beforeDialog: () => windowEvent('externalAction', { kind: 'modal' }),
+  isBigPicture: () => policy.bigPicture,
+  onLibraryChanged: (lib) => { library = lib; saveLibrarySoon(); send('library-updated', lib); },
+  onFoldersChanged: (s) => send('pc-folders', s),
+  onEpicDirsChanged: () => rescanPlatforms(),
+  getFileIcon: (p, o) => app.getFileIcon(p, o),
+  onIcons: (list) => { send('game-icons', list); saveLibrarySoon(); },
+  log: (...a) => console.error(...a),
+});
 
 let scanning = null;
-async function runScan() {
+let rescanWanted = false; // папки Epic изменились во время скана: повторить после него
+// Фоновый платформенный скан после обхода папок «ПК». Сами папки заново не обходим - иначе был бы цикл.
+function rescanPlatforms() {
+  if (scanning) { rescanWanted = true; return; }
+  runScan({ background: true }).then((lib) => send('library-updated', lib)).catch((e) => console.error('Обновление библиотеки:', e));
+}
+let pcRescanWanted = false; // «Обновить библиотеку»: после скана обойти и папки «ПК»
+async function runScan({ background = false } = {}) {
+  if (!background) pcRescanWanted = true; // даже если присоединяемся к уже идущему фоновому скану
   if (scanning) return scanning;
   scanning = (async () => {
     const settings = loadSettings();
     const catalogCache = readJson('epic-catalog.json', {});
     const result = await scanAll(settings, {
       catalogCache,
+      pcEpicDirs: pc.epicDirs(), // установки Epic (.egstore), найденные обходом папок «игр без лаунчера»
       steamCache: genresCache ? genresCache.asFile() : undefined,
       saveEpicAuth: async (auth) => {
         const s = loadSettings();
         s.epicAuth = auth ? { ...s.epicAuth, ...auth } : null;
         saveSettings(s);
       },
-      log: (m) => win && win.webContents.send('scan-progress', m),
+      log: (m) => !background && win && win.webContents.send('scan-progress', m),
     });
     try { writeJson('epic-catalog.json', catalogCache); } catch (e) { console.error('Кеш каталога Epic:', e); } // сбой записи кеша не ломает скан
     if (genresCache) annotate(result.games, { steamCache: genresCache.asFile() }); // кеш мог пополниться за время скана
-    library = result;
+    platformLib = result;
+    library = pc.compose(result);
     try { saveLibraryNow(); } catch (e) { libraryDirty = true; console.error('Кеш библиотеки:', e); } // скан удался, даже если кеш не записался
-    return result;
+    return library;
   })();
-  try { const r = await scanning; startGenreFetch(); return r; } finally { scanning = null; }
+  try {
+    const r = await scanning;
+    startGenreFetch();
+    if (pcRescanWanted) { pcRescanWanted = false; pc.rescanAll(); }
+    return r;
+  } finally {
+    scanning = null;
+    if (rescanWanted) { rescanWanted = false; rescanPlatforms(); }
+  }
 }
 
 // ---- Жанры Steam: фоновая загрузка, кеш, события для renderer ----
@@ -584,7 +626,7 @@ function spawnChecked(file, args, opts, onTimeout) {
 handle('run', async (_e, req) => {
   const key = req && typeof req.key === 'string' ? req.key : '';
   let action;
-  try { action = actions.validateAction(actions.pickAction(library && library.games, req), undefined, { galaxyClient: library && library.galaxyClient }); } catch (e) { return actions.describeActionError(e); }
+  try { action = actions.validateAction(actions.pickAction(library && library.games, req), undefined, { galaxyClient: library && library.galaxyClient, pc: pc.ctxForValidate() }); } catch (e) { return actions.describeActionError(e); }
   const isGame = GAME_KINDS.includes(req.kind);
   const guarded = isGame || req.kind === 'install'; // от двойного нажатия «пока идёт запрос» защищаем и установку
   if (guarded) {
@@ -689,6 +731,7 @@ handle('clear-genre-cache', () => {
   sendProgress(genresQueue.getProgress());
   return genresState();
 });
+pc.registerIpc(handle); // папки и игры «ПК»
 handle('quit-app', () => { quitting = true; app.quit(); return true; });
 
 handle('minimize-window', () => { windowEvent('minimize'); return true; });
@@ -708,6 +751,7 @@ app.on('before-quit', () => {
   quitting = true;
   try { genresQueue.cancel(); } catch (e) { console.error('Очередь жанров:', e); }
   try { if (genresCache) genresCache.flush(); } catch (e) { console.error('Кеш жанров:', e); }
+  pc.abortAll();
   flushLibrarySave();
 });
 // Через 60 с после старта убираем папки распаковки прежних версий portable в %TEMP% (ADR 6.2); в фоне, ошибки в журнал.
@@ -731,7 +775,15 @@ function watchSystemEvents() {
     for (const ev of ['display-added', 'display-removed', 'display-metrics-changed']) screen.on(ev, changed);
   } catch (e) { console.error('Системные события окна:', e); }
 }
+// Игры «ПК» видны сразу из сохранённого (FS-44): платформенная часть кеша + кеш обхода папок.
+function loadPcGames() {
+  pc.load();
+  const games = library && Array.isArray(library.games) ? library.games : null;
+  platformLib = games ? { ...library, games: games.filter((g) => g.platform !== 'pc') } : null;
+  library = pc.compose(platformLib) || library;
+}
+
 if (gotLock) {
-  app.whenReady().then(() => { startupLog.log('start'); cleanStaleTmp(dataDir()); try { require('./src/scanners/gog').preloadWasm(); } catch (e) { console.error('sql-wasm:', e && e.message); } library = readJson('library-cache.json', null); syncAutostart(); genresCache = new GenreCache(file('genres-cache.json')).load(); createWindow(); watchSystemEvents(); scheduleTmpCleanup(); });
+  app.whenReady().then(() => { startupLog.log('start'); cleanStaleTmp(dataDir()); try { require('./src/scanners/gog').preloadWasm(); } catch (e) { console.error('sql-wasm:', e && e.message); } library = readJson('library-cache.json', null); loadPcGames(); syncAutostart(); genresCache = new GenreCache(file('genres-cache.json')).load(); createWindow(); watchSystemEvents(); scheduleTmpCleanup(); });
   app.on('window-all-closed', () => app.quit());
 }

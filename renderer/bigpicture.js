@@ -23,6 +23,7 @@ const bp = {
   blurred: false, // окно теряло фокус: зажатые тогда кнопки не считаются новым нажатием
   clock: null,
   launch: null, // оверлей запуска: { key, game, mode: 'wait' | 'error', hint, timer }
+  pc: null, // оверлей игр «ПК»: { kind: 'cands' | 'confirm' | 'folders', title, text, items, focus, busy }
   // Экран поиска (см. раздел «Search» ниже). open — поиск открыт (может быть перекрыт экраном игры или меню).
   search: {
     open: false, q: '', lang: 'ru', zone: 'keys', // zone: keys | chips | results
@@ -101,7 +102,8 @@ function bpShowScreen() {
 function bpSnapshot() {
   const t = bpTabs()[bp.tab];
   const g = bp.list[bp.focus];
-  return { tabId: t && t.id, key: g ? keyOf(g) : null, detailKey: bp.screen === 'detail' && bp.game ? keyOf(bp.game) : null };
+  const onDetail = bp.screen === 'detail' || (bp.screen === 'menu' && bp.prevScreen === 'detail'); // меню поверх карточки: тоже обновляем её
+  return { tabId: t && t.id, key: g ? keyOf(g) : null, detailKey: onDetail && bp.game ? keyOf(bp.game) : null };
 }
 function bpAfterLibrary(snap) {
   const tabs = bpTabs();
@@ -110,13 +112,17 @@ function bpAfterLibrary(snap) {
   bp.list = bpList(tabs[bp.tab]);
   const gi = snap.key ? bp.list.findIndex((g) => keyOf(g) === snap.key) : -1;
   if (gi >= 0) bp.focus = gi;
-  if (bp.screen === 'detail') {
+  const underMenu = bp.screen === 'menu' && bp.prevScreen === 'detail';
+  if (bp.screen === 'detail' || underMenu) {
     const g = state.games.find((x) => keyOf(x) === snap.detailKey);
     if (g) { const f = bp.detailFocus; bpBuildDetail(g); bp.detailFocus = Math.min(f, bp.detailActions.length - 1); }
+    else if (underMenu) bp.prevScreen = bp.search.open ? 'search' : 'library';
     else bp.screen = bp.search.open ? 'search' : 'library';
   }
+  // выбор файла / подтверждение для игры, которой больше нет, закрываем
+  if (bp.pc && bp.pc.key && !state.games.some((x) => keyOf(x) === bp.pc.key)) bpPcClose();
   bpRender();
-  if (bp.screen === 'detail') bpDetailFocus();
+  if (bp.screen === 'detail' || underMenu) bpDetailFocus();
   if (bp.search.open) bpRefreshSearch(true); // библиотека изменилась: пересчитываем выдачу, фокус по игре
 }
 
@@ -144,6 +150,7 @@ function bpBuildDetail(g) {
   if (!g.installed && g.install) acts.push({ label: `Установить в ${p.name}`, cls: 'primary', kind: 'install' });
   if (g.installPath) acts.push({ label: 'Открыть папку', kind: 'folder' });
   if (g.store) acts.push({ label: 'Страница в магазине', kind: 'store' });
+  for (const x of pcActions(g)) if (!x.normalOnly) acts.push({ label: x.label, pc: x.act }); // переименование - только в обычном режиме
   acts.push({ label: 'Назад', back: true });
   bp.detailActions = acts;
   bp.detailFocus = 0;
@@ -180,6 +187,7 @@ const bpAutostartText = () => (autostartState.blockedBySystem ? 'отключё�
 const MENU_BASE = [
   { label: 'Обновить библиотеку', fn: () => { bpCloseMenu(); toast('Сканирую…'); scan(); } },
   { label: 'Обычный режим', fn: () => bpExit() },
+  { label: 'Игры без лаунчера', need: 'getPcFolders', fn: () => { bpCloseMenu(); bpPcOpenFolders(); } },
   { label: 'Запуск с Windows', need: 'setAutostart', state: bpAutostartText, fn: () => {
     if (!autostartState.loaded) return toast('Состояние ещё загружается…');
     if (!autostartState.supported) return toast('Автозапуск доступен только в Windows', true);
@@ -223,7 +231,8 @@ function bpHints() {
     detail: [['A', 'Выбрать'], ['B', 'Назад'], ['Start', 'Меню']],
     menu: [['A', 'Выбрать'], ['B', 'Закрыть']],
   }[bp.screen];
-  const list = !pad && bp.screen !== 'search' ? BP_KEY_HINTS[bp.screen] : h;
+  let list = !pad && bp.screen !== 'search' ? BP_KEY_HINTS[bp.screen] : h;
+  if (bp.pc) list = pad ? [['A', 'Выбрать'], ['B', 'Назад']] : [['Enter', 'Выбрать'], ['Esc', 'Назад']];
   const notice = bpNoticeText();
   let html = notice ? `<span class="bp-notice" role="status">${esc(notice)}</span>` : '';
   html += list.map(([k, t]) => `<span class="bp-hint"><kbd class="k-${k.replace(/\W/g, '')}">${esc(k)}</kbd>${t ? ` ${esc(t)}` : ''}</span>`).join('');
@@ -327,6 +336,157 @@ function bpOnGameState(ev) {
 }
 if (typeof window.api.onGameState === 'function') window.api.onGameState(bpOnGameState);
 
+/* ---------- игры «ПК»: выбор файла запуска, подтверждение, папки (всё управляется геймпадом) ---------- */
+
+function bpPcRender() {
+  const m = bp.pc;
+  const root = $('#bpPc');
+  root.classList.toggle('hidden', !m);
+  if (!m) return;
+  $('#bpPcTitle').textContent = m.title;
+  $('#bpPcText').textContent = m.text || '';
+  $('#bpPcText').classList.toggle('hidden', !m.text);
+  m.focus = Math.max(0, Math.min(m.focus, m.items.length - 1));
+  $('#bpPcList').innerHTML = m.items.map((it, i) => `<button type="button" class="bp-btn${it.info ? ' info' : ''}${it.current ? ' current' : ''}${i === m.focus ? ' focused' : ''}" data-p="${i}" tabindex="-1">
+    <span>${esc(it.label)}</span>${it.sub ? `<small>${esc(it.sub)}</small>` : ''}</button>`).join('');
+  const el = $('#bpPcList .focused');
+  if (el) el.scrollIntoView({ block: 'nearest' });
+}
+
+function bpPcOpen(m) {
+  bp.pc = { text: '', items: [], focus: 0, busy: false, ...m };
+  bpPcRender();
+  bpHints();
+  return bp.pc;
+}
+
+function bpPcClose() {
+  if (!bp.pc) return;
+  bp.pc = null;
+  bpPcRender();
+  if (bp.active) bpHints();
+}
+
+// B: из списка папок - назад в меню, из остального - на карточку игры.
+function bpPcBack() {
+  const folders = bp.pc.kind === 'folders';
+  bpPcClose();
+  if (!folders) return;
+  bpOpenMenu();
+  bp.menuFocus = Math.max(0, menuItems().findIndex((x) => x.need === 'getPcFolders'));
+  bpMenuRender();
+}
+
+function bpPcInput(cmd) {
+  const m = bp.pc;
+  const n = m.items.length;
+  if (cmd === 'b' || cmd === 'start') return bpPcBack();
+  if (!n) return null;
+  if (cmd === 'up' || cmd === 'left') { m.focus = (m.focus + n - 1) % n; return bpPcRender(); }
+  if (cmd === 'down' || cmd === 'right') { m.focus = (m.focus + 1) % n; return bpPcRender(); }
+  const it = m.items[m.focus];
+  if (cmd === 'a' && it && it.run && !m.busy) return it.run();
+  return null;
+}
+
+function bpPcClick(t) {
+  const b = t.closest('#bpPc [data-p]');
+  if (!b) return null;
+  bp.pc.focus = Number(b.dataset.p);
+  bpPcRender();
+  return bpPcInput('a');
+}
+
+async function bpPcOpenCands(g) {
+  const key = keyOf(g);
+  const m = bpPcOpen({ kind: 'cands', key, title: 'Выбрать файл запуска', text: 'Ищу файлы…' });
+  const r = await pcCall('getPcCandidates', { key });
+  if (bp.pc !== m) return; // пока ждали, закрыли или открыли другое
+  if (!r) return bpPcClose();
+  const choose = async (rel) => {
+    m.busy = true;
+    const ok = await pcCall('setPcExe', { key, rel });
+    m.busy = false;
+    if (!ok) return;
+    if (bp.pc === m) bpPcClose();
+    toast('Файл запуска изменён');
+  };
+  const cands = Array.isArray(r.items) ? r.items : [];
+  m.text = g.title;
+  m.items = cands.map((c) => ({
+    label: c.rel, current: !!c.current, run: () => choose(c.rel),
+    sub: [pcSize(c.size), c.current ? '✓ выбран' : '', c.auto ? 'автовыбор' : ''].filter(Boolean).join(' · '),
+  }));
+  m.focus = Math.max(0, cands.findIndex((c) => c.current));
+  m.items.push({ label: 'Автовыбор', run: () => choose(null) }, { label: 'Назад', run: bpPcBack });
+  bpPcRender();
+}
+
+function bpPcOpenConfirm(g) {
+  const key = keyOf(g);
+  const t = pcHideText(g);
+  const m = bpPcOpen({ kind: 'confirm', key, title: t.title, text: t.text });
+  const yes = async () => {
+    m.busy = true;
+    const ok = await pcCall('hidePcGame', { key });
+    m.busy = false;
+    if (!ok) return;
+    if (bp.pc === m) bpPcClose();
+    if (bp.screen === 'detail' && bp.game && keyOf(bp.game) === key) bpBackToLibrary();
+  };
+  // фокус по умолчанию на «Отмена»: двойное нажатие A не скрывает игру
+  m.items = [{ label: 'Отмена', run: bpPcBack }, { label: t.yes, run: yes }];
+  bpPcRender();
+}
+
+// Список папок только для чтения: добавление требует мыши, поэтому переходим в обычный режим на нужный блок настроек.
+function bpPcToSettings(buttonId) {
+  bpExit();
+  pcOpenSettings(buttonId);
+}
+
+function bpPcFolderItems() {
+  const rows = pcState.data.folders.map((f) => ({ label: f.path, sub: pcFolderStatus(f), info: true }));
+  return [...rows,
+    { label: 'Добавить папку (нужна мышь)', run: () => bpPcToSettings('btnPcAddFolder') },
+    { label: 'Добавить игру (нужна мышь)', run: () => bpPcToSettings('btnPcAddExe') },
+    { label: 'Назад', run: bpPcBack }];
+}
+
+function bpPcFoldersChanged() {
+  const m = bp.pc;
+  if (!m || m.kind !== 'folders') return;
+  const tail = m.items.length - m.focus; // позиция от конца: кнопки под списком не «уезжают» из-под фокуса
+  const onAction = !(m.items[m.focus] && m.items[m.focus].info);
+  const label = m.items[m.focus] && m.items[m.focus].label;
+  m.items = bpPcFolderItems();
+  const same = m.items.findIndex((x) => x.label === label);
+  m.focus = same >= 0 ? same : onAction ? m.items.length - tail : 0;
+  m.text = pcState.loaded && !pcState.data.folders.length ? PC_FOLDER_HINT : 'Папки с играми';
+  bpPcRender();
+}
+
+function bpPcOpenFolders() {
+  const m = bpPcOpen({ kind: 'folders', title: 'Игры без лаунчера', text: 'Папки с играми' });
+  m.items = bpPcFolderItems();
+  m.focus = m.items.length - 3; // «Добавить папку»
+  if (pcState.loaded && !pcState.data.folders.length) m.text = PC_FOLDER_HINT;
+  bpPcRender();
+  pcLoadFolders();
+}
+
+// Значок пришёл после отрисовки: обновляем заглушки в сетке, выдаче поиска и на карточке.
+function bpPcIcon(g, put) {
+  const key = keyOf(g);
+  const inList = (sel, list) => document.querySelectorAll(`${sel} .bp-card`).forEach((c) => {
+    const x = list[Number(c.dataset.i)];
+    if (x && keyOf(x) === key) put(c.querySelector('.bp-cover'));
+  });
+  inList('#bpGrid', bp.list);
+  inList('#bpSGrid', bp.search.list);
+  if (bp.game && keyOf(bp.game) === key) put($('#bp .bp-d-cover'));
+}
+
 /* ---------- input ---------- */
 
 function bpColumns() {
@@ -341,6 +501,7 @@ function bpColumns() {
 function bpInput(cmd) {
   if (!bp.active) return;
   if (bp.launch) return bpLaunchInput(cmd);
+  if (bp.pc) return bpPcInput(cmd);
   if (bp.screen === 'menu') {
     const items = menuItems();
     if (bp.menuFocus >= items.length) bp.menuFocus = items.length - 1;
@@ -366,6 +527,7 @@ function bpInput(cmd) {
     } else if (cmd === 'a') {
       const a = bp.detailActions[bp.detailFocus];
       if (a.back) return bpBackToLibrary();
+      if (a.pc) return a.pc === 'exe' ? bpPcOpenCands(bp.game) : bpPcOpenConfirm(bp.game);
       return run(bp.game, a.kind);
     }
     return bpDetailFocus();
@@ -481,6 +643,7 @@ function onPadPress(k) {
     return;
   }
   if (k === 'back') return null; // Back на экране Big Picture никуда не выходит
+  if (k === 'home' && bp.pc && !bp.launch) return bpInput('b');
   if (k === 'home') return bp.launch ? null : bp.screen === 'menu' ? bpCloseMenu() : bpOpenMenu(); // под оверлеем запуска/ошибки меню не открываем
   bpInput(k);
 }
@@ -524,7 +687,7 @@ document.addEventListener('keydown', (e) => {
   if ((e.ctrlKey && !e.altKey && !e.metaKey && e.code === 'KeyF') || (e.key === '/' && !e.ctrlKey && !e.altKey && !e.metaKey)) {
     e.preventDefault();
     e.stopImmediatePropagation();
-    if (bp.screen === 'library' && !bp.launch) bpSearchOpen();
+    if (bp.screen === 'library' && !bp.launch && !bp.pc) bpSearchOpen();
     return;
   }
   if (bp.launch) { // оверлей запуска: только Enter/Esc (и F11 для выхода)
@@ -537,7 +700,7 @@ document.addEventListener('keydown', (e) => {
     if (c === 'exit') bpExit(); else if (c === 'a' || c === 'b') bpInput(c);
     return;
   }
-  if (bp.screen === 'search') return bpSearchKey(e);
+  if (bp.screen === 'search' && !bp.pc) return bpSearchKey(e);
   if (e.ctrlKey || e.altKey || e.metaKey) return; // системные сочетания не трогаем
   const cmd = KEY_BY_CODE[e.code] || (e.key === 'Tab' ? (e.shiftKey ? 'lb' : 'rb') : KEY_BY_KEY[e.key]);
   if (!cmd) return;
@@ -558,6 +721,7 @@ document.addEventListener('click', (e) => {
   const m = t.closest('[data-m]');
   if (t.closest('#bpExitBtn')) return bpExit();
   if (bp.launch) return bpLaunchInput('a'); // клик по оверлею = A
+  if (bp.pc) return bpPcClick(t);
   if (bp.search.open && (t.closest('#bpSearch') || t.closest('#bpFmenu'))) return bpSearchClick(t);
   if (tab) { bp.tab = Number(tab.dataset.tab); bp.focus = 0; return bpRender(); }
   if (card) { bp.focus = Number(card.dataset.i); bpUpdateFocus(); return bpInput('a'); }
@@ -1258,7 +1422,7 @@ function bpSearchClick(t) {
 
 // Клик мышью не должен переносить DOM-фокус на кнопки: иначе Enter/Пробел активируют их ещё раз.
 document.addEventListener('mousedown', (e) => {
-  if (bp.active && e.target.closest && e.target.closest('#bpSearch, #bpFmenu')) e.preventDefault();
+  if (bp.active && e.target.closest && e.target.closest('#bpSearch, #bpFmenu, #bpPc')) e.preventDefault();
 });
 
 /* ---------- enter / exit ---------- */
@@ -1278,6 +1442,7 @@ function bpEnter() {
   bp.active = true;
   bp.screen = 'library';
   bpSReset();
+  bpPcClose();
   document.body.classList.add('bp-on');
   $('#bp').classList.remove('hidden');
   window.api.setFullScreen && window.api.setFullScreen(true);
@@ -1289,6 +1454,7 @@ function bpExit() {
   if (!bp.active) return;
   bp.active = false;
   bpLaunchHide();
+  bpPcClose();
   bpSReset();
   clearTimeout(bp.clock);
   document.body.classList.remove('bp-on');

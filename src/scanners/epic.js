@@ -2,6 +2,7 @@
 const fs = require('fs');
 const path = require('path');
 const egstore = require('../util/egstore');
+const { createDiskGuard } = require('../pc/disk');
 const { resolveGameExe } = require('../actions');
 
 // Public OAuth client of the Epic Games Launcher (same one used by Legendary / Heroic).
@@ -94,14 +95,48 @@ function launcherExeFromCommand(cmd, exists = (p) => fs.existsSync(p)) {
   try { return exists(m[1]) ? m[1] : null; } catch { return null; }
 }
 
-const withTimeout = (promise, ms) => new Promise((resolve, reject) => {
-  const t = setTimeout(() => reject(new Error('timeout')), ms);
-  promise.then((v) => { clearTimeout(t); resolve(v); }, (e) => { clearTimeout(t); reject(e); });
-});
+// Общий на все вызовы: пока обращение к диску не завершилось, новых к нему не делаем (не копим потоки libuv).
+const disk = createDiskGuard(fs, { timeoutMs: 1500 });
+// Во сколько раз дольше ждём первый ответ диска, если на нём много проверяемых папок (спящий HDD).
+const MAX_WAKE_FACTOR = 6;
+
+// Какие из папок dirs (и их подпапок первого уровня) содержат .egstore. Только асинхронные обращения с таймаутом;
+// диски проверяются параллельно, папки одного диска - по очереди. -> массивы путей в порядке dirs.
+async function findEgstoreDirs(dirs, timeoutMs) {
+  const out = dirs.map(() => []);
+  const drives = new Map(); // диск -> номера папок
+  dirs.forEach((d, i) => {
+    if (typeof d !== 'string' || !d) return;
+    const drive = disk.driveOf(d);
+    if (!drives.has(drive)) drives.set(drive, []);
+    drives.get(drive).push(i);
+  });
+  await Promise.all([...drives.values()].map(async (list) => {
+    let wait = timeoutMs * Math.min(list.length, MAX_WAKE_FACTOR);
+    const call = async (p, run) => {
+      const v = await disk.timed(p, run, wait).finally(() => { wait = timeoutMs; });
+      return v;
+    };
+    const isDir = async (p) => (await call(p, (fsp) => fsp.stat(p))).isDirectory();
+    const check = async (dir, i) => {
+      try { if (await isDir(path.join(dir, '.egstore'))) out[i].push(dir); } catch (e) { if (e.code === 'ETIMEDOUT') throw e; }
+    };
+    for (const i of list) {
+      const d = dirs[i];
+      try {
+        if (!(await isDir(d))) continue;
+        await check(d, i);
+        for (const e of await call(d, (fsp) => fsp.readdir(d, { withFileTypes: true }))) {
+          if (e.isDirectory() && e.name !== '.egstore') await check(path.join(d, e.name), i);
+        }
+      } catch { /* нет папки или доступа; после таймаута остальные папки диска отклонятся без обращения */ }
+    }
+  }));
+  return out;
+}
 
 // Ищет установки по .egstore. dirs — папки, которые могут быть как корнем (с играми внутри), так и самой папкой игры.
-// Глубже первого уровня не заходит. Обращение к каждой папке (stat/readdir) ограничено по времени, чтобы
-// недоступный сетевой диск не подвесил скан.
+// Глубже первого уровня не заходит.
 async function scanEgstore(dirs, { launcherInstalled = false, catalogCache = {}, timeoutMs = 1500 } = {}) {
   const seenDirs = new Set();
   const games = [];
@@ -138,16 +173,7 @@ async function scanEgstore(dirs, { launcherInstalled = false, catalogCache = {},
     }
     games.push(g);
   };
-  for (const d of dirs) {
-    if (typeof d !== 'string' || !d) continue;
-    try {
-      if (!(await withTimeout(fs.promises.stat(d), timeoutMs)).isDirectory()) continue;
-      tryGameDir(d);
-      for (const e of await withTimeout(fs.promises.readdir(d, { withFileTypes: true }), timeoutMs)) {
-        if (e.isDirectory() && e.name !== '.egstore') tryGameDir(path.join(d, e.name));
-      }
-    } catch { /* нет доступа / таймаут — пропускаем */ }
-  }
+  for (const dir of (await findEgstoreDirs(dirs, timeoutMs)).flat()) tryGameDir(dir);
   return games;
 }
 
