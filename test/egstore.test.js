@@ -6,6 +6,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const zlib = require('zlib');
+const { mock } = require('node:test');
 const egstore = require('../src/util/egstore');
 const epic = require('../src/scanners/epic');
 const actions = require('../src/actions');
@@ -648,6 +649,202 @@ const REAL = '/mnt/user-data/uploads/EGS/GTAV/.egstore/7E768FFC38265E2F124A46B89
       assert.strictEqual(h.calls.length, 1);
       assert.ok(!synced.some((p) => p.includes('Plain')), 'подпапка без .egstore синхронно не читается');
     } finally { fs.readdirSync = origSync; await h.release(); }
+  });
+
+  // Вымышленный диск с одной корневой папкой и подпапками-играми; hang(путь) - этот stat не отвечает,
+  // delay - задержка ответа stat. Синхронное чтение манифеста заменено, чтобы не нужны были настоящие файлы.
+  const fakeDisk = (letter, subdirs) => {
+    const state = { hang: () => false, delay: () => 0, subdirs, reads: [] };
+    const origStat = fs.promises.stat;
+    const origReaddir = fs.promises.readdir;
+    const origRead = egstore.readInstall;
+    const h = hangStat((p) => p.startsWith(letter) && state.hang(p));
+    const hanging = fs.promises.stat;
+    const parts = (p) => p.split(/[\\/]/);
+    fs.promises.stat = async (p, ...a) => {
+      if (!p.startsWith(letter)) return origStat.call(fs.promises, p, ...a);
+      if (state.hang(p)) return hanging(p, ...a);
+      await new Promise((r) => setTimeout(r, state.delay(p)));
+      const [, , sub, leaf] = parts(p); // T: \ root \ подпапка \ .egstore
+      if (sub && sub !== '.egstore' && !state.subdirs.includes(sub)) throw Object.assign(new Error('нет'), { code: 'ENOENT' });
+      if (leaf === '.egstore' && (state.noEgstore || []).includes(sub)) throw Object.assign(new Error('нет'), { code: 'ENOENT' });
+      if (sub === '.egstore' && !leaf) throw Object.assign(new Error('нет'), { code: 'ENOENT' });
+      return { isDirectory: () => true };
+    };
+    fs.promises.readdir = async (p, ...a) => (p.startsWith(letter)
+      ? state.subdirs.map((name) => ({ name, isDirectory: () => true }))
+      : origReaddir.call(fs.promises, p, ...a));
+    egstore.readInstall = (dir) => {
+      if (!dir.startsWith(letter)) return origRead(dir);
+      state.reads.push(dir);
+      return { appName: parts(dir).pop(), launchExe: '' };
+    };
+    state.root = `${letter}\\root`;
+    state.release = async () => {
+      await h.release();
+      fs.promises.stat = origStat;
+      fs.promises.readdir = origReaddir;
+      egstore.readInstall = origRead;
+    };
+    state.settle = h.settle;
+    return state;
+  };
+  const ids = (games) => games.map((g) => g.id);
+
+  await test('ADR 0004 3.6: таймаут на второй подпапке не убирает игры прошлого прохода; диск не читается повторно', async () => {
+    const d = fakeDisk('T:', ['A', 'B', 'C']);
+    const opts = { timeoutMs: 40 };
+    try {
+      assert.deepStrictEqual(ids(await epic.scanEgstore([d.root], opts)), ['A', 'B', 'C']);
+      d.hang = (p) => /[\\/]B[\\/]\.egstore$/.test(p);
+      d.reads.length = 0;
+      assert.deepStrictEqual(ids(await epic.scanEgstore([d.root], opts)), ['A', 'B', 'C']);
+      // Диск ещё помечен зависшим: всё из памяти, синхронных чтений нет.
+      d.reads.length = 0;
+      assert.deepStrictEqual(ids(await epic.scanEgstore([d.root], opts)), ['A', 'B', 'C']);
+      assert.deepStrictEqual(d.reads, []);
+      // Диск ожил, игру удалили - успешный проход заменяет прошлый результат.
+      await d.settle();
+      d.hang = () => false;
+      d.subdirs = ['A', 'C'];
+      assert.deepStrictEqual(ids(await epic.scanEgstore([d.root], opts)), ['A', 'C']);
+      d.hang = () => true;
+      assert.deepStrictEqual(ids(await epic.scanEgstore([d.root], opts)), ['A', 'C']);
+    } finally { await d.release(); }
+  });
+
+  await test('ADR 0004 3.5: первое обращение к диску ждёт дольше последующих', async () => {
+    const d = fakeDisk('U:', ['A']);
+    try {
+      d.delay = (p) => (p === d.root ? 80 : 0);
+      assert.deepStrictEqual(ids(await epic.scanEgstore([d.root], { timeoutMs: 30, firstTimeoutMs: 2000 })), ['A']);
+      d.delay = (p) => (p === d.root ? 0 : 80); // то же ожидание, но уже не первое обращение
+      const other = `${d.root}2`;
+      assert.deepStrictEqual(ids(await epic.scanEgstore([other], { timeoutMs: 30, firstTimeoutMs: 2000 })), []);
+      await new Promise((r) => setTimeout(r, 100)); // отложенный stat завершается, диск снова доступен
+    } finally { await d.release(); }
+  });
+
+  await test('ADR 0004 3.5: по умолчанию первое обращение ждёт 20 с, следующее 5 с', async () => {
+    const d = fakeDisk('V:', ['A']);
+    const flush = () => new Promise((r) => setImmediate(r));
+    try {
+      for (const [hang, limit] of [[(p) => p === d.root, 20000], [(p) => p !== d.root, 5000]]) {
+        d.hang = hang;
+        mock.timers.enable({ apis: ['setTimeout'] });
+        try {
+          let done = false;
+          const scan = epic.scanEgstore([d.root]).then(() => { done = true; });
+          await flush();
+          mock.timers.tick(0); // задержка ответившего stat
+          await flush();
+          mock.timers.tick(limit - 1);
+          await flush();
+          assert.strictEqual(done, false, `раньше ${limit} мс`);
+          mock.timers.tick(1);
+          await scan;
+        } finally { mock.timers.reset(); }
+        await d.settle();
+      }
+    } finally { await d.release(); }
+  });
+
+  await test('QA 3.6: папку удалили (проход «нет папки») - игра пропадает и не воскресает при зависшем диске', async () => {
+    const d = fakeDisk('W:', ['A']);
+    const gone = () => Promise.reject(Object.assign(new Error('нет'), { code: 'ENOENT' }));
+    try {
+      assert.deepStrictEqual(ids(await epic.scanEgstore([d.root], { timeoutMs: 40 })), ['A']);
+      const stat = fs.promises.stat;
+      fs.promises.stat = (p, ...a) => (p.startsWith('W:') ? gone() : stat(p, ...a));
+      assert.deepStrictEqual(ids(await epic.scanEgstore([d.root], { timeoutMs: 40 })), []);
+      fs.promises.stat = stat;
+      d.hang = () => true;
+      assert.deepStrictEqual(ids(await epic.scanEgstore([d.root], { timeoutMs: 40 })), []);
+    } finally { await d.release(); }
+  });
+
+  await test('QA 3.6: диск завис на первом проходе (кеша нет) - пусто без исключения; после ответа диска игры есть', async () => {
+    const d = fakeDisk('X:', ['A']);
+    try {
+      d.hang = () => true;
+      assert.deepStrictEqual(await epic.scanEgstore([d.root, `${d.root}2`], { timeoutMs: 40 }), []);
+      assert.deepStrictEqual(await epic.scanEgstore([d.root], { timeoutMs: 40 }), []);
+      assert.deepStrictEqual(d.reads, []);
+      await d.settle();
+      d.hang = () => false;
+      assert.deepStrictEqual(ids(await epic.scanEgstore([d.root], { timeoutMs: 40 })), ['A']);
+    } finally { await d.release(); }
+  });
+
+  await test('QA 3.6: два диска - зависший берётся из памяти без синхронных обращений, исправный читается заново, порядок dirs', async () => {
+    const y = fakeDisk('Y:', ['A']);
+    const k = fakeDisk('K:', ['B']);
+    const names = ['readdirSync', 'statSync', 'lstatSync', 'openSync', 'existsSync', 'readFileSync', 'realpathSync'];
+    const orig = names.map((n) => fs[n]);
+    const touched = [];
+    try {
+      assert.deepStrictEqual(ids(await epic.scanEgstore([y.root, k.root], { timeoutMs: 40 })), ['A', 'B']);
+      names.forEach((n, i) => {
+        fs[n] = Object.assign((p, ...a) => { if (String(p).includes('Y:')) touched.push(`${n} ${p}`); return orig[i].call(fs, p, ...a); }, orig[i]);
+      });
+      y.hang = () => true;
+      y.reads.length = 0;
+      k.subdirs = ['B', 'C'];
+      assert.deepStrictEqual(ids(await epic.scanEgstore([y.root, k.root], { timeoutMs: 40 })), ['A', 'B', 'C']);
+      assert.deepStrictEqual(y.reads, []);
+      assert.deepStrictEqual(touched, []);
+    } finally {
+      names.forEach((n, i) => { fs[n] = orig[i]; });
+      await k.release();
+      await y.release();
+    }
+  });
+
+  await test('QA FS-47: с таймаутами по умолчанию зависшие диски ждём параллельно (всего 20 с, а не 60)', async () => {
+    const h = hangStat((p) => /^[IJL]:/.test(p));
+    mock.timers.enable({ apis: ['setTimeout'] });
+    try {
+      let done = false;
+      const scan = epic.scanEgstore(['I:\\a', 'J:\\b', 'L:\\c']).then(() => { done = true; });
+      assert.strictEqual(h.calls.length, 3, 'все диски опрошены сразу');
+      mock.timers.tick(20000);
+      for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+      assert.strictEqual(done, true);
+      await scan;
+    } finally { mock.timers.reset(); await h.release(); }
+  });
+
+  await test('BUG-1: удалённая или лишившаяся .egstore папка не возвращается из прошлого прохода', async () => {
+    const d = fakeDisk('W:', ['A', 'B']);
+    const opts = { timeoutMs: 40 };
+    const hangB = (p) => /[\\/]B[\\/]\.egstore$/.test(p);
+    try {
+      assert.deepStrictEqual(ids(await epic.scanEgstore([d.root], opts)), ['A', 'B']);
+      d.subdirs = ['B']; // A удалена, readdir это показал
+      d.hang = hangB;
+      assert.deepStrictEqual(ids(await epic.scanEgstore([d.root], opts)), ['B']);
+
+      await d.settle();
+      d.hang = () => false;
+      d.subdirs = ['A', 'B'];
+      assert.deepStrictEqual(ids(await epic.scanEgstore([d.root], opts)), ['A', 'B']);
+      d.noEgstore = ['A']; // у A убрали .egstore, проверено до таймаута
+      d.hang = hangB;
+      assert.deepStrictEqual(ids(await epic.scanEgstore([d.root], opts)), ['B']);
+      // И в следующем проходе, пока диск помечен зависшим, A не появляется.
+      assert.deepStrictEqual(ids(await epic.scanEgstore([d.root], opts)), ['B']);
+    } finally { await d.release(); }
+  });
+
+  await test('BUG-1: папку убрали из списка и вернули - старый результат не показывается', async () => {
+    const d = fakeDisk('Y:', ['A']);
+    const opts = { timeoutMs: 40 };
+    try {
+      assert.deepStrictEqual(ids(await epic.scanEgstore([d.root], opts)), ['A']);
+      await epic.scanEgstore([], opts);
+      d.hang = () => true;
+      assert.deepStrictEqual(ids(await epic.scanEgstore([d.root], opts)), []);
+    } finally { await d.release(); }
   });
 
   await test('Ревью #6: корень из *.item — родитель installPath (соседние игры без .item находятся)', async () => {

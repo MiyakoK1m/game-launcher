@@ -125,7 +125,7 @@ const composeRoot = async (tree, root, platformGames = []) => {
     const hold = setInterval(() => {}, 100);
     try {
       const t = Date.now();
-      await scanEgstore(['Z1:\\a', 'Z2:\\b', 'Z3:\\c']);
+      await scanEgstore(['Z1:\\a', 'Z2:\\b', 'Z3:\\c'], { timeoutMs: 1500 });
       assert.ok(Date.now() - t < 2500, `платформенный скан ждал ${Date.now() - t} мс`);
     } finally { fs.promises.stat = real; clearInterval(hold); }
   });
