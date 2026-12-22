@@ -594,36 +594,60 @@ const REAL = '/mnt/user-data/uploads/EGS/GTAV/.egstore/7E768FFC38265E2F124A46B89
     assert.ok(epic.defaultRoots(undefined, 'win32').every((x) => /^[CD]:/.test(x))); // фолбэк — только C: и D:
   });
 
-  await test('Ревью #3: недоступная пользовательская папка (stat не отвечает) пропускается по таймауту, остальные сканируются', async () => {
+  // Защита диска (src/pc/disk.js) в epic.js общая на весь процесс и ключует по букве диска (ADR 0004, 3.5). Временные папки
+  // на Windows лежат на одном диске, поэтому «зависшие» пути берутся на вымышленных буквах, а зависший вызов каждый тест
+  // обязательно завершает за собой (hangStat().release) - иначе диск останется помеченным для следующих тестов.
+  const hangStat = (isHanging) => {
+    const origStat = fs.promises.stat;
+    const pending = [];
+    const calls = [];
+    fs.promises.stat = (p, ...a) => (isHanging(p)
+      ? new Promise((resolve, reject) => { calls.push(p); pending.push(reject); })
+      : origStat.call(fs.promises, p, ...a));
+    const settle = async () => {
+      for (const reject of pending.splice(0)) reject(Object.assign(new Error('gone'), { code: 'EIO' }));
+      await new Promise((r) => setImmediate(r)); // защита диска снимает пометку асинхронно
+    };
+    return { calls, settle, release: async () => { await settle(); fs.promises.stat = origStat; } };
+  };
+
+  await test('Ревью #3: недоступная пользовательская папка (stat не отвечает) пропускается по таймауту, остальные диски сканируются', async () => {
     const tmp = tmpRoot();
     mkGame(path.join(tmp, 'EGS'), 'G', { app: 'game' });
-    const hang = path.join(tmp, 'HANG');
-    fs.mkdirSync(hang);
-    const origStat = fs.promises.stat;
-    fs.promises.stat = (p, ...a) => (p === hang ? new Promise(() => {}) : origStat.call(fs.promises, p, ...a));
+    const h = hangStat((p) => p.startsWith('H:'));
     try {
       const t0 = Date.now();
-      const games = await epic.scanEgstore([hang, path.join(tmp, 'EGS')], { timeoutMs: 100 });
+      const games = await epic.scanEgstore(['H:\\HANG', path.join(tmp, 'EGS')], { timeoutMs: 100 });
       assert.strictEqual(games.length, 1);
       assert.ok(Date.now() - t0 < 1500, `${Date.now() - t0} мс`);
-    } finally { fs.promises.stat = origStat; }
+    } finally { await h.release(); }
+  });
+
+  await test('ADR 0004 3.5: после таймаута остальные папки того же диска не опрашиваются, пока вызов не завершится', async () => {
+    const h = hangStat((p) => p.startsWith('R:'));
+    try {
+      await epic.scanEgstore(['R:\\a', 'R:\\b'], { timeoutMs: 30 });
+      await epic.scanEgstore(['r:/c'], { timeoutMs: 30 });
+      assert.deepStrictEqual(h.calls, ['R:\\a']);
+      await h.settle();
+      await epic.scanEgstore(['R:\\b'], { timeoutMs: 30 });
+      assert.deepStrictEqual(h.calls, ['R:\\a', 'R:\\b'], 'диск ответил - обращения возобновились');
+    } finally { await h.release(); }
   });
 
   await test('B3: зависший диск - один незавершённый вызов на все повторные сканы; .egstore проверяется без readdirSync по подпапкам', async () => {
     const tmp = tmpRoot();
     mkGame(path.join(tmp, 'EGS'), 'G', { app: 'game' });
     fs.mkdirSync(path.join(tmp, 'EGS', 'Plain'));
-    const origStat = fs.promises.stat;
     const origSync = fs.readdirSync;
-    let hung = 0;
     const synced = [];
-    fs.promises.stat = (p, ...a) => (p.startsWith('Q:') ? (hung++, new Promise(() => {})) : origStat.call(fs.promises, p, ...a));
+    const h = hangStat((p) => p.startsWith('Q:'));
     fs.readdirSync = (p, ...a) => { synced.push(String(p)); return origSync.call(fs, p, ...a); };
     try {
       for (let i = 0; i < 3; i++) assert.strictEqual((await epic.scanEgstore(['Q:\\a', 'Q:\\b', path.join(tmp, 'EGS')], { timeoutMs: 30 })).length, 1);
-      assert.strictEqual(hung, 1);
+      assert.strictEqual(h.calls.length, 1);
       assert.ok(!synced.some((p) => p.includes('Plain')), 'подпапка без .egstore синхронно не читается');
-    } finally { fs.promises.stat = origStat; fs.readdirSync = origSync; }
+    } finally { fs.readdirSync = origSync; await h.release(); }
   });
 
   await test('Ревью #6: корень из *.item — родитель installPath (соседние игры без .item находятся)', async () => {

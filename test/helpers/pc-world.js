@@ -1,15 +1,22 @@
 // Настоящий main.js с поддельными дисками X:\, диалогом и spawn - для сквозных тестов игр «ПК».
 'use strict';
 const fs = require('fs');
+const os = require('os');
+const path = require('path');
 const { EventEmitter } = require('events');
 const { createFakeFs } = require('./fake-fs');
 const { createHarness } = require('./main-harness');
 
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
 
-// Подмена fs только для путей с буквой диска; остальное (userData, сам тест) идёт в настоящую ФС.
+// Настоящие каталоги теста: временная папка (userData) и сам проект (require модулей). На Windows они тоже с буквой диска.
+const REAL_DIRS = [os.tmpdir(), path.resolve(__dirname, '..', '..')].map((d) => path.resolve(d).toLowerCase() + path.sep);
+// path.isAbsolute: вне Windows поддельный «D:\...» относителен, и resolve приклеил бы к нему текущую папку проекта.
+const isReal = (p) => path.isAbsolute(p) && REAL_DIRS.some((d) => (path.resolve(p).toLowerCase() + path.sep).startsWith(d));
+
+// Подмена fs только для путей поддельных дисков (с буквой и вне REAL_DIRS); остальное идёт в настоящую ФС.
 function patchFs(fake) {
-  const isWin = (p) => typeof p === 'string' && /^[A-Za-z]:[\\/]/.test(p);
+  const isWin = (p) => typeof p === 'string' && /^[A-Za-z]:[\\/]/.test(p) && !isReal(p);
   const saved = {};
   for (const name of ['lstat', 'readdir']) {
     saved[name] = fs.promises[name];
