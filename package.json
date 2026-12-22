@@ -8,10 +8,11 @@
   "license": "MIT",
   "scripts": {
     "start": "electron .",
-    "test": "node test/run.js && node test/egstore.test.js && node test/search.test.js && node test/main.genres.test.js && node test/main.autostart.test.js && node test/window-policy.test.js && node test/main.run.test.js && node test/portable.test.js && node test/docs.search.test.js && node test/check-portable.test.js && node test/qa.console.test.js",
+    "test": "node test/run.js && node test/egstore.test.js && node test/search.test.js && node test/main.genres.test.js && node test/main.autostart.test.js && node test/window-policy.test.js && node test/startup-log.test.js && node test/foreground.test.js && node test/user32.test.js && node test/qa.gamepad.test.js && node test/main.run.test.js && node test/portable.test.js && node test/docs.search.test.js && node test/check-portable.test.js && node test/qa.console.test.js",
     "dist": "electron-builder --win --publish never"
   },
   "dependencies": {
+    "koffi": "3.5.1",
     "sql.js": "^1.17.0"
   },
   "devDependencies": {
@@ -31,11 +32,15 @@
       "build/icon.png",
       "build/icon.ico",
       "renderer/**/*",
-      "package.json"
+      "package.json",
+      "!node_modules/koffi/{doc,lib,vendor}/**"
     ],
     "asarUnpack": [
-      "node_modules/sql.js/**"
+      "node_modules/sql.js/**",
+      "node_modules/koffi/**",
+      "node_modules/@koromix/koffi-win32-x64/**"
     ],
+    "npmRebuild": false,
     "win": {
       "icon": "build/icon.ico",
       "requestedExecutionLevel": "asInvoker",

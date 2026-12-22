@@ -428,6 +428,14 @@ function anyPads() {
   return [...(navigator.getGamepads ? navigator.getGamepads() : [])].filter(Boolean);
 }
 
+// Журнал старта (ADR 0003 5.4): каждое событие один раз; main пишет его только при запуске вместе с Windows.
+const bpLogged = new Set();
+function bpLogStartup(code, data) {
+  if (bpLogged.has(code) || typeof window.api.logStartup !== 'function') return;
+  bpLogged.add(code);
+  try { Promise.resolve(window.api.logStartup(code, data)).catch(() => {}); } catch { /* журнал не мешает работе */ }
+}
+
 let polling = false;
 function pollStart() {
   if (polling) return;
@@ -439,6 +447,7 @@ function poll(ts) {
   const pads = getPads();
   if (!pads.length) { polling = false; bp.held = {}; return; } // геймпадов нет — цикл останавливается до gamepadconnected
   requestAnimationFrame(poll);
+  bpLogStartup('first-poll', { hasFocus: document.hasFocus(), visible: document.visibilityState === 'visible' });
   if (!document.hasFocus()) { bp.held = {}; bp.blurred = true; return; }
   const now = {};
   for (const p of pads) {
@@ -477,6 +486,7 @@ function onPadPress(k) {
 }
 
 window.addEventListener('gamepadconnected', (e) => {
+  bpLogStartup('gamepad-connected', { mapping: e.gamepad.mapping === 'standard' ? 'standard' : false });
   if (e.gamepad.mapping === 'standard') {
     bp.padName = e.gamepad.id;
     bp.padSeen = true;
@@ -503,6 +513,8 @@ function bpDismissNotice() {
   if (bp.active) bpHints();
 }
 document.addEventListener('keydown', (e) => {
+  // Клавиша без назначения (0xE8 = 232): так main забирает передний план (ADR 0003 5.1). Это не ввод пользователя.
+  if (e.key === 'Unidentified' || e.keyCode === 232) return;
   if (bp.active && !e.repeat) bpDismissNotice();
   if (!bp.active) {
     if (e.key === 'F11') { e.preventDefault(); bpEnter(); }

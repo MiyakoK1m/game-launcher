@@ -9,7 +9,9 @@ const epic = require('./src/scanners/epic');
 const actions = require('./src/actions');
 const autostart = require('./src/autostart');
 const portableLib = require('./src/portable');
-const { createPolicy } = require('./src/window-policy');
+const { createPolicy, FOCUS_CHECK_MS } = require('./src/window-policy');
+const { createForeground } = require('./src/win/foreground');
+const { createStartupLog, sanitizeRendererEvent } = require('./src/startup-log');
 const genresSteam = require('./src/genres/steam');
 const { GenreCache, writeFileAtomic, cleanStaleTmp } = require('./src/genres/cache');
 const { createQueue } = require('./src/genres/queue');
@@ -94,12 +96,31 @@ const publicSettings = (s) => ({
   epicUser: s.epicAuth ? s.epicAuth.displayName || 'аккаунт подключён' : null,
 });
 
+// Журнал старта (ADR 0003 5.4): только при входе в Windows; второй экземпляр файл не перезаписывает.
+const startupLog = createStartupLog({ enabled: IS_AUTOSTART && gotLock, file: () => file(path.join('logs', 'startup-focus.log')) });
+const logFocus = (code) => { if (startupLog.active() && win && !win.isDestroyed()) startupLog.log(code, { winFocused: win.isFocused(), wcFocused: win.webContents.isFocused() }); };
+
 let win;
 let tray = null;
 let muteLeaveFs = false;       // true во время нашего setFullScreen(false) при сворачивании в трей; ожидаемые 'leave-full-screen' от нашего же сворачивания в трей — renderer о них не уведомляем
 
+// --- Передний план (ADR 0003): только по командам автомата с force; koffi загружается при первом таком вызове ---
+const foreground = createForeground();
+function forceForeground() {
+  let hwnd = 0n;
+  try { if (foreground.available) hwnd = win.getNativeWindowHandle().readBigUInt64LE(0); } catch { /* окно без HWND: force вернёт отказ */ }
+  const r = foreground.force(hwnd);
+  startupLog.log('force', { ok: r.ok, step: r.step, error: r.error, reason: r.reason });
+  if (r.step === 'unavailable' || r.step === 'throttled' || !startupLog.active()) return;
+  // Активация асинхронна: в журнал пишем, чьё окно активно, чуть позже.
+  setTimeout(() => {
+    if (!win || win.isDestroyed()) return;
+    startupLog.log('check', { foreground: foreground.isForeground(hwnd), winFocused: win.isFocused(), wcFocused: win.webContents.isFocused() });
+  }, FOCUS_CHECK_MS).unref();
+}
+
 // --- Окно консольного режима: решения принимает src/window-policy.js, здесь только исполнение команд ---
-const policy = createPolicy({ autostart: IS_AUTOSTART });
+const policy = createPolicy({ autostart: IS_AUTOSTART, now: () => performance.now() }); // монотонные часы: скачок системного времени после входа не продлевает удержание
 const policyTimers = new Map();
 const primaryBounds = () => { try { return screen.getPrimaryDisplay().bounds; } catch { return null; } };
 const sameBounds = (a, b) => !!a && !!b && a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
@@ -114,20 +135,23 @@ function goFullscreen() {
 }
 function applyWindowCommands(cmds) {
   for (const c of cmds) {
+    startupLog.log('cmd:' + c.cmd, { value: c.value, force: c.force, ms: c.ms });
     if (c.cmd === 'timer') { clearTimeout(policyTimers.get(c.id)); policyTimers.set(c.id, setTimeout(() => { policyTimers.delete(c.id); windowEvent('timer', { id: c.id }); }, c.ms)); continue; }
     if (c.cmd === 'cancelTimer') { clearTimeout(policyTimers.get(c.id)); policyTimers.delete(c.id); continue; }
     if (!win || win.isDestroyed()) return;
     switch (c.cmd) {
       case 'fullscreen': goFullscreen(); break;
       case 'show': win.show(); break;
-      case 'focus': win.focus(); break;
+      case 'focus': if (c.force) forceForeground(); win.focus(); break;
+      case 'flashFrame': win.flashFrame(true); break;
       case 'restore': if (win.isMinimized()) win.restore(); break;
       case 'minimize': win.minimize(); break;
       case 'topmost': if (c.value) win.setAlwaysOnTop(true, 'screen-saver'); else win.setAlwaysOnTop(false); break;
       case 'bringToFront':
         if (win.isMinimized()) win.restore();
-        win.setAlwaysOnTop(true, 'screen-saver'); win.show(); win.focus();
-        if (!win.isFocused()) { win.setAlwaysOnTop(false); win.flashFrame(true); } // Windows не отдал фокус: не висим поверх чужого окна, мигаем кнопкой; topmost вернёт обработчик focus
+        win.setAlwaysOnTop(true, 'screen-saver'); win.show();
+        if (c.force) forceForeground();
+        win.focus(); // отдал ли Windows фокус, проверит таймер 'focus-check' автомата
         break;
       case 'enterBigPicture': win.webContents.send('enter-big-picture'); break;
       case 'gameState':
@@ -268,13 +292,21 @@ function createWindow() {
   });
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
   win.once('ready-to-show', () => {
+    startupLog.log('ready-to-show');
     windowEvent('start');
     scheduleGenreFetch(IS_AUTOSTART ? GENRES_AUTOSTART_DELAY_MS : GENRES_START_DELAY_MS); // при входе в Windows не мешаем стартовому сканированию
   });
-  win.on('focus', () => { if (!win.isDestroyed()) { win.flashFrame(false); windowEvent('focus'); } });
-  win.on('blur', () => windowEvent('blur'));
+  win.on('focus', () => {
+    if (win.isDestroyed()) return;
+    logFocus('focus'); // до страховки ниже: видно, был ли webContents в фокусе
+    if (!win.webContents.isFocused()) win.webContents.focus(); // страховка (ADR 0003 5.3): окно активно, а страница без фокуса - геймпад молчал бы
+    win.flashFrame(false); windowEvent('focus');
+  });
+  win.on('blur', () => { logFocus('blur'); windowEvent('blur'); });
+  win.on('minimize', () => windowEvent('osMinimize'));
   win.on('show', () => {
     if (win.isDestroyed()) return;
+    startupLog.log('show');
     win.webContents.send('window-shown');
   });
   win.on('session-end', () => { quitting = true; }); // выключение Windows не блокируем сворачиванием в трей
@@ -634,6 +666,10 @@ handle('open-releases', async () => {
   return true;
 });
 handle('get-genres-state', () => genresState());
+handle('log-startup', (_e, code, data) => {
+  const ev = sanitizeRendererEvent(code, data);
+  return !!ev && startupLog.log(ev.code, ev.data);
+});
 handle('set-genre-fetch', (_e, req) => {
   const { enabled } = genresSteam.validateFetchRequest(req);
   patchSettingsRaw({ genreFetch: enabled }); // только этот ключ, секреты не перешифровываем
@@ -696,6 +732,6 @@ function watchSystemEvents() {
   } catch (e) { console.error('Системные события окна:', e); }
 }
 if (gotLock) {
-  app.whenReady().then(() => { cleanStaleTmp(dataDir()); try { require('./src/scanners/gog').preloadWasm(); } catch (e) { console.error('sql-wasm:', e && e.message); } library = readJson('library-cache.json', null); syncAutostart(); genresCache = new GenreCache(file('genres-cache.json')).load(); createWindow(); watchSystemEvents(); scheduleTmpCleanup(); });
+  app.whenReady().then(() => { startupLog.log('start'); cleanStaleTmp(dataDir()); try { require('./src/scanners/gog').preloadWasm(); } catch (e) { console.error('sql-wasm:', e && e.message); } library = readJson('library-cache.json', null); syncAutostart(); genresCache = new GenreCache(file('genres-cache.json')).load(); createWindow(); watchSystemEvents(); scheduleTmpCleanup(); });
   app.on('window-all-closed', () => app.quit());
 }

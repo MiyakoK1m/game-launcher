@@ -48,7 +48,7 @@ const EVENTS = [
   ['start'], ['focus'], ['blur'], ['externalAction', { kind: 'game', key: 'steam:1' }], ['externalAction', { kind: 'store' }],
   ['externalAction', { kind: 'modal' }], ['externalCancel'], ['gameExit', { aliveMs: 100 }], ['gameExit', { aliveMs: 60000 }],
   ['secondInstance', { autostart: true }], ['secondInstance', { autostart: false }], ['open'], ['resume'], ['unlockScreen'], ['displayChange'],
-  ['mode', { bigPicture: true }], ['mode', { bigPicture: false }], ['hidden'], ['minimize'],
+  ['mode', { bigPicture: true }], ['mode', { bigPicture: false }], ['hidden'], ['minimize'], ['osMinimize'],
   ['timer', { id: 'refocus' }], ['timer', { id: 'minimize-check' }], ['timer', { id: 'launch-wait' }], ['timer', { id: 'refullscreen' }],
   ['leaveFullscreen', { minimized: false }], ['leaveFullscreen', { minimized: true }], ['externalAction', { kind: 'install', key: 'steam:2' }],
 ];

@@ -32,10 +32,22 @@ function createHarness(opts = {}) {
   let fullScreen = false;       // состояние fullscreen окна: goFullscreen в main идемпотентен
   const rec = (n) => (...a) => { winCalls.push([n, ...a]); };
   const winOnce = {};
+  // Поддельный src/win/user32.js вместо koffi. opts.native: true - «работает», false/нет - «не загрузился» (как вне Windows).
+  const user32Path = require.resolve('../../src/win/user32');
+  const HWND = 0x10042n;
+  const fakeUser32 = opts.native ? {
+    sendDummyKey: () => { winCalls.push(['sendDummyKey']); return 2; },
+    setForeground: (h) => { winCalls.push(['setForeground', h]); return true; },
+    getForeground: () => HWND,
+  } : null;
+  require.cache[user32Path] = { id: user32Path, filename: user32Path, loaded: true, exports: fakeUser32 };
   const powerHandlers = {};     // события powerMonitor (resume, unlock-screen)
-  const webContents = { send: (channel, payload) => sent.push({ channel, payload }), setWindowOpenHandler: noop, on: noop, getURL: () => FILE_URL, isDestroyed: () => false };
+  let wcFocused = opts.wcFocused !== false; // false: окно активно, а webContents без фокуса (ADR 0003 5.3)
+  const wcCalls = [];
+  const webContents = { isFocused: () => wcFocused, focus: () => { wcCalls.push('focus'); wcFocused = true; }, send: (channel, payload) => sent.push({ channel, payload }), setWindowOpenHandler: noop, on: noop, getURL: () => FILE_URL, isDestroyed: () => false };
   const win = {
     webContents,
+    getNativeWindowHandle: () => { const b = Buffer.alloc(8); b.writeBigUInt64LE(HWND); return b; },
     loadFile: noop, show: rec('show'), hide: rec('hide'), focus: rec('focus'), restore: noop, destroy: noop,
     minimize: rec('minimize'), setAlwaysOnTop: rec('setAlwaysOnTop'), isFocused: () => (typeof opts.isFocused === 'function' ? opts.isFocused() : true), flashFrame: rec('flashFrame'), setBounds: rec('setBounds'), getBounds: () => ({ x: 0, y: 0, width: 1920, height: 1080 }),
     isDestroyed: () => false, isMinimized: () => false, isFullScreen: () => fullScreen, isVisible: () => true, setFullScreen: (v) => { fullScreen = !!v; winCalls.push(['setFullScreen', v]); },
@@ -122,7 +134,7 @@ function createHarness(opts = {}) {
 
   const event = (over = {}) => ({ sender: webContents, senderFrame: { url: FILE_URL }, ...over });
   return {
-    userData, fetches, sent, win, handlers, appHandlers, loginItems, loginCalls, shellCalls, winHandlers, winCalls, powerHandlers,
+    userData, fetches, sent, win, handlers, appHandlers, loginItems, loginCalls, shellCalls, winHandlers, winCalls, wcCalls, powerHandlers,
     file: (n) => path.join(userData, n),
     // Дожидается whenReady().then(...) и показа окна (запускает таймер жанров).
     async ready() { await new Promise((r) => setImmediate(r)); if (winOnce['ready-to-show']) winOnce['ready-to-show'](); },
@@ -139,6 +151,7 @@ function createHarness(opts = {}) {
       globalThis.fetch = origFetch;
       restoreProcess();
       delete require.cache[MAIN];
+      delete require.cache[user32Path];
       if (!opts.keepData) { try { fs.rmSync(userData, { recursive: true, force: true }); } catch { /* ignore */ } }
     },
   };

@@ -31,6 +31,7 @@ contextBridge.exposeInMainWorld('api', {
   unblockSelf: () => ipcRenderer.invoke('unblock-self'),
   minimizeWindow: () => ipcRenderer.invoke('minimize-window'),
   quitApp: () => ipcRenderer.invoke('quit-app'),
+  logStartup: (code, data) => ipcRenderer.invoke('log-startup', code, data), // журнал старта; main принимает только коды из белого списка
   onEnterBigPicture: (cb) => ipcRenderer.on('enter-big-picture', () => cb()),
   onGameState: (cb) => ipcRenderer.on('game-state', (_e, st) => cb(st)), // { key, state: 'launching'|'started'|'away'|'returned'|'exited'|'timeout', code?, signal? }
   onLeaveFullScreen: (cb) => ipcRenderer.on('leave-full-screen', () => cb()),

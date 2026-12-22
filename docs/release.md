@@ -8,7 +8,7 @@
    `git tag v0.2.0 && git push origin v0.2.0`. Версия тега должна совпадать с `version` в `package.json`. Теги с `-` (`v1.2.3-beta.1`) CI отвергает: публикуются только стабильные релизы.
 3. CI (`.github/workflows/build.yml`):
    - job `build` (windows-latest): на теге сверяет тег, `version` и `product-version`, без кэша npm; `npm ci` -> `npm test` -> `electron-builder --win --publish never` -> `node scripts/check-portable.js dist <версия>` -> артефакт `GameLauncher-windows` (ровно один `.exe`, он же вход для SignPath). Размер файла пишется в сводку запуска.
-     `check-portable.js` падает, если: в `dist/` не один `.exe` или имя не `GameLauncher-Portable-<версия>.exe`; есть `latest.yml`, `*.blockmap`, файлы `Setup`; имя содержит `setup|install|update|patch`; в манифесте заглушки или `dist/win-unpacked/Game Launcher.exe` нет `asInvoker` либо есть `requireAdministrator`, `highestAvailable`, `uiAccess="true"` (лаунчер не должен вызывать окно UAC); в `win-unpacked` есть `app-update.yml`.
+     `check-portable.js` падает, если: в `dist/` не один `.exe` или имя не `GameLauncher-Portable-<версия>.exe`; есть `latest.yml`, `*.blockmap`, файлы `Setup`; имя содержит `setup|install|update|patch`; в манифесте заглушки или `dist/win-unpacked/Game Launcher.exe` нет `asInvoker` либо есть `requireAdministrator`, `highestAvailable`, `uiAccess="true"` (лаунчер не должен вызывать окно UAC); в `win-unpacked` есть `app-update.yml`; нет `resources/app.asar.unpacked/node_modules/@koromix/koffi-win32-x64/win32_x64/koffi.node` или это не PE x64; в `win-unpacked/resources` есть любой другой `.node` или пакет `@koromix/koffi-*` другой платформы.
    - job `signing-check` (только теги `v*`): проверяет переменные `SIGNPATH_ORGANIZATION_ID`, `SIGNPATH_PROJECT_SLUG`, `SIGNPATH_SIGNING_POLICY_SLUG`, `SIGNPATH_ARTIFACT_CONFIGURATION_SLUG` (токен в этот job не передаётся): заданы все четыре - подпись включена; задана часть - ошибка; ни одной - неподписанный релиз, если не стоит `SIGNPATH_REQUIRED=true` (тогда ошибка);
    - job `sign` (только теги `v*` и только если подпись настроена): отправляет артефакт в SignPath, публикует `GameLauncher-windows-signed` (ожидание до 30 минут);
    - job `verify-signature` (windows-latest, если была подпись): `Get-AuthenticodeSignature` единственного `.exe` (имя `GameLauncher-Portable-*.exe`), статус `Valid`, издатель - SignPath Foundation;
@@ -43,6 +43,23 @@ Portable при каждом запуске распаковывается во 
 7. **Права Actions по умолчанию.** Settings -> Actions -> General -> Workflow permissions: Read repository contents and packages permissions. Галочку Allow GitHub Actions to create and approve pull requests - снять. (Workflow сам запрашивает `contents: write` только в job `release`.)
 
 Проверка: перед первым релизом убедиться, что в Settings -> Rules видны оба ruleset со статусом Active, в Environments есть `release` с Required reviewers, а в списке токенов нет лишнего.
+
+## Нативный модуль koffi
+
+Зависимость `koffi` (MIT) нужна, чтобы при автозапуске лаунчер стал активным окном и получал ввод геймпада (ADR 0003). Новых секретов и настроек CI она не требует.
+
+- `npm ci` на `windows-latest` ставит из optional-пакетов только `@koromix/koffi-win32-x64` (готовый `koffi.node`). Если готовый файл не загрузится, install-скрипт koffi попробует собрать модуль из исходников; такую сборку отвергнет `check-portable.js`.
+- `.node` не грузится из `app.asar`, поэтому в `package.json` (`build`) koffi указан в `asarUnpack`, а `npmRebuild` равен `false`.
+- Если в проекте появится другая нативная зависимость, `check-portable.js` упадёт на лишнем `.node`: добавьте её в проверку осознанно.
+- `check-portable.js` проверяет наличие и архитектуру файла, но не загружает его. Что модуль работает, проверяется на Windows по журналу `%APPDATA%\Game Launcher\logs\startup-focus.log` после перезагрузки.
+
+### Перед релизом вручную (Windows)
+
+`koffi.node` не подписан, поэтому перед тегом проверьте артефакт CI (ADR 0003, разделы 6 и 10):
+
+1. Defender: «Проверка выбранных объектов» для скачанного `.exe` и полная проверка папки распаковки в `%TEMP%` при запущенном лаунчере. Ожидается 0 срабатываний, в журнале защиты нет записей.
+2. VirusTotal для `.exe` из артефакта (загрузка туда делает файл доступным третьим лицам; решает владелец).
+3. На Windows 11 с включённым Smart App Control неподписанные файлы могут блокироваться; это относится и к самому лаунчеру (ADR 0002, риск R1).
 
 ## Подпись кода (SignPath)
 

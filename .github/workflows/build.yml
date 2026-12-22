@@ -64,6 +64,19 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # install-скрипт koffi при неудаче с готовым модулем молча собирает его из исходников: такой бинарник в релиз не берём.
+      - name: Verify koffi is prebuilt
+        shell: bash
+        run: |
+          if [ -e node_modules/koffi/build ]; then
+            echo "::error::koffi собран из исходников (есть node_modules/koffi/build)"
+            exit 1
+          fi
+          if [ ! -f node_modules/@koromix/koffi-win32-x64/win32_x64/koffi.node ]; then
+            echo "::error::нет готового @koromix/koffi-win32-x64/win32_x64/koffi.node"
+            exit 1
+          fi
+
       - name: Tests
         run: npm test
 
@@ -100,6 +113,7 @@ jobs:
 
       # Проверка портативной сборки: один exe с версией в имени, нет установщика и файлов автообновления,
       # в манифестах asInvoker (лаунчер не вызывает UAC). Имя без setup/install/update/patch (AC-64).
+      # koffi.node (win32-x64) лежит вне asar, других .node и платформ koffi в сборке нет (AC-80).
       - name: Verify portable
         run: node scripts/check-portable.js dist "$(node -p "require('./package.json').version")"
         shell: bash

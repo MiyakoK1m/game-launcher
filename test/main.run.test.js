@@ -190,11 +190,16 @@ const withH = async (opts, fn) => {
       h.winHandlers.focus();
       await h.invoke('run', { key: 'epic:e1', kind: 'launch' });
       h.winHandlers.blur(); h.winCalls.length = 0;
-      Date.now = () => realNow() + 31000;
-      try { sp.calls[0].child.emit('exit', 0); } finally { Date.now = realNow; }
-      const tops = h.winCalls.filter((c) => c[0] === 'setAlwaysOnTop');
-      assert.ok(tops.length && tops[tops.length - 1][1] === false, 'последний topmost = false');
-      assert.ok(h.winCalls.some((c) => c[0] === 'flashFrame' && c[1] === true));
+      const { mock } = require('node:test');
+      mock.timers.enable({ apis: ['setTimeout'] });
+      try {
+        Date.now = () => realNow() + 31000;
+        try { sp.calls[0].child.emit('exit', 0); } finally { Date.now = realNow; }
+        mock.timers.tick(700); // активация асинхронна: проверка фокуса по таймеру
+        const tops = h.winCalls.filter((c) => c[0] === 'setAlwaysOnTop');
+        assert.ok(tops.length && tops[tops.length - 1][1] === false, 'последний topmost = false');
+        assert.ok(h.winCalls.some((c) => c[0] === 'flashFrame' && c[1] === true));
+      } finally { mock.timers.reset(); }
     });
   });
 

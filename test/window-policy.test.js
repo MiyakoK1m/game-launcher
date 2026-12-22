@@ -1,7 +1,7 @@
 'use strict';
 // Автомат окна консольного режима (src/window-policy.js): каждая строка таблицы ADR 0002 7.1 - отдельный тест.
 const assert = require('assert');
-const { createPolicy, LAUNCH_WAIT_MS, REFULLSCREEN_MS, GUARD_MS, REFOCUS_DELAYS_MS, MIN_ALIVE_RETURN_MS, MINIMIZE_CHECK_MS } = require('../src/window-policy');
+const { createPolicy, LAUNCH_WAIT_MS, REFULLSCREEN_MS, GUARD_MS, REFOCUS_DELAYS_MS, STABLE_FOCUS_MS, FOCUS_CHECK_MS, MIN_ALIVE_RETURN_MS, MINIMIZE_CHECK_MS } = require('../src/window-policy');
 
 let passed = 0, failed = 0;
 const test = (name, fn) => {
@@ -72,7 +72,7 @@ test('Игра: потеря фокуса после запуска -> gameState
 test('Прямой exe завершился, жил >= 30 с, окно не в фокусе: вернуть на передний план', () => {
   const { h } = home();
   h('externalAction', { kind: 'game', key: 'gog:1' }); h('blur');
-  assert.deepStrictEqual(names(h('gameExit', { aliveMs: MIN_ALIVE_RETURN_MS })), ['bringToFront']);
+  assert.deepStrictEqual(names(h('gameExit', { aliveMs: MIN_ALIVE_RETURN_MS })), ['timer:focus-check', 'bringToFront']);
 });
 test('Прямой exe завершился быстро (< 30 с): загрузчик/Galaxy, ничего не делаем', () => {
   const { h } = home();
@@ -84,24 +84,73 @@ test('Прямой exe завершился, окно уже в фокусе: н
   const { h } = home();
   assert.deepStrictEqual(h('gameExit', { aliveMs: 10 * 60000 }), []);
 });
-test('Автозапуск: потеря фокуса не по нашей команде - 3 попытки с паузами 1, 3, 6 с', () => {
+test('Автозапуск: потеря фокуса не по нашей команде - 6 попыток с паузами 1, 3, 6, 6, 6, 6 с в пределах 60 с', () => {
   const { p, h } = mk({ autostart: true });
   const st = h('start');
   assert.deepStrictEqual(names(st), ['fullscreen', 'show', 'focus', 'timer:refocus']);
+  assert.deepStrictEqual(REFOCUS_DELAYS_MS, [1000, 3000, 6000, 6000, 6000, 6000]);
+  assert.ok(REFOCUS_DELAYS_MS.reduce((a, b) => a + b) < GUARD_MS);
   assert.strictEqual(st[3].ms, REFOCUS_DELAYS_MS[0]);
   h('focus');                                   // в фокусе: таймер отменён
   const b = h('blur');                          // Steam забрал фокус
   assert.deepStrictEqual(names(b), ['topmost:false', 'timer:refocus']);
   assert.strictEqual(b.find((c) => c.cmd === 'timer').ms, 1000);
-  let r = h('timer', { id: 'refocus' });
-  assert.deepStrictEqual(names(r), ['bringToFront', 'timer:refocus']); assert.strictEqual(r[1].ms, 3000);
-  r = h('timer', { id: 'refocus' });
-  assert.deepStrictEqual(names(r), ['bringToFront', 'timer:refocus']); assert.strictEqual(r[1].ms, 6000);
-  r = h('timer', { id: 'refocus' });
-  assert.deepStrictEqual(names(r), ['bringToFront'], 'третья попытка последняя');
-  assert.deepStrictEqual(h('timer', { id: 'refocus' }), [], 'четвёртой нет');
-  assert.deepStrictEqual(names(h('blur')), ['topmost:false'], 'после трёх попыток блюр больше не вызывает возврат');
+  for (let i = 1; i <= 6; i++) {
+    const r = h('timer', { id: 'refocus' });
+    assert.strictEqual(r.filter((c) => c.cmd === 'bringToFront' && c.force).length, 1, 'попытка ' + i);
+    const next = r.find((c) => c.cmd === 'timer' && c.id === 'refocus');
+    assert.strictEqual(next && next.ms, REFOCUS_DELAYS_MS[i], 'пауза после попытки ' + i);
+  }
+  assert.deepStrictEqual(h('timer', { id: 'refocus' }), [], 'седьмой нет');
   assert.strictEqual(p.state, 'away');
+});
+
+// Один перехват: окно получает фокус, держит его ms и теряет. Возвращает команды на blur.
+const grab = (x, ms) => { x.h('focus'); x.tick(ms); return x.h('blur'); };
+const retry = (x) => x.h('timer', { id: 'refocus' }).filter((c) => c.cmd === 'bringToFront').length;
+
+test('Перехваты Steam, Discord и обновляторов (фокус < 3 с): 5 подряд отбиваются с force', () => {
+  const x = mk({ autostart: true }); x.h('start');
+  for (let i = 0; i < 5; i++) {
+    assert.ok(names(grab(x, i % 2 ? STABLE_FOCUS_MS - 1 : 200)).includes('timer:refocus'), 'перехват ' + (i + 1));
+    x.tick(REFOCUS_DELAYS_MS[i]);
+    assert.strictEqual(retry(x), 1, 'возврат ' + (i + 1));
+  }
+});
+test('Перехваты: лимит 6 за окно удержания, на седьмой возврата нет', () => {
+  const x = mk({ autostart: true }); x.h('start');
+  for (let i = 0; i < 6; i++) { grab(x, 100); x.tick(REFOCUS_DELAYS_MS[i]); assert.strictEqual(retry(x), 1, String(i + 1)); }
+  assert.deepStrictEqual(names(grab(x, 100)), ['topmost:false']);
+  assert.strictEqual(retry(x), 0);
+});
+test('Фокус держался >= 3 с и ушёл: пользователь переключился сам, удержание кончено навсегда', () => {
+  for (const ms of [STABLE_FOCUS_MS, 10000]) {
+    const x = mk({ autostart: true }); x.h('start');
+    assert.deepStrictEqual(names(grab(x, ms)), ['topmost:false']);
+    assert.strictEqual(retry(x), 0);
+    assert.deepStrictEqual(names(grab(x, 100)), ['topmost:false'], 'и следующие быстрые перехваты не отбиваются');
+    assert.strictEqual(retry(x), 0);
+  }
+});
+test('Отбитый перехват, затем >= 3 с фокуса: следующий уход уже не отбивается', () => {
+  const x = mk({ autostart: true }); x.h('start');
+  grab(x, 100); x.tick(1000); assert.strictEqual(retry(x), 1);
+  assert.deepStrictEqual(names(grab(x, STABLE_FOCUS_MS)), ['topmost:false']);
+  assert.strictEqual(retry(x), 0);
+});
+test('Повторное событие focus без blur не обнуляет отсчёт 3 с', () => {
+  const x = mk({ autostart: true }); x.h('start'); x.h('focus'); x.tick(2000);
+  assert.deepStrictEqual(names(grab(x, 1000)), ['topmost:false']);
+});
+test('Обычный режим и сворачивание (кнопкой или средствами Windows) кончают удержание', () => {
+  for (const [name, leave] of [['обычный режим', (x) => { x.h('mode', { bigPicture: false }); x.h('mode', { bigPicture: true }); }],
+    ['кнопка', (x) => x.h('minimize')], ['Windows', (x) => x.h('osMinimize')]]) {
+    const x = mk({ autostart: true }); x.h('start'); x.h('focus'); x.h('blur');
+    leave(x);
+    assert.strictEqual(retry(x), 0, name);
+    grab(x, 100);
+    assert.strictEqual(retry(x), 0, name);
+  }
 });
 test('Автозапуск: фокус вернулся сам - таймер отменяется, попыток не тратим', () => {
   const { h } = mk({ autostart: true });
@@ -151,11 +200,11 @@ test('second-instance при запущенной игре без --autostart: �
 });
 test('resume / unlock-screen: bounds; фокус возвращаем только если были впереди', () => {
   const a = home();
-  assert.deepStrictEqual(names(a.h('resume')), ['fullscreen', 'bringToFront']);
-  assert.deepStrictEqual(names(a.h('unlockScreen')), ['fullscreen', 'bringToFront']);
+  assert.deepStrictEqual(names(a.h('resume')), ['fullscreen', 'timer:focus-check', 'bringToFront']);
+  assert.deepStrictEqual(names(a.h('unlockScreen')), ['fullscreen', 'cancelTimer:focus-check', 'timer:focus-check', 'bringToFront']);
   // сон/блокировка забрали фокус (blur из home): после пробуждения возвращаем
   const b = home(); b.h('blur');
-  assert.deepStrictEqual(names(b.h('resume')), ['fullscreen', 'bringToFront']);
+  assert.deepStrictEqual(names(b.h('resume')), ['fullscreen', 'timer:focus-check', 'bringToFront']);
   // игра на переднем плане: окно и фокус не трогаем
   const c = home(); c.h('externalAction', { kind: 'game', key: 'steam:1' }); c.h('blur');
   assert.deepStrictEqual(c.h('resume'), []);
@@ -288,6 +337,53 @@ test('launch-wait: возврат home шлёт gameState timeout для это�
   assert.deepStrictEqual(h('timer', { id: 'launch-wait' }), [{ cmd: 'topmost', value: true }, { cmd: 'gameState', key: 'x:9', state: 'timeout' }]);
   const b = home(); b.h('externalAction', { kind: 'store' });
   assert.ok(!names(b.h('externalCancel')).some((n) => n.startsWith('gameState')));
+});
+
+
+// ---- ADR 0003 5.2: force и отложенная проверка фокуса ----
+const forced = (cmds) => cmds.filter((c) => c.cmd === 'focus' || c.cmd === 'bringToFront').map((c) => c.force);
+
+test('force: старт при автозапуске, refocus, «Открыть», второй запуск', () => {
+  assert.deepStrictEqual(forced(mk({ autostart: true }).h('start')), [true]);
+  assert.deepStrictEqual(forced(mk().h('start')), [false]);
+  const a = mk({ autostart: true }); a.h('start');
+  for (let i = 0; i < 6; i++) assert.deepStrictEqual(forced(a.h('timer', { id: 'refocus' })), [true]);
+  const b = home(); b.h('hidden');
+  assert.deepStrictEqual(forced(b.h('open')), [true]);
+  b.h('blur');
+  assert.deepStrictEqual(forced(b.h('secondInstance', { autostart: false })), [true]);
+});
+test('force: никогда в gameExit / refresh / resume / unlockScreen / displayChange (и при автозапуске)', () => {
+  for (const autostart of [false, true]) {
+    const g = home({ autostart }); g.h('externalAction', { kind: 'game', key: 'x:1' }); g.h('blur');
+    assert.deepStrictEqual(forced(g.h('gameExit', { aliveMs: 60000 })), [false]);
+    const x = home({ autostart });
+    for (const e of ['resume', 'unlockScreen']) assert.deepStrictEqual(forced(x.h(e)), [false], e);
+    assert.deepStrictEqual(forced(x.h('refresh', { wasHome: true })), [false]);
+    assert.deepStrictEqual(forced(x.h('displayChange')), []);
+  }
+});
+test('focus-check без focus: topmost снят и мигание; таймер 700 мс ставится раньше bringToFront', () => {
+  const { h } = home(); h('blur');
+  const cmds = h('resume');
+  assert.strictEqual(cmds.find((c) => c.id === 'focus-check').ms, FOCUS_CHECK_MS);
+  assert.strictEqual(FOCUS_CHECK_MS, 700);
+  assert.deepStrictEqual(names(h('timer', { id: 'focus-check' })), ['topmost:false', 'flashFrame']);
+});
+test('focus до таймера: focus-check отменён; опоздавшее срабатывание ничего не делает', () => {
+  const { h } = home(); h('blur'); h('resume');
+  assert.ok(names(h('focus')).includes('cancelTimer:focus-check'));
+  h('blur');
+  assert.deepStrictEqual(h('timer', { id: 'focus-check' }), []);
+});
+test('focus-check отменяется внешним действием, сворачиванием, треем и обычным режимом; в фокусе - не мигает', () => {
+  for (const [e, d] of [['externalAction', { kind: 'game', key: 'x:1' }], ['minimize'], ['hidden'], ['mode', { bigPicture: false }]]) {
+    const x = home(); x.h('blur'); x.h('resume');
+    assert.ok(names(x.h(e, d)).includes('cancelTimer:focus-check'), e);
+    assert.deepStrictEqual(x.h('timer', { id: 'focus-check' }), [], e);
+  }
+  const y = home(); y.h('resume'); // уже в фокусе: событие focus не придёт
+  assert.deepStrictEqual(y.h('timer', { id: 'focus-check' }), []);
 });
 
 console.log(`\n${passed} passed, ${failed} failed (window-policy.test.js)`);
