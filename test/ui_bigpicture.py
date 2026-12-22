@@ -1134,7 +1134,73 @@ async def t_s_a11y(b, errs):
     check(await ev(pg, "getComputedStyle(document.querySelector('.bp-key.focused')).transform") == 'none', 'нет масштаба при reduced motion')
     await pg.close()
 
+async def t_no_shift(b, errs):
+    # «Дизайн сдвигается влево»: фон выступает за края, и прокрутка к вкладке/карточке двигала весь #bp
+    plats = ['steam', 'epic', 'gog', 'ubisoft', 'ea', 'battlenet', 'xbox', 'amazon', 'rockstar', 'pc']
+    games = [mk(i, platform=p, id=f'{p}{i}', title=f'{p} {i:02d}', installed=i % 2 == 0) for p in plats for i in range(14)]
+    pos = """(()=>{const l=s=>Math.round(document.querySelector(s).getBoundingClientRect().left);const bp=document.getElementById('bp');
+      const t=document.querySelector('#bpTabs .active').getBoundingClientRect(), bar=document.getElementById('bpTabs').getBoundingClientRect();
+      return {scroll:[document.scrollingElement.scrollLeft,document.scrollingElement.scrollTop,bp.scrollLeft,bp.scrollTop],
+        left:[l('#bp'),l('.bp-logo'),l('#bpInfo'),l('#bpGrid')], tabVisible:t.left>=bar.left-1&&t.right<=bar.left+bar.width*0.92+1}})()"""
+    for vp in ((1920, 1080), (1280, 720)):
+        pg = await new_page(b, games, errs, vp=vp); await pad(pg, START)
+        first = await ev(pg, pos)
+        n = await ev(pg, 'bpTabs().length')
+        check(n == 14, f'вкладок: {n}')
+        for btn in [RB] * n + [LB] * n:
+            await pad(pg, btn); await pg.wait_for_timeout(450)  # плавная прокрутка панели вкладок
+            for d in (None, DOWN, RIGHT):
+                if d: await pad(pg, d)
+                r = await ev(pg, pos); name = await tabname(pg)
+                check(r['scroll'] == [0, 0, 0, 0], f'{vp} {name}: прокрутка {r["scroll"]}')
+                check(r['left'] == first['left'], f'{vp} {name}: смещение {r["left"]} != {first["left"]}')
+            check(r['tabVisible'], f'{vp} {name}: активная вкладка не видна целиком')
+        # поиск: прокрутка к результату тоже не двигает экран; после выхода вкладка на месте
+        for _ in range(n - 1): await pad(pg, RB)
+        await pad(pg, Y); await ev(pg, "bpInput('lb')"); await pg.keyboard.type('pc'); await pad(pg, RT); await pad(pg, DOWN)
+        r = await ev(pg, pos.replace("l('#bpGrid')", "l('#bpSearch')"))
+        check(r['scroll'] == [0, 0, 0, 0], f'{vp} поиск: прокрутка {r["scroll"]}')
+        await ev(pg, 'bpSearchClose()'); await pg.wait_for_timeout(600)
+        r = await ev(pg, pos)
+        check(r['scroll'] == [0, 0, 0, 0] and r['tabVisible'], f'{vp} после поиска: {r}')
+        await pg.close()
+
+async def t_no_title_on_cover(b, errs):
+    games = [mk(1, title='Без обложки', installed=True),
+             mk(2, title='Битая', installed=True, cover='file:///nonexistent.jpg'),
+             mk(3, platform='pc', title='Со значком', installed=True, icon='data:image/png;base64,iVBORw0KGgo=')]
+    pg = await new_page(b, games, errs); await pad(pg, START); await ev(pg, "bp.tab=2; bpRender()"); await pg.wait_for_timeout(300)
+    cards = """(sel)=>[...document.querySelectorAll(sel+' .bp-card')].map(c=>({cover:c.querySelector('.bp-cover .ph').textContent.trim(),
+      name:c.querySelector('.bp-name').textContent, shown:c.querySelector('.bp-name').getBoundingClientRect().height>0}))"""
+    async def verify(sel):
+        got = await pg.evaluate(cards, sel)
+        check(sorted(c['name'] for c in got) == ['Без обложки', 'Битая', 'Со значком'] and all(c['shown'] for c in got), f'{sel}: подписи {got}')
+        check(all(c['cover'] in ('', 'STEAM', 'ПК') for c in got), f'{sel}: название на обложке {got}')
+    await verify('#bpGrid')
+    await pad(pg, A); check((await ev(pg, "document.querySelector('.bp-d-cover').textContent")).strip() in ('STEAM', 'ПК'), 'экран игры: название на обложке')
+    await pad(pg, B); await pad(pg, Y); await ev(pg, "bpSChipActivate('installed')")
+    await verify('#bpSGrid')
+    await ev(pg, 'bpExit()')
+    got = await ev(pg, "[...document.querySelectorAll('#grid .card')].map(c=>[c.querySelector('.cover .ph').textContent.trim(), c.querySelector('.name').textContent])")
+    check(len(got) == 3 and all(p in ('', 'STEAM', 'ПК') and n for p, n in got), f'обычный режим: {got}')
+    await pg.close()
+
+async def t_cover_on_top(b, errs):
+    img = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='300'%3E%3Crect width='200' height='300'/%3E%3C/svg%3E"
+    pg = await new_page(b, [mk(1, title='С обложкой', installed=True, cover=img)], errs)
+    top = """(sel)=>{const c=document.querySelector(sel);const r=c.getBoundingClientRect();
+      const el=document.elementFromPoint(r.left+r.width/2,r.top+r.height/2);return el===c.querySelector(':scope > img')}"""
+    check(await pg.evaluate(top, '#grid .cover'), 'обычный режим: заглушка поверх обложки')
+    await pg.click('#grid .card'); check(await pg.evaluate(top, '#dCover'), 'карточка игры: заглушка поверх обложки')
+    await pg.keyboard.press('Escape'); await pad(pg, START); await pg.wait_for_timeout(300)
+    check(await pg.evaluate(top, '#bpGrid .bp-cover'), 'Big Picture: заглушка поверх обложки')
+    await pad(pg, A); check(await pg.evaluate(top, '.bp-d-cover'), 'Big Picture, экран игры: заглушка поверх обложки')
+    await pg.close()
+
 TESTS = [
+ ('39', 'Заглушка не перекрывает картинку обложки', t_cover_on_top),
+ ('37', 'Переключение вкладок и фокуса не сдвигает раскладку', t_no_shift),
+ ('38', 'Названия нет на обложке, подпись под карточкой есть', t_no_title_on_cover),
  ('1', 'Вход: кнопка / Start / Guide / F11 + setFullScreen(true)', t_enter),
  ('2', 'Навигация, автоповтор, LT/RT, PageUp/PageDown', t_nav),
  ('3', 'Экран игры: кнопки, навигация, A/B/Esc', t_detail),

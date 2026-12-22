@@ -72,16 +72,26 @@ function bpRender() {
   bp.focus = Math.max(0, Math.min(bp.focus, bp.list.length - 1));
 
   $('#bpTabs').innerHTML = tabs.map((t, i) => `<div class="bp-tab${i === bp.tab ? ' active' : ''}" data-tab="${i}">${esc(t.label)}</div>`).join('');
-  const activeTab = $('#bpTabs .bp-tab.active');
-  if (activeTab) activeTab.scrollIntoView({ inline: 'center', block: 'nearest' });
   const grid = $('#bpGrid');
   grid.innerHTML = bp.list.map((g, i) => `
     <div class="bp-card${g.installed ? '' : ' not-installed'}" data-i="${i}" style="--c: var(--${esc(g.platform)}, #999)">
       <div class="bp-cover">${coverHtml(g)}${g.installed ? '<span class="bp-inst">● Установлена</span>' : ''}</div>
+      <div class="bp-name">${esc(g.title)}</div>
     </div>`).join('') ||
     (state.loaded ? '<div class="bp-empty">Здесь пока пусто. Откройте меню (<b>Start</b> или <b>M</b>) → «Обновить библиотеку».</div>' : '<div class="bp-empty">Загрузка библиотеки…</div>');
   bpUpdateFocus(false);
   bpShowScreen();
+  bpCenterTab(); // после bpShowScreen: при выходе из поиска панель вкладок до этого скрыта
+}
+
+// Активная вкладка по центру панели. Прокручиваем только саму панель: scrollIntoView двигает и всех предков (сдвигался весь #bp).
+function bpCenterTab() {
+  const bar = $('#bpTabs');
+  const tab = bar.querySelector('.bp-tab.active');
+  if (!tab) return;
+  const b = bar.getBoundingClientRect();
+  const t = tab.getBoundingClientRect();
+  bar.scrollTo({ left: bar.scrollLeft + (t.left + t.width / 2) - (b.left + b.width / 2) });
 }
 
 // Переключает видимость экрана игры / меню и подсказки, не перестраивая сетку.
@@ -1069,7 +1079,8 @@ function bpSAppendCards(to) {
   for (let i = s.nRender || 0; i < to; i++) {
     const g = s.list[i];
     html += `<div class="bp-card${g.installed ? '' : ' not-installed'}" data-i="${i}" style="--c: var(--${esc(g.platform)}, #999)">
-        <div class="bp-cover">${coverHtml(g)}${g.installed ? '<span class="bp-inst">● Установлена</span>' : ''}</div></div>`;
+        <div class="bp-cover">${coverHtml(g)}${g.installed ? '<span class="bp-inst">● Установлена</span>' : ''}</div>
+        <div class="bp-name">${esc(g.title)}</div></div>`;
   }
   $('#bpSGrid').insertAdjacentHTML('beforeend', html);
   s.nRender = to;

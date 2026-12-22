@@ -9,7 +9,8 @@ body.bp-on > aside, body.bp-on > main { display: none; }
   background: #07090d;
   display: flex;
   flex-direction: column;
-  overflow: hidden;
+  /* clip, а не hidden: размытый фон выступает за края на 60px, и при hidden focus()/scrollIntoView прокручивают весь экран */
+  overflow: clip;
   user-select: none;
 }
 .bp-bg {
@@ -30,7 +31,8 @@ body.bp-on > aside, body.bp-on > main { display: none; }
   padding: 26px 56px 10px;
 }
 .bp-logo { font-weight: 800; font-size: 22px; white-space: nowrap; }
-.bp-tabs { display: flex; gap: 6px; flex: 1; overflow-x: auto; scrollbar-width: none; scroll-behavior: smooth; mask-image: linear-gradient(90deg, #000 92%, transparent); }
+/* padding-right: последняя вкладка не должна попадать под затухание mask-image */
+.bp-tabs { display: flex; gap: 6px; flex: 1; min-width: 0; padding-right: 8%; overflow-x: auto; scrollbar-width: none; scroll-behavior: smooth; mask-image: linear-gradient(90deg, #000 92%, transparent); }
 .bp-tabs::-webkit-scrollbar { display: none; }
 .bp-tab {
   padding: 9px 18px;
@@ -61,7 +63,9 @@ body.bp-on > aside, body.bp-on > main { display: none; }
   scrollbar-width: none;
 }
 .bp-grid::-webkit-scrollbar { display: none; }
-.bp-card { cursor: pointer; transition: transform .14s ease-out; }
+.bp-card { min-width: 0; cursor: pointer; transition: transform .14s ease-out; }
+.bp-name { margin-top: 10px; font-size: 16px; text-align: center; color: #aab2c2; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bp-card.focused .bp-name { color: #fff; font-weight: 700; }
 .bp-cover {
   aspect-ratio: 2 / 3;
   border-radius: 12px;
@@ -72,7 +76,7 @@ body.bp-on > aside, body.bp-on > main { display: none; }
   transition: box-shadow .14s;
 }
 .bp-cover img { width: 100%; height: 100%; object-fit: cover; display: block; }
-.bp-cover .ph { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; text-align: center; padding: 16px; font-weight: 700; font-size: 19px; color: #cfd5e0; }
+.bp-cover .ph { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; }
 .bp-card.not-installed .bp-cover img { filter: grayscale(.8) brightness(.6); }
 .bp-inst { position: absolute; left: 10px; bottom: 10px; font-size: 12px; font-weight: 700; color: #3ccf7a; background: rgba(0, 0, 0, .7); padding: 3px 8px; border-radius: 6px; opacity: 0; transition: opacity .14s; }
 .bp-card.focused { transform: scale(1.09); z-index: 2; }
@@ -120,7 +124,7 @@ body.bp-on > aside, body.bp-on > main { display: none; }
 .bp-d-inner { position: relative; display: flex; gap: 60px; align-items: center; padding: 24px 9vw 92px; width: 100%; height: 100%; box-sizing: border-box; min-height: 0; }
 .bp-d-cover { width: min(30vw, 380px); max-height: 100%; aspect-ratio: 2 / 3; flex: none; border-radius: 16px; overflow: hidden; position: relative; background: linear-gradient(160deg, #262e3b, #11141a); box-shadow: 0 24px 60px rgba(0, 0, 0, .7); }
 .bp-d-cover img { width: 100%; height: 100%; object-fit: cover; display: block; }
-.bp-d-cover .ph { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; text-align: center; padding: 20px; font-size: 26px; font-weight: 700; }
+.bp-d-cover .ph { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; }
 .bp-d-body { flex: 1; min-width: 0; }
 .bp-d-title { font-size: clamp(30px, 3.6vw, 52px); margin: 0 0 16px; line-height: 1.12; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; line-clamp: 3; overflow: hidden; overflow-wrap: anywhere; }
 .bp-d-meta { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 28px; }

@@ -128,7 +128,7 @@ async def t_platform(b, errs):  # FS-22, FS-23, FS-25
     check(await pg.get_attribute(card(OLD) + ' img.gicon', 'src') == PNG, 'onGameIcons обновил карточку')
     check(await pg.get_attribute(card(HK) + ' img.gicon', 'src') == PNG, 'плохой icon не принят')
     await pg.evaluate(f"window.__cb.icons([{{key:'{OLD}',icon:null}}])")
-    check(await pg.query_selector(card(OLD) + ' img') is None and await pg.text_content(card(OLD) + ' .ph') == 'Old Game', 'icon null: обычная заглушка')
+    check(await pg.query_selector(card(OLD) + ' img') is None and await pg.text_content(card(OLD) + ' .ph') == 'ПК', 'icon null: обычная заглушка с меткой платформы')
     check(await pg.get_attribute(card(OLD) + ' .ph', 'class') == 'ph', 'без has-icon')
     await pg.evaluate(f"window.__cb.icons([{{key:'{OLD}',icon:'{PNG}'}}])")
     await pg.evaluate('bpEnter()')

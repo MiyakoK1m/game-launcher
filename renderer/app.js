@@ -87,15 +87,16 @@ const ipcMsg = (e) => String((e && e.message) || e).replace(/^Error invoking rem
 // Значок exe (игры «ПК»): только PNG в data:-ссылке, всё остальное игнорируется.
 const ICON_RE = /^data:image\/png;base64,[A-Za-z0-9+/=]+$/;
 const hasIcon = (g) => typeof g.icon === 'string' && ICON_RE.test(g.icon);
+// Заглушка без названия игры (оно всегда показано рядом с обложкой): значок exe, иначе метка платформы.
 function coverHtml(g) {
   const ph = !g.cover && hasIcon(g)
-    ? `<div class="ph has-icon"><img class="gicon" src="${g.icon}" alt=""><span>${esc(g.title)}</span></div>`
-    : `<div class="ph">${esc(g.title)}</div>`;
+    ? `<div class="ph has-icon"><img class="gicon" src="${g.icon}" alt=""></div>`
+    : `<div class="ph"><span class="ph-plat">${esc(pinfo(g.platform).short)}</span></div>`;
   if (!g.cover) return ph;
   const fb = g.coverFallback ? ` data-fallback="${esc(g.coverFallback)}"` : '';
   return `${ph}<img src="${esc(g.cover)}"${fb} loading="lazy" alt="">`;
 }
-// Broken images: try the fallback once, otherwise show the title placeholder.
+// Broken images: try the fallback once, otherwise show the placeholder.
 document.addEventListener('error', (e) => {
   const img = e.target;
   if (img.tagName !== 'IMG') return;
