@@ -2,6 +2,8 @@
 // Удержание Start в настоящем main.js (ADR 0005 5.4, H5): подставные electron, user32 и XInput; время настоящее.
 const assert = require('assert');
 const fs = require('fs');
+const os = require('os');
+const path = require('path');
 const { createHarness } = require('./helpers/main-harness');
 const { createFakeXInput } = require('./helpers/fake-pad');
 
@@ -99,25 +101,82 @@ const called = (h, name) => h.winCalls.filter((c) => c[0] === name).length;
   await test('padHotkey переживает сохранение других настроек (AC-96); по умолчанию true', async () => {
     const saved = (h) => JSON.parse(fs.readFileSync(h.file('settings.json'), 'utf8')).padHotkey;
     await withH({ settings: { padHotkey: false } }, async (h) => {
-      const r = await h.invoke('save-settings', { steamId: '1' });
+      const r = await h.invoke('save-settings', { steamId: '76561198000000001' });
       assert.strictEqual(r.padHotkey, false);
       assert.strictEqual(saved(h), false);
     });
     await withH({}, async (h) => {
       assert.strictEqual((await h.invoke('get-state')).settings.padHotkey, true);
-      await h.invoke('save-settings', { steamId: '1' });
+      await h.invoke('save-settings', { steamId: '76561198000000001' });
       assert.strictEqual(saved(h), true);
     });
   });
 
-  await test('save-settings { padHotkey } останавливает и запускает опрос; не-boolean игнорируется', () => withH({}, async (h, x) => {
+  await test('set-pad-hotkey останавливает и запускает опрос, get-pad-hotkey отдаёт состояние; save-settings ключ не пишет', () => withH({}, async (h, x) => {
     const polled = async () => { x.calls.length = 0; await sleep(350); return x.calls.length > 0; };
-    await h.invoke('save-settings', { padHotkey: false });
-    assert.ok(!(await polled()));
-    await h.invoke('save-settings', { padHotkey: 'yes' });
+    assert.deepStrictEqual(await h.invoke('get-pad-hotkey'), { enabled: true, available: true });
+    assert.deepStrictEqual(await h.invoke('set-pad-hotkey', { enabled: false }), { enabled: false, available: true });
     assert.ok(!(await polled()));
     await h.invoke('save-settings', { padHotkey: true });
+    assert.ok(!(await polled()), 'save-settings настройку не меняет');
+    assert.strictEqual((await h.invoke('get-pad-hotkey')).enabled, false);
+    await h.invoke('set-pad-hotkey', { enabled: true });
     assert.ok(await polled());
+  }));
+
+  await test('set-pad-hotkey: только { enabled: boolean }, иначе отказ и файл не тронут', () => withH({ settings: { padHotkey: false } }, async (h, x) => {
+    const before = fs.readFileSync(h.file('settings.json'), 'utf8');
+    for (const bad of [undefined, null, true, 'x', [], [true], {}, { enabled: 'yes' }, { enabled: 1 }, { enabled: true, x: 1 }, { on: true }]) {
+      await assert.rejects(h.invoke('set-pad-hotkey', bad), /Неверный запрос/, String(JSON.stringify(bad)));
+    }
+    assert.strictEqual(fs.readFileSync(h.file('settings.json'), 'utf8'), before);
+    assert.strictEqual(x.calls.length, 0);
+  }));
+
+  await test('set-pad-hotkey меняет только свой ключ (сохранённые секреты не перешифровываются)', () => withH({ settings: { steamApiKey: { e: 'чужой-шифр' }, steamId: '7' } }, async (h) => {
+    await h.invoke('set-pad-hotkey', { enabled: false });
+    const raw = JSON.parse(fs.readFileSync(h.file('settings.json'), 'utf8'));
+    assert.deepStrictEqual(raw.steamApiKey, { e: 'чужой-шифр' });
+    assert.strictEqual(raw.steamId, '7');
+    assert.strictEqual(raw.padHotkey, false);
+  }));
+
+  await test('get-pad-hotkey: XInput не загрузился или не Windows - available:false', async () => {
+    await withH({ platform: 'linux', native: false }, async (h) => {
+      assert.deepStrictEqual(await h.invoke('get-pad-hotkey'), { enabled: true, available: false });
+    });
+  });
+
+  await test('Выключенная настройка переживает перезапуск; включение после него запускает опрос', async () => {
+    const userData = fs.mkdtempSync(path.join(os.tmpdir(), 'gl-pad-'));
+    await withH({ userData, keepData: true }, async (h) => { await h.invoke('set-pad-hotkey', { enabled: false }); });
+    await withH({ userData }, async (h, x) => {
+      assert.deepStrictEqual(await h.invoke('get-pad-hotkey'), { enabled: false, available: null });
+      await sleep(350);
+      assert.strictEqual(x.calls.length, 0);
+      assert.deepStrictEqual(await h.invoke('set-pad-hotkey', { enabled: true }), { enabled: true, available: true });
+      await sleep(350);
+      assert.ok(x.calls.length > 0);
+    });
+  });
+
+  await test('AC-96: сохранение ключа Steam и папок не теряет padHotkey:false', () => withH({ settings: { padHotkey: false } }, async (h, x) => {
+    const pub = await h.invoke('save-settings', { steamApiKey: 'a'.repeat(32), steamId: '7'.repeat(17), extraGameDirs: [] });
+    assert.strictEqual(pub.padHotkey, false);
+    assert.strictEqual(JSON.parse(fs.readFileSync(h.file('settings.json'), 'utf8')).padHotkey, false);
+    await sleep(350);
+    assert.strictEqual(x.calls.length, 0);
+  }));
+
+  await test('set-pad-hotkey: файл настроек не записался - ошибка, опрос не переключается', () => withH({}, async (h, x) => {
+    const real = fs.writeFileSync, realRename = fs.renameSync;
+    const boom = (orig) => (p, ...a) => { if (String(p).includes('settings.json')) throw new Error('EACCES'); return orig(p, ...a); };
+    fs.writeFileSync = boom(real); fs.renameSync = boom(realRename);
+    try { await assert.rejects(h.invoke('set-pad-hotkey', { enabled: false }), /EACCES/); }
+    finally { fs.writeFileSync = real; fs.renameSync = realRename; }
+    assert.strictEqual((await h.invoke('get-pad-hotkey')).enabled, true);
+    x.calls.length = 0; await sleep(350);
+    assert.ok(x.calls.length > 0, 'опрос продолжается');
   }));
 
   await test('save-settings не с объектом - «Неверный запрос», настройки не тронуты', () => withH({ settings: { padHotkey: false } }, async (h) => {

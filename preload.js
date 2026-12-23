@@ -20,6 +20,9 @@ contextBridge.exposeInMainWorld('api', {
     if (!req || typeof req !== 'object') throw new Error('setAutostart: ожидается объект { enabled: boolean }');
     return ipcRenderer.invoke('set-autostart', req); // как есть — строго валидирует main
   },
+  getPadHotkey: () => ipcRenderer.invoke('get-pad-hotkey'), // { enabled, available }
+  setPadHotkey: (req) => ipcRenderer.invoke('set-pad-hotkey', object('setPadHotkey', req)), // { enabled: boolean }
+  onPadHotkey: (cb) => ipcRenderer.on('pad-hotkey', () => cb()), // лаунчер вызван удержанием Start; без данных
   getAppInfo: () => ipcRenderer.invoke('get-app-info'),
   openReleases: () => ipcRenderer.invoke('open-releases'),
   getGenresState: () => ipcRenderer.invoke('get-genres-state'),

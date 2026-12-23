@@ -146,14 +146,14 @@ const appids = (h) => h.fetches.map((f) => /appids=(\d+)/.exec(f.url)[1]);
   await test('AC44: ни ключ Steam, ни SteamID, ни cookies не уходят в запросе; только appid; URL строго store.steampowered.com', async () => {
     const h = createHarness({ steamGames: STEAM_GAMES, fetch: okFetch });
     await h.ready();
-    await h.invoke('save-settings', { steamApiKey: 'SECRETKEY0123456789ABCDEF', steamId: '76561198000000000' });
+    await h.invoke('save-settings', { steamApiKey: '0123456789ABCDEF0123456789ABCDEF', steamId: '76561198000000000' });
     await h.invoke('scan');
     await advance(40000, 500);
     assert.ok(h.fetches.length >= 4);
     for (const f of h.fetches) {
       assert.ok(/^https:\/\/store\.steampowered\.com\/api\/appdetails\?appids=\d{1,10}&filters=genres,categories$/.test(f.url), f.url);
       const dump = JSON.stringify([f.url, f.init && { ...f.init, signal: undefined }]);
-      assert.ok(!/SECRETKEY|76561198|key=|steamid|cookie|authorization/i.test(dump), dump);
+      assert.ok(!/0123456789ABCDEF|76561198|key=|steamid|cookie|authorization/i.test(dump), dump);
       assert.strictEqual(f.init.credentials, 'omit');
       assert.strictEqual(f.init.redirect, 'error');
       assert.ok(!f.init.body && (!f.init.method || f.init.method === 'GET'));
@@ -227,7 +227,7 @@ const appids = (h) => h.fetches.map((f) => /appids=(\d+)/.exec(f.url)[1]);
     let inflightSignal = null;
     const h = createHarness({ steamGames: STEAM_GAMES, fetch: (u, init) => new Promise((_res, rej) => { inflightSignal = init.signal; init.signal.addEventListener('abort', () => rej(new DOMException('aborted', 'AbortError'))); }) });
     await h.ready();
-    await h.invoke('save-settings', { steamApiKey: 'KEY-KEEP', steamId: '123' });
+    await h.invoke('save-settings', { steamApiKey: 'FEEDFACEFEEDFACEFEEDFACEFEEDFACE', steamId: '76561198000000123' });
     await h.invoke('scan'); await advance(12000, 500);
     assert.ok(h.fetches.length >= 1 && inflightSignal && !inflightSignal.aborted);
     const st = await h.invoke('set-genre-fetch', { enabled: false });
@@ -239,9 +239,9 @@ const appids = (h) => h.fetches.map((f) => /appids=(\d+)/.exec(f.url)[1]);
     const raw = JSON.parse(fs.readFileSync(h.file('settings.json'), 'utf8'));
     assert.strictEqual(raw.genreFetch, false);
     assert.ok(raw.steamApiKey && raw.steamApiKey.e, 'секрет Steam на месте и зашифрован');
-    assert.ok(!JSON.stringify(raw).includes('KEY-KEEP'), 'ключ не в открытом виде');
+    assert.ok(!JSON.stringify(raw).includes('FEEDFACE'), 'ключ не в открытом виде');
     // последующее сохранение настроек сохраняет флаг
-    await h.invoke('save-settings', { steamId: '456' });
+    await h.invoke('save-settings', { steamId: '76561198000000456' });
     assert.strictEqual(JSON.parse(fs.readFileSync(h.file('settings.json'), 'utf8')).genreFetch, false, 'save-settings не включает загрузку обратно');
     // повторное включение
     h.fetches.length = 0;
@@ -521,13 +521,13 @@ const appids = (h) => h.fetches.map((f) => /appids=(\d+)/.exec(f.url)[1]);
   await test('G4: settings.json и epic-catalog пишутся атомарно (без *.tmp), прежний файл не портится при сбое записи', async () => {
     const h = createHarness({ steamGames: STEAM_GAMES, fetch: okFetch });
     await h.ready();
-    await h.invoke('save-settings', { steamId: '123' });
+    await h.invoke('save-settings', { steamId: '76561198000000123' });
     await h.invoke('scan');
     assert.deepStrictEqual(fs.readdirSync(h.userData).filter((n) => n.endsWith('.tmp')), []);
     assert.ok(fs.existsSync(h.file('epic-catalog.json')));
     const before = fs.readFileSync(h.file('settings.json'), 'utf8');
     const origFsync = fs.fsyncSync; fs.fsyncSync = () => { throw new Error('disk full'); };
-    try { await assert.rejects(() => h.invoke('save-settings', { steamId: '456' }), /disk full/); } finally { fs.fsyncSync = origFsync; }
+    try { await assert.rejects(() => h.invoke('save-settings', { steamId: '76561198000000456' }), /disk full/); } finally { fs.fsyncSync = origFsync; }
     assert.strictEqual(fs.readFileSync(h.file('settings.json'), 'utf8'), before, 'прежний settings.json цел');
     assert.deepStrictEqual(fs.readdirSync(h.userData).filter((n) => n.endsWith('.tmp')), [], 'tmp удалён после сбоя');
     await h.dispose();

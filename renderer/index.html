@@ -2,7 +2,7 @@
 <html lang="ru">
 <head>
   <meta charset="UTF-8" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' https: data:; style-src 'self' 'unsafe-inline'; script-src 'self'" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src https: data:; style-src 'self' 'unsafe-inline'; script-src 'self'" />
   <title>Game Launcher</title>
   <link rel="stylesheet" href="styles.css" />
   <link rel="stylesheet" href="bigpicture.css" />
@@ -93,6 +93,10 @@
         <label class="check"><input type="checkbox" id="sAutostart" /> Запускать вместе с Windows</label>
         <p class="hint" id="autostartHint">При включённом автозапуске закрытие окна сворачивает лаунчер в трей; выйти можно из меню значка в трее.</p>
         <p class="hint hidden" id="autostartPortable">Портативная версия: автозапуск указывает на этот файл. Если запустить новую версию из другой папки, автозапуск перенастроится на неё сам.</p>
+        <div class="hidden" id="padHotkeyBlock">
+          <label class="check"><input type="checkbox" id="sPadHotkey" aria-describedby="padHotkeyHint" disabled /> Открывать лаунчер удержанием Start на геймпаде (1,5 с)</label>
+          <p class="hint" id="padHotkeyHint" role="status"></p>
+        </div>
       </div>
 
       <div class="set-block" id="aboutBlock">

@@ -7,11 +7,12 @@ const path = require('path');
 const { scanAll } = require('./src/library');
 const epic = require('./src/scanners/epic');
 const actions = require('./src/actions');
+const { sanitizeCovers } = require('./src/covers');
 const autostart = require('./src/autostart');
 const portableLib = require('./src/portable');
 const { createPolicy, FOCUS_CHECK_MS } = require('./src/window-policy');
 const { createForeground } = require('./src/win/foreground');
-const { createPadHotkey } = require('./src/pad-hotkey');
+const { createPadHotkey, validatePadHotkeyRequest } = require('./src/pad-hotkey');
 const { createStartupLog, sanitizeRendererEvent } = require('./src/startup-log');
 const genresSteam = require('./src/genres/steam');
 const { GenreCache, writeFileAtomic, cleanStaleTmp } = require('./src/genres/cache');
@@ -362,6 +363,19 @@ function createWindow() {
   });
 }
 
+// Electron по умолчанию одобряет все запросы разрешений, в том числе от сторонних iframe на странице входа Epic (камера, openExternal…).
+// Интерфейсу разрешения не нужны (геймпад, полный экран из main, вставка в поля работают без них), поэтому запрещаем всё в обеих сессиях.
+const EPIC_PARTITION = 'persist:epic';
+function denyPermissions() {
+  for (const s of [session.defaultSession, session.fromPartition(EPIC_PARTITION)]) {
+    s.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
+    s.setPermissionCheckHandler(() => false);
+    s.setDevicePermissionHandler(() => false);
+  }
+}
+// Адреса фреймов окна Epic: https, а также пустые и blob-фреймы самой https-страницы (их создают виджеты проверки).
+const isEpicFrameUrl = (url) => /^(https:|blob:https:)/i.test(url) || url === 'about:blank' || url === 'about:srcdoc';
+
 // Все окна: новые окна запрещены; главное окно никуда не навигируется; окно Epic — только на *.epicgames.com.
 const epicContents = new Set();
 app.on('web-contents-created', (_e, contents) => {
@@ -378,6 +392,10 @@ app.on('web-contents-created', (_e, contents) => {
     } else {
       ev.preventDefault();
     }
+  });
+  // Вложенные фреймы окна Epic: file: и внешние протоколы (ms-*, search-ms: …) не открываем.
+  contents.on('will-frame-navigate', (ev) => {
+    if (epicContents.has(contents) && !isEpicFrameUrl(ev.url)) ev.preventDefault();
   });
   // Серверные редиректы (302) will-navigate не ловит — проверяем их отдельно.
   contents.on('will-redirect', (ev, url, _inPage, isMainFrame) => {
@@ -442,6 +460,7 @@ async function runScan({ background = false } = {}) {
     });
     try { writeJson('epic-catalog.json', catalogCache); } catch (e) { console.error('Кеш каталога Epic:', e); } // сбой записи кеша не ломает скан
     if (genresCache) annotate(result.games, { steamCache: genresCache.asFile() }); // кеш мог пополниться за время скана
+    sanitizeCovers(result.games);
     platformLib = result;
     library = pc.compose(result);
     try { saveLibraryNow(); } catch (e) { libraryDirty = true; console.error('Кеш библиотеки:', e); } // скан удался, даже если кеш не записался
@@ -573,17 +592,24 @@ handle('scan', () => runScan());
 handle('save-settings', (_e, patch) => {
   if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw new Error('Неверный запрос');
   const s = loadSettings();
-  if (typeof patch.steamApiKey === 'string') s.steamApiKey = patch.steamApiKey.trim();
-  if (typeof patch.steamId === 'string') s.steamId = patch.steamId.trim();
+  // Формат проверяем только у изменённого значения: старое неверное (из прежних версий) не должно мешать сохранить другие настройки.
+  if (typeof patch.steamApiKey === 'string' && patch.steamApiKey.trim() !== s.steamApiKey) {
+    const key = patch.steamApiKey.trim();
+    if (key && !/^[0-9a-f]{32}$/i.test(key)) throw new Error('Steam API Key: нужно 32 символа (цифры и буквы A-F) или пустое поле.');
+    s.steamApiKey = key;
+  }
+  if (typeof patch.steamId === 'string' && patch.steamId.trim() !== String(s.steamId).trim()) {
+    const id = patch.steamId.trim();
+    if (id && !/^\d{17}$/.test(id)) throw new Error('SteamID: нужно ровно 17 цифр (SteamID64) или пустое поле.');
+    s.steamId = id;
+  }
   if (patch.extraGameDirs !== undefined) s.extraGameDirs = actions.sanitizeGameDirs(patch.extraGameDirs);
-  if (typeof patch.padHotkey === 'boolean') s.padHotkey = patch.padHotkey;
   saveSettings(s);
-  if (typeof patch.padHotkey === 'boolean') padHotkey.setEnabled(patch.padHotkey);
   return publicSettings(s);
 });
 
 handle('epic-logout', async () => {
-  await session.fromPartition('persist:epic').clearStorageData();
+  await session.fromPartition(EPIC_PARTITION).clearStorageData();
   const raw = readJson('settings.json', {});
   raw.epicAuth = null;
   for (const k of LEGACY_SETTINGS_KEYS) delete raw[k];
@@ -596,7 +622,7 @@ handle('epic-login', () => new Promise((resolve, reject) => {
   windowEvent('externalAction', { kind: 'modal' });
   const w = new BrowserWindow({
     width: 520, height: 760, parent: win, modal: true, autoHideMenuBar: true, title: 'Вход в Epic Games',
-    webPreferences: { partition: 'persist:epic', sandbox: true, contextIsolation: true, nodeIntegration: false },
+    webPreferences: { partition: EPIC_PARTITION, sandbox: true, contextIsolation: true, nodeIntegration: false },
   });
   const epicWc = w.webContents;
   epicContents.add(epicWc);
@@ -729,6 +755,15 @@ handle('open-help', async (_e, key) => {
 
 handle('get-autostart', () => readAutostart({ consume: true }));
 handle('set-autostart', (_e, req) => writeAutostart(autostart.validateRequest(req)));
+// Удержание Start (ADR 0005 5.7). available: false - XInput не загрузился или опрос выключен после таймаутов; null - ещё не загружали.
+const padHotkeyState = () => ({ enabled: readPadHotkey(), available: padHotkey.available });
+handle('get-pad-hotkey', () => padHotkeyState());
+handle('set-pad-hotkey', (_e, req) => {
+  const { enabled } = validatePadHotkeyRequest(req);
+  patchSettingsRaw({ padHotkey: enabled }); // только этот ключ, секреты не перешифровываем
+  padHotkey.setEnabled(enabled);
+  return padHotkeyState();
+});
 handle('get-app-info', () => ({ version: app.getVersion(), portable: !!PORTABLE_FILE }));
 handle('get-unblock-state', () => portableLib.getUnblockState(PORTABLE_FILE)); // путь только свой, renderer его не передаёт
 handle('unblock-self', () => portableLib.unblockSelf(PORTABLE_FILE));
@@ -817,6 +852,6 @@ function loadPcGames() {
 }
 
 if (gotLock) {
-  app.whenReady().then(() => { startupLog.log('start'); cleanStaleTmp(dataDir()); try { require('./src/scanners/gog').preloadWasm(); } catch (e) { console.error('sql-wasm:', e && e.message); } library = readJson('library-cache.json', null); loadPcGames(); syncAutostart(); genresCache = new GenreCache(file('genres-cache.json')).load(); createWindow(); watchSystemEvents(); padHotkey.setEnabled(readPadHotkey()); scheduleTmpCleanup(); });
+  app.whenReady().then(() => { startupLog.log('start'); cleanStaleTmp(dataDir()); try { require('./src/scanners/gog').preloadWasm(); } catch (e) { console.error('sql-wasm:', e && e.message); } library = readJson('library-cache.json', null); if (library) sanitizeCovers(library.games); denyPermissions(); loadPcGames(); syncAutostart(); genresCache = new GenreCache(file('genres-cache.json')).load(); createWindow(); watchSystemEvents(); padHotkey.setEnabled(readPadHotkey()); scheduleTmpCleanup(); });
   app.on('window-all-closed', () => app.quit());
 }

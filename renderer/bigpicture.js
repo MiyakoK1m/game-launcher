@@ -20,6 +20,7 @@ const bp = {
   padName: null,
   padSeen: false, // геймпад хотя бы раз был виден (после первого нажатия Chrome его «просыпается»)
   noticeOff: false, // пользователь уже пользуется клавиатурой/мышью: подсказку про геймпад скрываем
+  hotkey: null, // вызов удержанием Start: { seen, since }, пока кнопку не отпустят
   blurred: false, // окно теряло фокус: зажатые тогда кнопки не считаются новым нажатием
   clock: null,
   launch: null, // оверлей запуска: { key, game, mode: 'wait' | 'error', hint, timer }
@@ -620,12 +621,13 @@ function poll(ts) {
   if (!pads.length) { polling = false; bp.held = {}; return; } // геймпадов нет — цикл останавливается до gamepadconnected
   requestAnimationFrame(poll);
   bpLogStartup('first-poll', { hasFocus: document.hasFocus(), visible: document.visibilityState === 'visible' });
-  if (!document.hasFocus()) { bp.held = {}; bp.blurred = true; return; }
+  if (!document.hasFocus()) { bp.held = {}; bp.blurred = true; if (bp.hotkey) bp.hotkey.since = null; return; }
   const now = {};
   for (const p of pads) {
     const s = readPad(p);
     for (const k in s) now[k] = now[k] || s[k];
   }
+  if (bp.hotkey) bpSwallowStart(now, ts);
   if (bp.blurred) {
     // Фокус вернулся: то, что зажато прямо сейчас, не считается новым нажатием, пока кнопку не отпустят.
     bp.blurred = false;
@@ -644,6 +646,19 @@ function poll(ts) {
       delete bp.held[k];
     }
   }
+}
+
+// Лаунчер вызван удержанием Start (ADR 0005 5.6): это нажатие меню не открывает, пока Start не отпустят.
+// Зажатая кнопка может появиться в данных геймпада не с первого кадра с фокусом, поэтому одного bp.blurred мало.
+const HOTKEY_GRACE_MS = 500; // столько ждём появления зажатого Start; не появился - уже отпущен
+function bpSwallowStart(now, ts) {
+  const h = bp.hotkey;
+  if (h.since === null) h.since = ts;
+  if (now.start) { h.seen = true; now.start = false; } else if (h.seen || ts - h.since >= HOTKEY_GRACE_MS) bp.hotkey = null;
+}
+function bpOnPadHotkey() {
+  bp.blurred = true; bp.held = {}; // и остальные зажатые сейчас кнопки не новое нажатие
+  bp.hotkey = { seen: false, since: null };
 }
 
 function onPadPress(k) {
@@ -1481,5 +1496,6 @@ $('#btnBigPicture').onclick = bpEnter;
 // Chrome отдаёт геймпад только после первого нажатия — но если он уже виден, запускаем опрос сразу.
 if (getPads().length) { bp.padSeen = true; pollStart(); }
 if (window.api.onEnterBigPicture) window.api.onEnterBigPicture(bpEnter); // main просит Big Picture (из трея, второй запуск)
+if (window.api.onPadHotkey) window.api.onPadHotkey(bpOnPadHotkey);
 // Приложение всегда стартует в Big Picture (AC-5); старое значение localStorage bpOnStart игнорируется.
 bpEnter();

@@ -13,6 +13,11 @@ on:
         type: choice
         options: [default, zip, store]
         default: default
+      # Выпуск из веб-интерфейса, без git: тег v<version из package.json> и релиз создаёт этот же запуск.
+      release:
+        description: 'Выпустить релиз (только ветка main, только владелец репозитория)'
+        type: boolean
+        default: false
 
 # По умолчанию — только чтение; запись выдаётся лишь job'у release.
 permissions:
@@ -24,42 +29,81 @@ jobs:
     outputs:
       # Артефакт содержит ровно один .exe: именно он уходит в SignPath.
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      # publish=true: тег v* или ручной запуск с release; tag: имя тега релиза.
+      publish: ${{ steps.plan.outputs.publish }}
+      tag: ${{ steps.plan.outputs.tag }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
 
-      # Кэш npm отключён на тегах: релизные сборки не должны брать кэш, записанный другими запусками.
+      # Единственное место, где решается, будет ли релиз. Дальше все job смотрят на outputs.publish.
+      - name: Plan release
+        id: plan
+        shell: bash
+        env:
+          INPUT_RELEASE: ${{ inputs.release }}
+          INPUT_VARIANT: ${{ inputs.variant }}
+          ACTOR: ${{ github.actor }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          OWNER: ${{ github.repository_owner }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          pkg="$(node -p "require('./package.json').version")"
+          publish=false
+          tag=""
+          case "$GITHUB_REF" in
+            refs/tags/v*)
+              if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_RELEASE" != "true" ]; then
+                : # ручная сборка на теге без отметки release: только артефакт
+              else
+                if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+                  [ "$ACTOR" = "$OWNER" ] && [ "$TRIGGERING_ACTOR" = "$OWNER" ] || fail "Релиз может запустить только владелец репозитория ($OWNER)"
+                fi
+                publish=true
+                tag="$GITHUB_REF_NAME"
+              fi
+              ;;
+            *)
+              if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_RELEASE" = "true" ]; then
+                [ "$GITHUB_REF" = "refs/heads/main" ] || fail "Релиз запускается только с ветки main (выбрано: $GITHUB_REF)"
+                [ "$ACTOR" = "$OWNER" ] && [ "$TRIGGERING_ACTOR" = "$OWNER" ] || fail "Релиз может запустить только владелец репозитория ($OWNER)"
+                [ "${INPUT_VARIANT:-default}" = "default" ] || fail "Релиз собирается только в варианте default (выбран: $INPUT_VARIANT)"
+                publish=true
+                tag="v$pkg"
+              fi
+              ;;
+          esac
+          if [ "$publish" = "true" ]; then
+            # Публикуются только стабильные релизы: версии вида 1.2.3-beta.1 отвергаем.
+            [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "Тег $tag не вида vX.Y.Z: pre-release версии не поддерживаются"
+            [ "v$pkg" = "$tag" ] || fail "Тег $tag не совпадает с version в package.json (v$pkg)"
+            grep -q "product-version=\"$pkg\"" docs/signpath-artifact-configuration.xml \
+              || fail "product-version в docs/signpath-artifact-configuration.xml не равен $pkg"
+            # При ручном выпуске тега ещё не должно быть: проверяем до сборки и подписи.
+            if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] && [ "$GITHUB_REF" = "refs/heads/main" ]; then
+              existing="$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" --jq ".[] | select(.ref == \"refs/tags/$tag\") | .ref")"
+              [ -z "$existing" ] || fail "Тег $tag уже существует: поднимите version в package.json"
+            fi
+            echo "Будет релиз $tag из коммита $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      # Кэш npm отключён при выпуске: релизные сборки не должны брать кэш, записанный другими запусками.
       - name: Setup Node (cached)
-        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        if: ${{ steps.plan.outputs.publish != 'true' }}
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: 22 # Electron 45 требует Node >= 22.12 для установки
           cache: npm
 
       - name: Setup Node (release, no cache)
-        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        if: ${{ steps.plan.outputs.publish == 'true' }}
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: 22
-
-      - name: Check tag matches package.json version
-        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
-        shell: bash
-        env:
-          SIGNPATH_REQUIRED: ${{ vars.SIGNPATH_REQUIRED }}
-        run: |
-          # Публикуются только стабильные релизы: теги вида v1.2.3-beta.1 отвергаем.
-          case "$GITHUB_REF_NAME" in
-            *-*) echo "::error::Тег $GITHUB_REF_NAME содержит '-': pre-release версии не поддерживаются, используйте vX.Y.Z"; exit 1 ;;
-          esac
-          pkg="$(node -p "require('./package.json').version")"
-          if [ "v$pkg" != "$GITHUB_REF_NAME" ]; then
-            echo "::error::Тег $GITHUB_REF_NAME не совпадает с version в package.json (v$pkg)"
-            exit 1
-          fi
-          grep -q "product-version=\"$pkg\"" docs/signpath-artifact-configuration.xml \
-            || { echo "::error::product-version в docs/signpath-artifact-configuration.xml не равен $pkg"; exit 1; }
 
       - name: Install dependencies
         run: npm ci
@@ -140,7 +184,8 @@ jobs:
   # Проверка, настроена ли подпись. Токен сюда не передаётся: проверяются только
   # переменные (vars). Если токена нет, шаг action в job sign упадёт, и релиз не выйдет.
   signing-check:
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build]
+    if: needs.build.outputs.publish == 'true'
     runs-on: ubuntu-latest
     outputs:
       enabled: ${{ steps.check.outputs.enabled }}
@@ -231,8 +276,8 @@ jobs:
     needs: [build, signing-check, sign, verify-signature]
     # Подпись включена, но sign/verify не прошли (или signing-check упал) — релиз не публикуем.
     if: >-
-      !cancelled() && startsWith(github.ref, 'refs/tags/v')
-      && needs.build.result == 'success'
+      !cancelled() && needs.build.result == 'success'
+      && needs.build.outputs.publish == 'true'
       && needs.signing-check.result == 'success'
       && (needs.sign.result == 'success' || (needs.sign.result == 'skipped' && needs.signing-check.outputs.enabled != 'true'))
       && (needs.verify-signature.result == 'success' || (needs.verify-signature.result == 'skipped' && needs.signing-check.outputs.enabled != 'true'))
@@ -241,6 +286,12 @@ jobs:
     environment: release
     permissions:
       contents: write
+    concurrency:
+      group: release
+      cancel-in-progress: false
+    env:
+      TAG: ${{ needs.build.outputs.tag }}
+      GH_TOKEN: ${{ github.token }}
     steps:
       # Подписанный .exe (job sign, проверен job verify-signature).
       - name: Download signed artifact
@@ -260,7 +311,7 @@ jobs:
       # Независимая проверка перед публикацией: в релиз уходит ровно один файл с ожидаемым именем.
       - name: Verify files before publishing
         run: |
-          expected="GameLauncher-Portable-${GITHUB_REF_NAME#v}.exe"
+          expected="GameLauncher-Portable-${TAG#v}.exe"
           [ "$(ls dist | wc -l)" = "1" ] || { echo "::error::ожидался ровно один файл в dist: $(ls dist)"; exit 1; }
           [ -f "dist/$expected" ] || { echo "::error::нет dist/$expected (есть: $(ls dist))"; exit 1; }
           echo "OK: $expected"
@@ -272,36 +323,57 @@ jobs:
         run: |
           {
             echo "Скачайте файл, положите в постоянную папку (не в «Загрузки») и запустите. Установка не нужна."
-            echo "Если Windows блокирует запуск, см. раздел «Если Windows блокирует запуск» в README: $REPO_URL/blob/$GITHUB_REF_NAME/README.md"
+            echo "Если Windows блокирует запуск, см. раздел «Если Windows блокирует запуск» в README: $REPO_URL/blob/$TAG/README.md"
             echo
           } > release-notes.md
           if [ "$SIGNED" = "true" ]; then
             {
-              echo "Code signing policy: $REPO_URL/blob/$GITHUB_REF_NAME/CODE_SIGNING.md"
+              echo "Code signing policy: $REPO_URL/blob/$TAG/CODE_SIGNING.md"
               echo
               echo "Free code signing provided by SignPath.io, certificate by SignPath Foundation."
             } >> release-notes.md
           else
-            echo "Эта сборка не подписана. Политика подписи и приватности: $REPO_URL/blob/$GITHUB_REF_NAME/CODE_SIGNING.md" >> release-notes.md
+            echo "Эта сборка не подписана. Политика подписи и приватности: $REPO_URL/blob/$TAG/CODE_SIGNING.md" >> release-notes.md
+          fi
+
+      # Ни релиза, ни черновика с этим тегом (черновики видны только с contents: write);
+      # при ручном выпуске не должно быть и самого тега.
+      - name: Check tag and release do not exist
+        run: |
+          releases="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq ".[] | select(.tag_name == \"$TAG\") | .html_url")"
+          [ -z "$releases" ] || { echo "::error::релиз или черновик $TAG уже есть: $releases (черновик от прошлой попытки удалите вручную)"; exit 1; }
+          if [ "$GITHUB_REF_TYPE" != "tag" ]; then
+            existing="$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" --jq ".[] | select(.ref == \"refs/tags/$TAG\") | .ref")"
+            [ -z "$existing" ] || { echo "::error::тег $TAG уже существует"; exit 1; }
           fi
 
       # Двухшаговая публикация (требуется для Immutable releases: после публикации файлы менять нельзя).
-      # Шаг 1: черновик со всеми файлами.
+      # Шаг 1: черновик со всеми файлами. При ручном выпуске тега ещё нет: GitHub создаст его на --target
+      # в момент публикации, поэтому при сбое здесь не остаётся ни тега, ни публичного релиза.
       - name: Create draft release
-        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
-        with:
-          draft: true
-          prerelease: false
-          files: dist/*.exe
-          fail_on_unmatched_files: true
-          body_path: release-notes.md
-          generate_release_notes: true
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            ref_args=(--verify-tag)
+          else
+            ref_args=(--target "$GITHUB_SHA")
+          fi
+          gh release create "$TAG" dist/*.exe --repo "$GITHUB_REPOSITORY" "${ref_args[@]}" \
+            --draft --title "$TAG" --notes-file release-notes.md --generate-notes
 
       # Шаг 2: публикация. Только после неё релиз становится «Latest» (ссылка «Страница релизов» в приложении).
       - name: Publish release (undraft)
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false
-          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease \
+          # Повторная проверка тега прямо перед публикацией: после неё (Immutable releases) исправить нельзя.
+          # При сбое черновик остаётся непубличным, его удаляют вручную.
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)"
+            [ "$sha" = "$GITHUB_SHA" ] || { echo "::error::тег $TAG указывает на $sha, а собирали $GITHUB_SHA; релиз не опубликован"; exit 1; }
+          else
+            existing="$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" --jq ".[] | select(.ref == \"refs/tags/$TAG\") | .ref")"
+            [ -z "$existing" ] || { echo "::error::тег $TAG появился во время выпуска; релиз не опубликован"; exit 1; }
+          fi
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease \
             --jq 'if .isDraft or .isPrerelease then error("релиз остался черновиком или pre-release") else "published" end'
+          sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)"
+          [ "$sha" = "$GITHUB_SHA" ] || { echo "::error::тег $TAG указывает на $sha, а собирали $GITHUB_SHA"; exit 1; }

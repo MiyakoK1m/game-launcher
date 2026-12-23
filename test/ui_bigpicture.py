@@ -34,7 +34,7 @@ window.api = { getState: async()=>({library:{games,notes:[],scannedAt:Date.now()
  run: async(a)=>{window.__ran.push(a); if(window.__runDelay) await new Promise(f=>setTimeout(f,window.__runDelay)); if(window.__runThrow) throw new Error("Error invoking remote method 'run': Error: плохой запрос"); const r=window.__runRes||{ok:true}; if(window.__autoAway!==false && window.__gsCb && r.ok!==false) setTimeout(()=>window.__gsCb({key:a.key,state:'away'}),0); return r}, openHelp: async(k)=>{window.__helps.push(k);return true}, onLeaveFullScreen:(cb)=>{window.__leaveFs=cb}, setFullScreen: async(v)=>{window.__fs.push(v);return true},
  getAutostart: async()=>({...window.__auto}), setAutostart: async r=>{window.__autoCalls.push(r); window.__auto={...window.__auto,enabled:r.enabled}; return {...window.__auto}}, onProgress:()=>{},
  getAppInfo: async()=>({version:'0.2.0',portable:true}), openReleases: async()=>{window.__rel++; return true}, minimizeWindow: async()=>{window.__min++; return true}, quitApp: async()=>{window.__quit++; return true},
- onGameState: cb=>{window.__gsCb=cb}, getUnblockState: async()=>({supported:false,marked:false,zoneId:null}), unblockSelf: async()=>({ok:true}) };
+ onGameState: cb=>{window.__gsCb=cb}, onPadHotkey: cb=>{window.__padHotkey=cb}, getUnblockState: async()=>({supported:false,marked:false,zoneId:null}), unblockSelf: async()=>({ok:true}) };
 """
 
 results = []  # (id, name, status, detail)
@@ -594,6 +594,67 @@ async def t_kbd_misc(b, errs):
     await pg.evaluate("document.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',code:'Enter',repeat:true,bubbles:true,cancelable:true}))")
     check(await screen(pg) == 'library', 'Enter с repeat не должен открывать экран игры')
     check(t0 == await tabname(pg), 'E с repeat переключил раздел')
+    await pg.close()
+
+async def t_pad_hotkey(b, errs):
+    async def press(pg, v, ms=120):
+        await pg.evaluate(f"window.__pad.buttons[{START}].pressed={v}"); await pg.wait_for_timeout(ms)
+    async def summon(pg, start_visible):
+        await ev(pg, "window.__focus=false"); await pg.wait_for_timeout(60)
+        await ev(pg, f"window.__padHotkey(); window.__pad.buttons[{START}].pressed={start_visible}; window.__focus=true")
+        await pg.wait_for_timeout(120)
+    pg = await new_page(b, lib_default(), errs, start_bp=True)
+    await summon(pg, 'true')
+    await pg.wait_for_timeout(700)  # держим дольше времени ожидания
+    check(await screen(pg) == 'library', 'удерживаемый Start открыл меню')
+    await press(pg, 'false'); await press(pg, 'true')
+    check(await screen(pg) == 'menu', 'после отпускания Start не открывает меню')
+    await press(pg, 'false'); await press(pg, 'true'); await press(pg, 'false')
+    check(await screen(pg) == 'library', 'меню не закрылось')
+    # зажатая кнопка появилась в данных геймпада не с первого кадра с фокусом
+    await summon(pg, 'false'); await press(pg, 'true')
+    check(await screen(pg) == 'library', 'запоздавший в данных Start открыл меню')
+    await press(pg, 'false')
+    # отпустили раньше, чем лаунчер получил фокус: следующее нажатие обычное
+    await summon(pg, 'false'); await pg.wait_for_timeout(700); await press(pg, 'true')
+    check(await screen(pg) == 'menu', 'короткое нажатие после вызова потерялось')
+    await press(pg, 'false'); await pg.close()
+    # обычный режим: вход по enter-big-picture, удерживаемый Start меню не открывает
+    pg = await new_page(b, lib_default(), errs)
+    await ev(pg, "window.__focus=false"); await pg.wait_for_timeout(60)
+    await ev(pg, f"window.__padHotkey(); bpEnter(); window.__pad.buttons[{START}].pressed=true; window.__focus=true")
+    await pg.wait_for_timeout(200)
+    check(await active(pg) and await screen(pg) == 'library', 'из обычного режима: меню открылось')
+    await pg.close()
+
+async def t_pad_hotkey_edges(b, errs):
+    async def setb(pg, i, v, ms=120):
+        await pg.evaluate(f"window.__pad.buttons[{i}].pressed={v}"); await pg.wait_for_timeout(ms)
+    async def summon(pg, held='true'):
+        await ev(pg, "window.__focus=false"); await pg.wait_for_timeout(60)
+        await ev(pg, f"window.__padHotkey(); window.__pad.buttons[{START}].pressed={held}; window.__focus=true")
+        await pg.wait_for_timeout(120)
+    pg = await new_page(b, lib_default(), errs, start_bp=True)
+    # другие кнопки при зажатом Start работают
+    await summon(pg)
+    t0 = await tabname(pg); await setb(pg, RB, 'true'); await setb(pg, RB, 'false')
+    check(await tabname(pg) != t0, 'RB заблокирован, пока зажат Start')
+    await setb(pg, START, 'false')
+    # отпустил и нажал снова быстрее 500 мс: законное нажатие проходит
+    await summon(pg); await setb(pg, START, 'false', 60); await setb(pg, START, 'true')
+    check(await screen(pg) == 'menu', 'повторное нажатие сразу после отпускания потерялось')
+    await setb(pg, START, 'false'); await setb(pg, START, 'true'); await setb(pg, START, 'false')
+    # фокус не получен долго (окно админа), потом пользователь вернулся сам и нажал Start через 600 мс
+    await ev(pg, "window.__focus=false; window.__padHotkey()"); await pg.wait_for_timeout(900)
+    await ev(pg, "window.__focus=true"); await pg.wait_for_timeout(600); await setb(pg, START, 'true')
+    check(await screen(pg) == 'menu', 'нажатие через 600 мс после фокуса проглочено')
+    await setb(pg, START, 'false'); await setb(pg, START, 'true'); await setb(pg, START, 'false')
+    # фокус потерян и вернулся, пока Start всё ещё зажат
+    await summon(pg); await ev(pg, "window.__focus=false"); await pg.wait_for_timeout(700)
+    await ev(pg, "window.__focus=true"); await pg.wait_for_timeout(700)
+    check(await screen(pg) == 'library', 'после повторного фокуса удерживаемый Start открыл меню')
+    await setb(pg, START, 'false'); await setb(pg, START, 'true')
+    check(await screen(pg) == 'menu', 'после этого Start не работает')
     await pg.close()
 
 async def t_rescan_restore(b, errs):
@@ -1231,6 +1292,8 @@ TESTS = [
  ('17', 'Геймпады не со standard-раскладкой игнорируются', t_nonstandard),
  ('18', 'Цикл опроса стартует/останавливается по наличию геймпада', t_poll_loop),
  ('19', 'Клавиатура: blur при входе, Ctrl+F и «/», Ctrl/Alt, e.repeat', t_kbd_misc),
+ ('40', 'Вызов удержанием Start: зажатая кнопка не открывает меню (ADR 0005 5.6)', t_pad_hotkey),
+ ('40b', 'Вызов удержанием Start: другие кнопки, поздний фокус, повторный фокус', t_pad_hotkey_edges),
  ('20', 'После пересканирования вкладка и фокус восстанавливаются', t_rescan_restore),
  ('21', 'Кнопка «Запустить напрямую (exe)» только при URL-запуске и запасном exe', t_exe_fallback),
  ('23', 'Поиск: Y/Ctrl+F/«/» открывают (AC25, AC33), закрытие B', t_s_open),

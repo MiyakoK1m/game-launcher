@@ -5,6 +5,7 @@ const epic = require('./scanners/epic');
 const gog = require('./scanners/gog');
 const others = require('./scanners/others');
 const { annotate } = require('./genres');
+const { sanitizeCovers } = require('./covers');
 
 const norm = (s) => String(s || '').toLowerCase().replace(/[™®©:’'`".,!?\-–—_]/g, ' ').replace(/\s+/g, ' ').trim();
 
@@ -76,6 +77,8 @@ async function scanAll(settings, { catalogCache, saveEpicAuth, log = () => {}, s
   ]);
   const o = others.scan({ registry });
   const groups = [s, e, g, ...o];
+  // До слияния: негодная обложка из Galaxy не должна вытеснить обложку Steam CDN.
+  for (const list of [...groups.map((x) => x.games), g.extra]) sanitizeCovers(list);
   const games = annotate(merge(groups, g.extra), { steamCache });
   return {
     games,

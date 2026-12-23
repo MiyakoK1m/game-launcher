@@ -681,6 +681,37 @@ async function changeAutostart(enabled) {
 }
 $('#sAutostart').onchange = (e) => changeAutostart(e.target.checked);
 
+// Вызов удержанием Start (ADR 0005): применяется сразу, без «Сохранить».
+const padHotkeyState = { enabled: false, available: null, loaded: false, busy: false };
+const PAD_HOTKEY_HINT = 'Работает, пока лаунчер запущен (при включённом автозапуске крестик сворачивает его в трей). Только Xbox-совместимые геймпады (XInput).';
+const PAD_HOTKEY_UNAVAILABLE = 'Недоступно на этом компьютере';
+function renderPadHotkey() {
+  const p = padHotkeyState;
+  const off = p.available === false;
+  $('#sPadHotkey').checked = p.enabled && !off;
+  $('#sPadHotkey').disabled = off || !p.loaded || p.busy;
+  $('#padHotkeyHint').textContent = off ? PAD_HOTKEY_UNAVAILABLE : PAD_HOTKEY_HINT;
+}
+async function loadPadHotkey() {
+  if (!window.api.getPadHotkey) return;
+  $('#padHotkeyBlock').classList.remove('hidden');
+  try { Object.assign(padHotkeyState, await window.api.getPadHotkey(), { loaded: true }); } catch { /* переключатель останется неактивным */ }
+  renderPadHotkey();
+}
+async function changePadHotkey(enabled) {
+  if (padHotkeyState.busy) return;
+  padHotkeyState.busy = true;
+  renderPadHotkey();
+  try {
+    Object.assign(padHotkeyState, await window.api.setPadHotkey({ enabled }));
+  } catch (e) {
+    toast(ipcMsg(e), true);
+  }
+  padHotkeyState.busy = false;
+  renderPadHotkey();
+}
+$('#sPadHotkey').onchange = (e) => changePadHotkey(e.target.checked);
+
 // ---------- О программе: версия и страница релизов (фоновых обращений к сети нет) ----------
 async function loadAppInfo() {
   let v = '—';
@@ -1089,7 +1120,7 @@ $('#btnScan').onclick = () => scan();
 function openSettings(focusEl) {
   if (typeof pcRenderSettings === 'function') { pcRenderSettings(); pcLoadFolders(); }
   showModal($('#settings'), focusEl);
-  loadAutostart(); loadAppInfo(); loadUnblock(); loadGenres();
+  loadAutostart(); loadPadHotkey(); loadAppInfo(); loadUnblock(); loadGenres();
 }
 $('#btnSettings').onclick = () => openSettings();
 $('#btnSaveSettings').onclick = async () => {

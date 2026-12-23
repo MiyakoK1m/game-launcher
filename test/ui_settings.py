@@ -293,7 +293,83 @@ async def t_genre_block_with_ipc(b, errs):
     await pg.uncheck('#sGenreFetch'); await pg.wait_for_timeout(100)
     check(not await pg.is_checked('#sGenreFetch'), 'выключатель выключился')
 
-TESTS = [('1', 'Загрузка списка папок в textarea', t_load), ('2', 'Пустой список сохраняется и запускает скан', t_empty),
+PAD_PRE = """window.__pad=Object.assign({enabled:true,available:true},window.__padInit||{}); window.__padCalls=[];
+Object.defineProperty(window,'api',{configurable:true,set(v){ v.getPadHotkey=async()=>({...window.__pad});
+  v.setPadHotkey=async r=>{ window.__padCalls.push(r); await new Promise(f=>setTimeout(f,window.__padDelay||0)); if(window.__padFail) throw new Error("Error invoking remote method 'set-pad-hotkey': Error: нет доступа"); window.__pad={...window.__pad,enabled:r.enabled}; return {...window.__pad}; };
+  Object.defineProperty(window,'api',{value:v,writable:true,configurable:true}); }});"""
+
+async def t_pad_hotkey(b, errs):
+    pg = await page(b, errs, [], pre=PAD_PRE)
+    await pg.click('#btnSettings'); await pg.wait_for_timeout(120)
+    check(await pg.is_visible('#sPadHotkey') and await pg.is_checked('#sPadHotkey') and not await pg.is_disabled('#sPadHotkey'), 'переключатель виден и включён')
+    check('Открывать лаунчер удержанием Start на геймпаде (1,5 с)' in await pg.inner_text('#padHotkeyBlock'), 'подпись')
+    hint = await pg.text_content('#padHotkeyHint')
+    check('пока лаунчер запущен' in hint and 'трей' in hint and 'XInput' in hint, f'подсказка: {hint!r}')
+    await pg.evaluate('window.__padDelay=300')
+    await pg.click('#sPadHotkey'); await pg.wait_for_timeout(60)
+    check(await pg.is_disabled('#sPadHotkey'), 'на время запроса заблокирован')
+    await pg.wait_for_timeout(400)
+    check(await pg.evaluate('window.__padCalls') == [{'enabled': False}], 'аргументы setPadHotkey')
+    check(not await pg.is_checked('#sPadHotkey') and not await pg.is_disabled('#sPadHotkey'), 'выключен')
+    check(await pg.evaluate('window.__saved') == [], 'save-settings не вызывается')
+    await pg.evaluate('window.__padDelay=0; window.__padFail=true')
+    await pg.click('#sPadHotkey'); await pg.wait_for_timeout(120)
+    check(not await pg.is_checked('#sPadHotkey'), 'при ошибке состояние прежнее')
+    t = await pg.text_content('#toast')
+    check('нет доступа' in t and 'Error invoking' not in t, f'тост: {t!r}')
+
+async def t_pad_hotkey_unavailable(b, errs):
+    pg = await page(b, errs, [], pre='window.__padInit={available:false};' + PAD_PRE)
+    await pg.click('#btnSettings'); await pg.wait_for_timeout(120)
+    check(await pg.is_disabled('#sPadHotkey') and not await pg.is_checked('#sPadHotkey'), 'недоступно: переключатель неактивен')
+    check(await pg.text_content('#padHotkeyHint') == 'Недоступно на этом компьютере', 'текст недоступности')
+
+async def t_pad_hotkey_without_ipc(b, errs):
+    pg = await page(b, errs, [])
+    await pg.click('#btnSettings'); await pg.wait_for_timeout(120)
+    check(await pg.is_hidden('#padHotkeyBlock'), 'без IPC переключатель скрыт')
+
+async def t_pad_hotkey_null_and_save(b, errs):
+    # выключено при старте: XInput ещё не загружали (available=null); после включения загрузка не удалась
+    pg = await page(b, errs, [], pre='window.__padInit={enabled:false,available:null};' + PAD_PRE)
+    await pg.click('#btnSettings'); await pg.wait_for_timeout(120)
+    check(not await pg.is_disabled('#sPadHotkey') and not await pg.is_checked('#sPadHotkey'), 'null: можно включить')
+    await pg.click('#sPadHotkey'); await pg.wait_for_timeout(120)
+    check(await pg.is_checked('#sPadHotkey'), 'включился')
+    await pg.click('#btnSaveSettings'); await pg.wait_for_timeout(200)
+    saved = await pg.evaluate('window.__saved')
+    check(len(saved) == 1 and 'padHotkey' not in str(saved), f'save-settings без padHotkey: {saved}')
+    await pg.click('#btnSettings'); await pg.wait_for_timeout(120)
+    check(await pg.is_checked('#sPadHotkey'), 'после «Сохранить» и повторного открытия включён')
+
+async def t_pad_hotkey_becomes_unavailable(b, errs):
+    pg = await page(b, errs, [], pre='window.__padInit={enabled:false,available:null};' + PAD_PRE)
+    await pg.evaluate("void (window.api.setPadHotkey=async r=>({enabled:r.enabled,available:false}))")
+    await pg.click('#btnSettings'); await pg.wait_for_timeout(120)
+    await pg.click('#sPadHotkey'); await pg.wait_for_timeout(120)
+    check(await pg.is_disabled('#sPadHotkey') and not await pg.is_checked('#sPadHotkey'), 'стал неактивен')
+    check(await pg.text_content('#padHotkeyHint') == 'Недоступно на этом компьютере', 'текст')
+
+async def t_pad_hotkey_toast_and_get_fail(b, errs):
+    pg = await page(b, errs, [], pre=PAD_PRE)
+    await pg.evaluate("window.__padFail=true")
+    await pg.click('#btnSettings'); await pg.wait_for_timeout(120)
+    await pg.click('#sPadHotkey'); await pg.wait_for_timeout(120)
+    top = await pg.evaluate("(()=>{const t=document.querySelector('#toast'),r=t.getBoundingClientRect();t.style.pointerEvents='auto';return document.elementFromPoint(r.x+r.width/2,r.y+r.height/2)===t})()")
+    check(top, 'тост ошибки перекрыт диалогом')
+    await pg.close()
+    pg = await page(b, errs, [], pre=PAD_PRE)
+    await pg.evaluate("void (window.api.getPadHotkey=async()=>{throw new Error('x')})")
+    await pg.click('#btnSettings'); await pg.wait_for_timeout(120)
+    check(await pg.is_disabled('#sPadHotkey') and not await pg.is_checked('#sPadHotkey'), 'ошибка get: неактивен')
+
+TESTS = [('23', 'Start на геймпаде: available=null, «Сохранить» не сбрасывает', t_pad_hotkey_null_and_save),
+ ('23b', 'Start на геймпаде: стал недоступен при включении', t_pad_hotkey_becomes_unavailable),
+ ('23c', 'Start на геймпаде: тост виден поверх диалога, сбой get', t_pad_hotkey_toast_and_get_fail),
+ ('22', 'Start на геймпаде: состояние, переключение, ошибка', t_pad_hotkey),
+ ('22b', 'Start на геймпаде: недоступно на этом компьютере', t_pad_hotkey_unavailable),
+ ('22c', 'Start на геймпаде: без методов preload блок скрыт', t_pad_hotkey_without_ipc),
+ ('1', 'Загрузка списка папок в textarea', t_load), ('2', 'Пустой список сохраняется и запускает скан', t_empty),
  ('3', 'Сохранение: CRLF, кириллица, пробелы; повторное открытие', t_save_ok), ('4', 'Ошибка валидации: окно открыто, тост без префикса IPC, текст сохранён', t_reject),
  ('5', 'HTML в пути не исполняется', t_xss), ('6', '20 папок ок, 21 — отказ с сообщением', t_many), ('7', 'Вёрстка блока на узких окнах', t_layout),
  ('8', 'Установленная игра без launch: карточка есть, кнопки «Играть» нет', t_cards),

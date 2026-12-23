@@ -88,7 +88,7 @@ const readSettings = (h) => JSON.parse(fs.readFileSync(h.file('settings.json'), 
     try {
       await h.ready();
       await h.invoke('set-autostart', { enabled: true });
-      await h.invoke('save-settings', { steamId: '1' });
+      await h.invoke('save-settings', { steamId: '76561198000000001' });
       const s = readSettings(h);
       assert.strictEqual(s.autostart.enabled, true);
       assert.ok(!('autoUpdate' in s) && !('autostartHidden' in s));

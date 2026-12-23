@@ -60,6 +60,19 @@ function createHarness(opts = {}) {
     once: (ev, fn) => { winOnce[ev] = fn; },
   };
 
+  // Сессии: запоминаем обработчики разрешений, чтобы тест мог проверить их для каждой.
+  const sessions = new Map(); // раздел ('' - defaultSession) -> { request, check, device }
+  const fakeSession = (name) => {
+    if (!sessions.has(name)) {
+      const s = { clearStorageData: async () => {} };
+      s.setPermissionRequestHandler = (fn) => { s.request = fn; };
+      s.setPermissionCheckHandler = (fn) => { s.check = fn; };
+      s.setDevicePermissionHandler = (fn) => { s.device = fn; };
+      sessions.set(name, s);
+    }
+    return sessions.get(name);
+  };
+
   const electron = {
     app: {
       requestSingleInstanceLock: () => true, quit: noop, getPath: () => userData, getVersion: () => '0.0.0-test', isPackaged: !!opts.portableFile,
@@ -79,7 +92,7 @@ function createHarness(opts = {}) {
     dialog: { showOpenDialog: async (w, o) => { dialogCalls.push(o); return opts.dialog ? opts.dialog(o) : { canceled: true, filePaths: [] }; } },
     shell: { openExternal: async (u) => { shellCalls.push(['openExternal', u]); if (opts.openExternal) return opts.openExternal(u); }, openPath: async (p) => { shellCalls.push(['openPath', p]); return ''; } },
     safeStorage: { isEncryptionAvailable: () => true, encryptString: (s) => Buffer.from('ENC:' + s), decryptString: (b) => String(b).replace(/^ENC:/, '') },
-    session: { fromPartition: () => ({ clearStorageData: async () => {} }) },
+    session: { get defaultSession() { return fakeSession(''); }, fromPartition: (p) => fakeSession(p) },
     Tray: function Tray() {}, Menu: { buildFromTemplate: () => ({}) }, Notification: Object.assign(function Notification() {}, { isSupported: () => false }),
     screen: { getPrimaryDisplay: () => ({ bounds: { x: 0, y: 0, width: 1920, height: 1080 } }), on: noop },
     powerMonitor: { on: (ev, fn) => { powerHandlers[ev] = fn; } },
@@ -142,7 +155,7 @@ function createHarness(opts = {}) {
 
   const event = (over = {}) => ({ sender: webContents, senderFrame: { url: FILE_URL }, ...over });
   return {
-    userData, fetches, sent, win, handlers, appHandlers, loginItems, loginCalls, shellCalls, dialogCalls, winHandlers, winCalls, wcCalls, powerHandlers,
+    userData, sessions, fetches, sent, win, handlers, appHandlers, loginItems, loginCalls, shellCalls, dialogCalls, winHandlers, winCalls, wcCalls, powerHandlers,
     file: (n) => path.join(userData, n),
     // Дожидается whenReady().then(...) и показа окна (запускает таймер жанров).
     async ready() { await new Promise((r) => setImmediate(r)); if (winOnce['ready-to-show']) winOnce['ready-to-show'](); },

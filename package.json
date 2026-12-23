@@ -1,14 +1,14 @@
 {
   "name": "game-launcher",
   "productName": "Game Launcher",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "Единая библиотека игр Steam, Epic Games, GOG, Ubisoft, EA и Battle.net на Windows",
   "main": "main.js",
   "author": "MiyakoK1m",
   "license": "MIT",
   "scripts": {
     "start": "electron .",
-    "test": "node test/run.js && node test/egstore.test.js && node test/search.test.js && node test/main.genres.test.js && node test/main.autostart.test.js && node test/window-policy.test.js && node test/startup-log.test.js && node test/foreground.test.js && node test/user32.test.js && node test/qa.gamepad.test.js && node test/main.run.test.js && node test/portable.test.js && node test/docs.search.test.js && node test/check-portable.test.js && node test/qa.console.test.js && node test/folders.test.js && node test/pc-store.test.js && node test/pc-compose.test.js && node test/pc-service.test.js && node test/pc-recheck.test.js && node test/pc-icons.test.js && node test/qa.pc.test.js && node test/hold-detector.test.js && node test/pad-poller.test.js && node test/xinput.test.js && node test/xinput-ffi.test.js && node test/pad-hotkey.test.js && node test/main.padhotkey.test.js && node test/qa.padhotkey.test.js",
+    "test": "node test/run.js && node test/egstore.test.js && node test/search.test.js && node test/main.genres.test.js && node test/main.autostart.test.js && node test/window-policy.test.js && node test/startup-log.test.js && node test/foreground.test.js && node test/user32.test.js && node test/qa.gamepad.test.js && node test/main.run.test.js && node test/portable.test.js && node test/docs.search.test.js && node test/check-portable.test.js && node test/qa.console.test.js && node test/folders.test.js && node test/pc-store.test.js && node test/pc-compose.test.js && node test/pc-service.test.js && node test/pc-recheck.test.js && node test/pc-icons.test.js && node test/qa.pc.test.js && node test/hold-detector.test.js && node test/pad-poller.test.js && node test/xinput.test.js && node test/xinput-ffi.test.js && node test/pad-hotkey.test.js && node test/main.padhotkey.test.js && node test/qa.padhotkey.test.js && node test/main.release-hardening.test.js",
     "dist": "electron-builder --win --publish never"
   },
   "dependencies": {
