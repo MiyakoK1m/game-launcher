@@ -320,6 +320,7 @@ async function scan({ auth, catalogCache, saveAuth, extraDirs = [], rockstarDirs
     } catch (e) {
       result.notes.push(String(e.message || e));
       if (/invalid_grant|refresh/i.test(String(e.message))) await saveAuth(null);
+      else result.ownedFailed = true; // сбой сети, а не отзыв входа: scanAll оставит прежние неустановленные игры
     }
   }
   // После обращения к каталогу: убираем DLC, найденные по .egstore, и подставляем настоящие названия вместо имени папки.

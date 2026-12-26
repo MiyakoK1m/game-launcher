@@ -25,10 +25,11 @@ function pickMainExe(cands, dirName, userRel) {
   return main.length ? first(main, bySize, byDepth, byRel) : first(cands, byDepth, bySize, byRel);
 }
 
-// Абсолютные пути установленных игр платформ и клиента Galaxy: там записей «ПК» не бывает.
+// Абсолютные пути установленных и скачиваемых игр платформ и клиента Galaxy: там записей «ПК» не бывает.
 function platformPaths(platformLib) {
   const games = (platformLib && platformLib.games) || [];
   const out = games.filter((g) => g.platform !== 'pc' && g.installed && typeof g.installPath === 'string').map((g) => g.installPath);
+  out.push(...games.filter((g) => g.downloading && typeof g.downloadPath === 'string').map((g) => g.downloadPath));
   const client = platformLib && platformLib.galaxyClient;
   if (typeof client === 'string' && client) out.push(pathFor(client).dirname(client));
   return out.filter((p) => /^([A-Za-z]:[\\/]|\/)/.test(p) && !/^([A-Za-z]:)?[\\/]*$/.test(p));

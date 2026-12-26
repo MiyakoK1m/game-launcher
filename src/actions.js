@@ -4,6 +4,7 @@
 const fs = require('fs');
 const path = require('path');
 const { normPath, within } = require('./scanners/folders');
+const { CLIENTS, hasClient, isClientExe } = require('./clients');
 
 const KINDS = ['launch', 'launchExe', 'install', 'folder', 'store'];
 
@@ -14,6 +15,7 @@ const NOT_FOUND_TEXT = 'Файл игры не найден. Обновите б
 // Белый список схем и адресов, которые разрешено открывать через shell.openExternal.
 const URL_RULES = [
   /^steam:\/\/(rungameid|install)\/\d+$/i,
+  /^steam:\/\/open\/downloads$/, // список загрузок: только точное совпадение
   /^com\.epicgames\.launcher:\/\/apps\/[\w.%-]+\?action=(launch|install)(&silent=true)?$/i,
   /^goggalaxy:\/\/openGameView\/gog_\d+$/i,
   /^uplay:\/\/launch\/\d+\/0$/i,
@@ -52,6 +54,11 @@ function pickAction(games, req) {
   if (action.type === 'exe' && g.source === 'egstore' && (req.kind === 'launch' || req.kind === 'launchExe')) {
     if (typeof g.installPath !== 'string' || !g.installPath) throw new Error('Для этой игры такое действие недоступно');
     return { ...action, root: g.installPath };
+  }
+  // Открытие клиента магазина: платформа берётся из записи игры, путь - только из скана (validateAction).
+  if (action.type === 'openClient') {
+    if (req.kind !== 'install' || !hasClient(g.platform)) throw new Error('Для этой игры такое действие недоступно');
+    return { type: 'openClient', platform: g.platform };
   }
   // Запуск через клиент Galaxy: папка игры из аргументов должна быть папкой этой игры из библиотеки (проверяет validateAction).
   if (action.type === 'client') {
@@ -123,6 +130,7 @@ function validateAction(action, fsApi = fs, ctx = {}) {
     return { type: 'exe', path: action.path, cwd };
   }
   if (action.type === 'client') return validateClientAction(action, fsApi, ctx);
+  if (action.type === 'openClient') return validateOpenClient(action, fsApi, ctx);
   throw fail('INVALID', 'Неизвестный тип действия');
 }
 
@@ -191,6 +199,17 @@ function validateClientAction(action, fsApi, ctx) {
   try { ok = fsApi.statSync(action.exe).isFile() && fsApi.statSync(dir).isDirectory(); } catch { ok = false; }
   if (!ok) throw fail('NOT_FOUND', NOT_FOUND_TEXT);
   return { type: 'client', exe: action.exe, args: ['/command=runGame', `/gameId=${idArg[1]}`, `/path=${dir}`], cwd: path.dirname(action.exe) };
+}
+
+const noStoreClient = (platform) => fail('NO_CLIENT', `Не найден клиент ${CLIENTS[platform].name}. Установите его и попробуйте снова.`);
+
+// Клиент Ubisoft, EA, Battle.net: путь - из последнего скана (ctx.clients), имя и наличие перепроверяются, аргументов нет.
+function validateOpenClient(action, fsApi, ctx) {
+  const { platform } = action;
+  if (!hasClient(platform)) throw fail('INVALID', 'Недопустимое действие');
+  const exe = ctx && ctx.clients && ctx.clients[platform];
+  if (!isClientExe(platform, exe, fsApi)) throw noStoreClient(platform);
+  return { type: 'client', exe, args: [], cwd: path.win32.dirname(exe) };
 }
 
 // Список дополнительных папок с играми из настроек: абсолютные пути с буквой диска (C:\…), ≤ 20 шт., ≤ 260 символов.
@@ -265,7 +284,7 @@ function describeLaunchError(err) {
 }
 // Ошибка validateAction/pickAction (с кодом или без) -> результат для renderer.
 function describeActionError(err) {
-  const code = err && err.code === 'NOT_FOUND' ? 'NOT_FOUND' : 'INVALID';
+  const code = err && (err.code === 'NOT_FOUND' || err.code === 'NO_CLIENT') ? err.code : 'INVALID';
   return { ok: false, code, message: String((err && err.message) || 'Не удалось выполнить действие.').slice(0, 200) };
 }
 

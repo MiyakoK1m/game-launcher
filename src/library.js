@@ -6,6 +6,7 @@ const gog = require('./scanners/gog');
 const others = require('./scanners/others');
 const { annotate } = require('./genres');
 const { sanitizeCovers } = require('./covers');
+const { findClients, hasClient } = require('./clients');
 
 const norm = (s) => String(s || '').toLowerCase().replace(/[™®©:’'`".,!?\-–—_]/g, ' ').replace(/\s+/g, ' ').trim();
 
@@ -25,6 +26,10 @@ function mergeInto(a, b) {
     if (a[k] === undefined || a[k] === null) a[k] = v;
   }
   if (b.playtime) a.playtime = Math.max(a.playtime || 0, b.playtime);
+  // «Скачивается»: реальная установка снимает статус, иначе он и его действие переживают слияние с записью из API.
+  if (a.installed) {
+    if (a.downloading) { delete a.downloading; if (b.install && !b.downloading) a.install = b.install; }
+  } else if (b.downloading) { a.downloading = true; a.install = b.install; }
   return a;
 }
 
@@ -57,12 +62,34 @@ function merge(groups, extra = []) {
     if (x.platform === 'steam' && /^\d+$/.test(x.id)) Object.assign(g, { id: x.id }, steam.cover(x.id), steam.launchInfo(x.id), x.cover ? { cover: x.cover } : {});
     byTitle.set(tkey, g);
   }
-  for (const g of byTitle.values()) delete g.titleGuess;
+  for (const g of byTitle.values()) {
+    delete g.titleGuess;
+    // Команды установки конкретной игры у этих магазинов нет: кнопка открывает клиент.
+    if (!g.installed && hasClient(g.platform)) g.install = { type: 'openClient' };
+  }
   return [...byTitle.values()].sort((a, b) => a.title.localeCompare(b.title, 'ru'));
 }
 
+// Магазин не ответил: неустановленные игры берём из прошлой библиотеки, иначе один скан без сети убрал бы их из списка.
+function keepOwned(groups, previous) {
+  const games = previous && Array.isArray(previous.games) ? previous.games : [];
+  for (const group of groups.filter((x) => x.ownedFailed)) {
+    for (const g of games) {
+      if (!g || g.platform !== group.platform) continue;
+      if (g.installed) { // время в игре приходит только из библиотеки аккаунта
+        const cur = group.games.find((x) => x.id === g.id);
+        if (cur) { cur.playtime ??= g.playtime; cur.lastPlayed ??= g.lastPlayed; }
+        continue;
+      }
+      const { downloading, downloadPath, ...rest } = g; // загрузку подтверждает только свежий appmanifest
+      group.games.push({ ...rest, ...(downloading ? steam.launchInfo(g.id) : {}) });
+    }
+  }
+}
+
+// previous — прошлая библиотека платформ (см. keepOwned).
 // steamCache — кеш жанров Steam (см. src/genres/index.js); по умолчанию пустой: жанры только из Galaxy.
-async function scanAll(settings, { catalogCache, saveEpicAuth, log = () => {}, steamCache, pcEpicDirs = [] } = {}) {
+async function scanAll(settings, { catalogCache, saveEpicAuth, log = () => {}, steamCache, pcEpicDirs = [], previous = null } = {}) {
   log('Читаю реестр Windows…');
   const registry = await readRegistry();
   const rockstarDirs = (registry.rockstar || []).map((r) => r.InstallFolderEpic).filter((p) => typeof p === 'string' && /^[A-Za-z]:[\\/]/.test(p));
@@ -77,6 +104,7 @@ async function scanAll(settings, { catalogCache, saveEpicAuth, log = () => {}, s
   ]);
   const o = others.scan({ registry });
   const groups = [s, e, g, ...o];
+  keepOwned(groups, previous);
   // До слияния: негодная обложка из Galaxy не должна вытеснить обложку Steam CDN.
   for (const list of [...groups.map((x) => x.games), g.extra]) sanitizeCovers(list);
   const games = annotate(merge(groups, g.extra), { steamCache });
@@ -84,9 +112,10 @@ async function scanAll(settings, { catalogCache, saveEpicAuth, log = () => {}, s
     games,
     notes: groups.flatMap((x) => x.notes.map((n) => ({ platform: x.platform, text: n }))),
     detectedSteamId: s.steamId,
+    clients: findClients(registry), // клиенты Ubisoft, EA, Battle.net: validateAction запускает только их
     galaxyClient: g.galaxyClient || null, // путь к GalaxyClient.exe из этого скана: validateAction принимает только его
     scannedAt: Date.now(),
   };
 }
 
-module.exports = { scanAll, merge, norm };
+module.exports = { scanAll, merge, keepOwned, norm };

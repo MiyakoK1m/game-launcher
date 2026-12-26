@@ -298,6 +298,30 @@ const withH = async (opts, fn) => {
     });
   });
 
+  await test('install: клиент EA из скана запускается без аргументов; после скана с установленной игрой - game-installed один раз', async () => {
+    const CL = 'C:\\EA\\EALauncher.exe';
+    const game = { platform: 'ea', id: 'galaxy-1', title: 'Dead Space', installed: false, install: { type: 'openClient' } };
+    const sp = okSpawn();
+    const realStat = fs.statSync;
+    fs.statSync = (p, ...a) => (p === CL ? { isFile: () => true, size: 1 } : realStat(p, ...a));
+    try {
+      await withH({ spawn: sp, libraryCache: { games: [game], clients: { ea: CL } }, steamGames: [{ platform: 'ea', id: '7', title: 'Dead Space', installed: true }] }, async (h) => {
+        assert.deepStrictEqual(await h.invoke('run', { key: 'ea:galaxy-1', kind: 'install' }), { ok: true });
+        assert.strictEqual(sp.calls[0].file, CL);
+        assert.deepStrictEqual(sp.calls[0].args, []);
+        await h.invoke('scan');
+        await h.invoke('scan');
+        assert.deepStrictEqual(h.channel('game-installed'), [{ titles: ['Dead Space'] }]);
+      });
+    } finally { fs.statSync = realStat; }
+    const sp2 = okSpawn();
+    await withH({ spawn: sp2, libraryCache: { games: [game] } }, async (h) => {
+      const r = await h.invoke('run', { key: 'ea:galaxy-1', kind: 'install' });
+      assert.deepStrictEqual([r.ok, r.code], [false, 'NO_CLIENT']);
+      assert.strictEqual(sp2.calls.length, 0);
+    });
+  });
+
   fs.rmSync(dir, { recursive: true, force: true });
   console.log(`\n${passed} passed, ${failed} failed (main.run.test.js)`);
 })().catch((e) => { console.error(e); process.exit(1); });
