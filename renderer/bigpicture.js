@@ -274,9 +274,11 @@ const MENU_BASE = [
   { label: 'Запуск с Windows', need: 'setAutostart', state: bpAutostartText, fn: () => {
     if (!autostartState.loaded) return toast('Состояние ещё загружается…');
     if (!autostartState.supported) return toast('Автозапуск доступен только в Windows', true);
+    GLSound.play('select');
     changeAutostart(!autostartState.enabled).then(() => { if (bp.screen === 'menu') bpMenuRender(); });
     return bpMenuRender();
   } },
+  { label: 'Звуки', state: () => GLSound.LABELS[GLSound.level()], fn: () => { GLSound.setLevel(GLSound.nextLevel(GLSound.level())); bpMenuRender(); } },
   { label: 'Страница релизов', need: 'openReleases', fn: () => { bpCloseMenu(); window.api.openReleases().catch((e) => toast(ipcMsg(e), true)); } },
   { label: 'Свернуть лаунчер', need: 'minimizeWindow', fn: () => { bpCloseMenu(); window.api.minimizeWindow().catch(() => {}); } },
   { label: 'Закрыть лаунчер', fn: () => (window.api.quitApp ? window.api.quitApp() : window.close()) },
@@ -369,6 +371,7 @@ function bpLaunchError(g, kind, msg) {
   const game = kind === 'launch' || kind === 'launchExe';
   bp.launch = { key: keyOf(g), game: g.title, mode: 'error', title: game ? 'Не удалось запустить игру' : 'Не удалось выполнить действие', msg, timer: 0 };
   bpLaunchRender();
+  GLSound.play('error');
 }
 
 // main ответил duplicate: игра уже запускается, этим нажатием оверлей не нужен.
@@ -403,6 +406,7 @@ function bpOnGameState(ev) {
       clearTimeout(l.timer);
       bp.launch = { key: l.key, game: l.game, mode: 'error', title: 'Не удалось запустить игру', msg: sig ? `Игра завершилась с ошибкой (сигнал ${sig}).` : `Игра завершилась с ошибкой (код ${ev.code}).`, timer: 0 };
       bpLaunchRender();
+      GLSound.play('error');
     }
   } else if (ev.state === 'returned') {
     bp.blurred = true; bp.held = {}; // кнопки, зажатые при возврате, новым нажатием не считаются (AC-18)
@@ -494,7 +498,7 @@ async function bpPcOpenCands(g) {
     const ok = await pcCall('setPcExe', { key, rel });
     m.busy = false;
     if (!ok) return;
-    if (bp.pc === m) bpPcClose();
+    if (bp.pc === m) { bpPcClose(); GLSound.play('back'); }
     toast('Файл запуска изменён');
   };
   const cands = Array.isArray(r.items) ? r.items : [];
@@ -517,6 +521,7 @@ function bpPcOpenConfirm(g) {
     const ok = await pcCall('hidePcGame', { key });
     m.busy = false;
     if (!ok) return;
+    if (bp.active) GLSound.play('back'); // оверлей могло уже закрыть обновление библиотеки
     if (bp.pc === m) bpPcClose();
     if (bp.screen === 'detail' && bp.game && keyOf(bp.game) === key) bpBackToLibrary();
   };
@@ -571,6 +576,39 @@ function bpPcIcon(g, put) {
   inList('#bpGrid', bp.list);
   inList('#bpSGrid', bp.search.list);
   if (bp.game && keyOf(bp.game) === key) put($('#bp .bp-d-cover'));
+}
+
+/* ---------- звуки: снимок состояния до и после ввода, звук выбирается по разнице (lib/sound.js) ---------- */
+
+// null - режим не активен. Ошибка здесь не должна ломать ввод.
+function bpSoundState() {
+  try {
+    if (!bp.active) return null;
+    const s = bp.search;
+    const base = (screen) => (s.open ? 1 : 0) + (screen === 'detail' ? 1 : 0);
+    const menu = bp.screen === 'menu';
+    const st = { screen: bp.screen, depth: base(menu ? bp.prevScreen : bp.screen) + (menu ? 1 : 0), section: '', q: s.q, filters: JSON.stringify(s.f), focus: 0 };
+    if (bp.screen === 'library') { st.section = bp.tabId; st.focus = bp.focus; }
+    else if (bp.screen === 'detail') st.focus = bp.detailFocus;
+    else if (menu) st.focus = bp.menuFocus;
+    else if (s.fmenu) Object.assign(st, { screen: 'fmenu', depth: st.depth + 1, section: s.fmenu.kind, focus: s.fmenu.focus });
+    else { st.section = `${s.lang}|${s.zone}`; st.focus = s.zone === 'keys' ? s.kf : s.zone === 'chips' ? s.chip : s.resFocus; }
+    if (bp.pc) Object.assign(st, { screen: `pc:${bp.pc.kind}`, depth: st.depth + (bp.pc.kind === 'folders' ? 2 : 1), /* папки открываются из меню и возвращают в него */ section: '', focus: bp.pc.focus });
+    if (bp.launch) Object.assign(st, { screen: 'launch', depth: st.depth + 1, section: '', focus: 0 });
+    return st;
+  } catch { return null; }
+}
+// Обёртка обработчика ввода: результат обработчика не меняется; двойного звука нет (GLSound берёт один из запросов действия).
+function bpSounded(handler, isRepeat) {
+  return (...args) => {
+    const before = bpSoundState();
+    const result = handler(...args);
+    try {
+      const name = GLSound.soundForChange(before, bpSoundState());
+      if (name) GLSound.play(name, { repeat: !!(isRepeat && isRepeat(...args)) });
+    } catch { /* звук не обязателен */ }
+    return result;
+  };
 }
 
 /* ---------- input ---------- */
@@ -717,7 +755,7 @@ function poll(ts) {
       onPadPress(k);
     } else if (now[k] && was && bpRepeatable(k) && ts >= was.next) {
       was.next = ts + REPEAT_RATE;
-      onPadPress(k);
+      onPadPress(k, true);
     } else if (!now[k]) {
       delete bp.held[k];
     }
@@ -737,7 +775,10 @@ function bpOnPadHotkey() {
   bp.hotkey = { seen: false, since: null };
 }
 
-function onPadPress(k) {
+function onPadPress(k, repeat) {
+  return bpSounded(bpPadPress, () => repeat)(k);
+}
+function bpPadPress(k) {
   if (!bp.active) {
     // In normal mode: Start or Guide opens Big Picture.
     if (k === 'start' || k === 'home') bpEnter();
@@ -776,7 +817,7 @@ function bpDismissNotice() {
   bp.noticeOff = true;
   if (bp.active) bpHints();
 }
-document.addEventListener('keydown', (e) => {
+document.addEventListener('keydown', bpSounded((e) => {
   // Клавиша без назначения (0xE8 = 232): так main забирает передний план (ADR 0003 5.1). Это не ввод пользователя.
   if (e.key === 'Unidentified' || e.keyCode === 232) return;
   if (bp.active && !e.repeat) bpDismissNotice();
@@ -810,10 +851,10 @@ document.addEventListener('keydown', (e) => {
   e.stopImmediatePropagation();
   if (e.repeat && !REPEATABLE.includes(cmd)) return; // автоповтор — только для направлений и PageUp/PageDown
   if (cmd === 'exit') bpExit(); else bpInput(cmd);
-}, true);
+}, (e) => e.repeat), true);
 
 // Mouse support inside Big Picture.
-document.addEventListener('click', (e) => {
+document.addEventListener('click', bpSounded((e) => {
   if (!bp.active) return;
   bpDismissNotice();
   const t = e.target;
@@ -829,7 +870,7 @@ document.addEventListener('click', (e) => {
   if (card) { bp.focus = Number(card.dataset.i); bpUpdateFocus(); return bpInput('a'); }
   if (act) { bp.detailFocus = Number(act.dataset.a); return bpInput('a'); }
   if (m) { bp.menuFocus = Number(m.dataset.m); return bpInput('a'); }
-});
+}));
 
 /* ---------- search (экран поиска: экранная клавиатура, чипы фильтров, результаты) ---------- */
 
@@ -1539,8 +1580,9 @@ function bpClock() {
   bp.clock = setTimeout(bpClock, 60000 - (Date.now() % 60000) + 50);
 }
 
-function bpEnter() {
+function bpEnter(auto) { // auto === true: автоматический вход при старте, без звука (из кнопки сюда приходит событие)
   if (bp.active) return;
+  if (auto !== true) GLSound.play('open');
   document.querySelectorAll('.modal').forEach((m) => m.classList.add('hidden'));
   if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
   bp.active = true;
@@ -1566,6 +1608,7 @@ function bpEnter() {
 
 function bpExit() {
   if (!bp.active) return;
+  GLSound.play('back');
   bp.active = false;
   bpLaunchHide();
   bpPcClose();
@@ -1586,4 +1629,4 @@ if (getPads().length) { bp.padSeen = true; pollStart(); }
 if (window.api.onEnterBigPicture) window.api.onEnterBigPicture(bpEnter); // main просит Big Picture (из трея, второй запуск)
 if (window.api.onPadHotkey) window.api.onPadHotkey(bpOnPadHotkey);
 // Приложение всегда стартует в Big Picture (AC-5); старое значение localStorage bpOnStart игнорируется.
-bpEnter();
+bpEnter(true);

@@ -104,6 +104,14 @@
           <label class="check"><input type="checkbox" id="sPadHotkey" aria-describedby="padHotkeyHint" disabled /> Открывать лаунчер удержанием Start на геймпаде (1,5 с)</label>
           <p class="hint" id="padHotkeyHint" role="status"></p>
         </div>
+        <label>Звуки интерфейса
+          <select id="sSound">
+            <option value="off">Выключены</option>
+            <option value="low">Тихо</option>
+            <option value="mid">Средне</option>
+            <option value="high">Громко</option>
+          </select>
+        </label>
       </div>
 
       <div class="set-block" id="aboutBlock">
@@ -279,6 +287,7 @@
 
   <script src="lib/search.js"></script>
   <script src="lib/marks.js"></script>
+  <script src="lib/sound.js"></script>
   <script src="app.js"></script>
   <script src="pc.js"></script>
   <script src="bigpicture.js"></script>

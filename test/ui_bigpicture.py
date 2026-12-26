@@ -195,7 +195,7 @@ async def t_tabs(b, errs):
     await ev(pg, "bp.focus=3"); await pad(pg, RB); check(await focus(pg) == 0, 'при смене раздела фокус сброшен')
     await pg.close()
 
-MENU_ITEMS = ['Обновить библиотеку', 'Обычный режим', 'Discord', 'Telegram', 'WhatsApp', 'Запуск с Windows: выкл', 'Страница релизов', 'Свернуть лаунчер', 'Закрыть лаунчер']
+MENU_ITEMS = ['Обновить библиотеку', 'Обычный режим', 'Discord', 'Telegram', 'WhatsApp', 'Запуск с Windows: выкл', 'Звуки: средне', 'Страница релизов', 'Свернуть лаунчер', 'Закрыть лаунчер']
 menu_items = lambda pg: ev(pg, "[...document.querySelectorAll('.bp-menu-list .bp-btn')].map(b=>b.textContent)")
 
 async def t_menu(b, errs):
@@ -219,14 +219,14 @@ async def t_menu(b, errs):
     check(await ev(pg, "window.__autoCalls.at(-1)") == {'enabled': False}, 'Запуск с Windows: выкл')
     check(await screen(pg) == 'menu', 'переключение автозапуска не закрывает меню')
     # Страница релизов: меню закрывается, вызывается openReleases
-    await pad(pg, DOWN); await pad(pg, A); await pg.wait_for_timeout(100)
+    await pad(pg, DOWN); await pad(pg, DOWN); await pad(pg, A); await pg.wait_for_timeout(100)
     check(await ev(pg, "window.__rel") == 1 and await screen(pg) == 'library', 'Страница релизов')
     # Свернуть лаунчер
     await key(pg, 'm'); await pad(pg, UP); await pad(pg, UP); await pad(pg, UP)  # цикл: с 0 вверх на «Закрыть», затем «Свернуть»
-    await ev(pg, "bp.menuFocus=7; bpMenuRender()"); await pad(pg, A); await pg.wait_for_timeout(100)
+    await ev(pg, "bp.menuFocus=8; bpMenuRender()"); await pad(pg, A); await pg.wait_for_timeout(100)
     check(await ev(pg, "window.__min") == 1 and await screen(pg) == 'library', 'Свернуть лаунчер → minimizeWindow')
     # Закрыть лаунчер
-    await key(pg, 'm'); await ev(pg, "bp.menuFocus=8; bpMenuRender()"); await pad(pg, A); await pg.wait_for_timeout(100)
+    await key(pg, 'm'); await ev(pg, "bp.menuFocus=9; bpMenuRender()"); await pad(pg, A); await pg.wait_for_timeout(100)
     check(await ev(pg, "window.__quit") == 1, 'Закрыть лаунчер → quitApp')
     await pg.close()
     # Обычный режим
