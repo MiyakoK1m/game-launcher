@@ -465,6 +465,8 @@ async def t_launch_overlay(b, errs):  # AC-10, AC-11, AC-18, AC-19
     t0 = await ev(pg, "performance.now()")
     await pad(pg, X, 40)
     check(await ov_visible(pg), 'оверлей не показан до ответа main')
+    check('B — скрыть это окно' in await ov_text(pg), f'подсказка про B сразу: {await ov_text(pg)!r}')
+    check(await ev(pg, "getComputedStyle(document.getElementById('bpHints')).visibility") == 'hidden', 'подсказки экрана под оверлеем скрыты')
     # повторное A/X до ответа не шлёт второй run
     await pad(pg, X); await pad(pg, A); await key(pg, 'Enter'); await key(pg, ' ')
     check(await ev(pg, "window.__ran.length") == 1, f'повторный run до ответа: {await ev(pg, "window.__ran")}')
@@ -486,6 +488,35 @@ async def t_launch_overlay(b, errs):  # AC-10, AC-11, AC-18, AC-19
     await ev(pg, "window.__pad.buttons[5].pressed=false"); await pg.wait_for_timeout(100)
     check(await tabname(pg) == 'Недавние', 'зажатая при возврате RB не должна переключать вкладку')
     await pad(pg, RB); check(await tabname(pg) == 'Установленные', 'после отпускания кнопки работают')
+    await pg.close()
+
+async def t_status_hints(b, errs):  # метка «Не установлена», «Играть» только для запускаемой игры, B/Esc в оверлее
+    games = [mk(1, title='Аврора', installed=True, launch={'type': 'url', 'url': 'x'}), mk(2, title='Буря', installed=False, launch=None), mk(3, title='Вектор', installed=True, launch=None)]
+    badge = lambda pg, sel: ev(pg, "[...document.querySelectorAll('" + sel + " .bp-card')].map(c=>{const e=c.querySelector('.bp-inst');return [c.querySelector('.bp-name').textContent, e.textContent, getComputedStyle(e).opacity]})")
+    hint = lambda pg: ev(pg, "document.getElementById('bpHints').textContent")
+    pg = await new_page(b, games, errs, NOAWAY); await pad(pg, START)
+    await ev(pg, "bp.tab=bpTabs().findIndex(t=>t.id==='all'); bp.focus=0; bpRender()"); await pg.wait_for_timeout(300)
+    order = await ev(pg, "bp.list.map(g=>g.title)")
+    for i, name in enumerate(order):
+        await ev(pg, f"bp.focus={i}; bpUpdateFocus(false)"); await pg.wait_for_timeout(250)
+        check(('Играть' in await hint(pg)) == (name == 'Аврора'), f'библиотека, {name}: {await hint(pg)!r}')
+        for n, txt, op in await badge(pg, '#bpGrid'):
+            want = ('Не установлена', '1') if n == 'Буря' else ('● Установлена', '1' if n == name else '0')
+            check((txt, op) == want, f'метка {n} при фокусе на {name}: {txt} {op}')
+    await pad(pg, Y); await ev(pg, "bp.search.f.platforms=['steam']; bpSUpdate(true); bpSZone('results')"); await pg.wait_for_timeout(300)
+    check(await ev(pg, "bp.search.list.length") == 3, 'в выдаче все три игры')
+    check(['Буря', 'Не установлена', '1'] in await badge(pg, '#bpSGrid'), 'метка в поиске')
+    for i, name in enumerate(await ev(pg, "bp.search.list.map(g=>g.title)")):
+        await ev(pg, f"bp.search.resFocus={i}; bpSResFocus(false)")
+        check(('Играть' in await hint(pg)) == (name == 'Аврора'), f'поиск, {name}: {await hint(pg)!r}')
+    await pad(pg, B); check(await screen(pg) == 'library', 'поиск закрыт')
+    await ev(pg, "bp.focus=bp.list.findIndex(g=>g.title==='Аврора'); bpUpdateFocus(false)")
+    await pad(pg, X); check(await ov_visible(pg), 'оверлей')
+    # геймпад отключили: подпись сразу для клавиатуры
+    await ev(pg, "window.__nopad=true; window.dispatchEvent(new Event('gamepaddisconnected'))"); await pg.wait_for_timeout(80)
+    check('Esc — скрыть это окно' in await ov_text(pg), f'подсказка без геймпада: {await ov_text(pg)!r}')
+    await key(pg, 'Escape'); check(not await ov_visible(pg), 'Esc скрыл оверлей')
+    check(await ev(pg, "getComputedStyle(document.getElementById('bpHints')).visibility") == 'visible' and 'Пробел' in await hint(pg), 'подсказки вернулись')
     await pg.close()
 
 async def t_launch_hint(b, errs):  # через 15 с без away - подсказка и A сворачивает
@@ -1323,6 +1354,7 @@ TESTS = [
  ('12', 'Оверлей «Запускается…» виден поверх Big Picture (AC-10)', t_toast),
  ('12b', 'Запуск: оверлей, повтор, away/returned, зажатая кнопка (AC-10, AC-11, AC-18, AC-19)', t_launch_overlay),
  ('12c', 'Запуск: через 15 с подсказка «свернуть лаунчер»', t_launch_hint),
+ ('12s', 'Метка «Не установлена», «Играть» только для запускаемой игры, B/Esc в оверлее', t_status_hints),
  ('12d', 'Запуск: ELEVATION/NO_CLIENT/исключение, закрытие A/B (AC-15, AC-72)', t_launch_errors),
  ('12e', 'Запуск: duplicate', t_launch_duplicate),
  ('12f', 'Запуск: обычный режим - тост с message', t_launch_normal_mode),

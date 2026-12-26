@@ -78,7 +78,8 @@ body.bp-on > aside, body.bp-on > main { display: none; }
 .bp-cover img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .bp-cover .ph { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; }
 .bp-card.not-installed .bp-cover img { filter: grayscale(.8) brightness(.6); }
-.bp-inst { position: absolute; left: 10px; bottom: 10px; font-size: 12px; font-weight: 700; color: #3ccf7a; background: rgba(0, 0, 0, .7); padding: 3px 8px; border-radius: 6px; opacity: 0; transition: opacity .14s; }
+.bp-inst { position: absolute; left: 10px; bottom: 10px; font-size: 16px; font-weight: 700; color: #3ccf7a; background: rgba(0, 0, 0, .7); padding: 3px 8px; border-radius: 6px; opacity: 0; transition: opacity .14s; }
+.bp-inst-no { color: #e8eaf0; background: rgba(0, 0, 0, .8); opacity: 1; }
 .bp-card.focused { transform: scale(1.09); z-index: 2; }
 .bp-card.focused .bp-cover { box-shadow: 0 0 0 4px #fff, 0 0 40px 6px var(--c), 0 18px 40px rgba(0, 0, 0, .7); }
 .bp-card.focused .bp-inst { opacity: 1; }
@@ -150,6 +151,8 @@ body.bp-on > aside, body.bp-on > main { display: none; }
 
 /* Запуск игры: индикатор и сообщение об ошибке */
 .bp-launch { position: absolute !important; inset: 0; z-index: 30 !important; background: rgba(3, 4, 7, .82); display: flex; align-items: center; justify-content: center; }
+/* под оверлеем подсказки экрана неверны: кнопки работают иначе */
+#bp:has(> .bp-launch:not(.hidden)) .bp-hints { visibility: hidden; }
 .bp-launch-card { width: min(720px, 86vw); background: #141821; border: 1px solid #2a3140; border-radius: 18px; padding: 34px 38px; text-align: center; }
 .bp-launch-card h2 { margin: 0 0 10px; font-size: 30px; }
 .bp-launch-game { margin: 0; font-size: 24px; color: #e8eaf0; overflow-wrap: anywhere; }
