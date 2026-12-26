@@ -77,7 +77,8 @@ function fmtTime(min) {
   if (!min) return null;
   return min < 60 ? `${min} мин` : `${(min / 60).toFixed(min < 600 ? 1 : 0)} ч`;
 }
-function toast(msg, err = false) {
+function toast(msg, err = false, quiet = false) { // quiet: фоновая ошибка, без звука
+  if (err && !quiet) GLSound.play('error');
   const t = $('#toast');
   t.textContent = msg;
   t.className = `toast${err ? ' err' : ''}`;
@@ -151,6 +152,7 @@ function toggleMark(kind, g) {
   if (r.full) toast(`Список заполнен: не больше ${GLMarks.LIMIT} игр`, true);
   if (!r.changed) return null;
   state.marks = r.marks;
+  GLSound.play(kind === 'fav' && r.on ? 'on' : 'select');
   let saved = true;
   try { localStorage.setItem('marks', GLMarks.serialize(state.marks)); } catch { saved = false; }
   if (!saved) toast('Не удалось сохранить отметку: она действует только до закрытия лаунчера', true);
@@ -591,6 +593,7 @@ async function run(g, kind) {
   if (isGame && runPending.has(key)) return;
   if (isGame) {
     runPending.add(key);
+    GLSound.play('launch');
     if (typeof bp !== 'undefined' && bp.active) bpLaunchShow(g); // индикатор сразу, не дожидаясь ответа main (AC-10)
   }
   let res;
@@ -704,9 +707,10 @@ async function scan(silent = false) { // silent: фоновый скан при 
   $('#progressText').textContent = 'Сканирую…';
   try {
     applyLibrary(await window.api.scan());
+    if (!silent) GLSound.play('done');
     if (!silent) toast(`Найдено игр: ${visibleGames().length}, установлено: ${visibleGames().filter((g) => g.installed).length}`);
   } catch (e) {
-    toast(`Ошибка сканирования: ${e.message || e}`, true);
+    toast(`Ошибка сканирования: ${e.message || e}`, true, silent);
   } finally {
     $('#btnScan').disabled = false;
     $('#progress').classList.add('hidden');
@@ -1042,11 +1046,13 @@ if (window.api.onGenresUpdated) window.api.onGenresUpdated(applyGenresUpdated);
 
 // ---------- События ----------
 const toggleIn = (arr, id) => { const i = arr.indexOf(id); if (i >= 0) arr.splice(i, 1); else arr.push(id); };
-const changed = () => { saveFilters(); render(); };
+const changed = () => { GLSound.play('select'); saveFilters(); render(); };
 
 $('#statusFilters').onclick = (e) => {
   const b = e.target.closest('[data-status]');
-  if (b) { state.filters.status = b.dataset.status; changed(); }
+  if (!b) return;
+  if (b.dataset.status === state.filters.status) { saveFilters(); render(); return; }
+  state.filters.status = b.dataset.status; changed();
 };
 $('#platformFilters').onclick = (e) => {
   const b = e.target.closest('[data-platform]');
@@ -1069,6 +1075,7 @@ function setQuery(v, focus) {
   scheduleRender();
 }
 function resetAllFilters() {
+  GLSound.play('select');
   state.filters = { status: 'all', platforms: [], genres: [], features: [] };
   saveFilters();
   setQuery('', false);
@@ -1076,7 +1083,7 @@ function resetAllFilters() {
 }
 $('#btnResetFilters').onclick = resetAllFilters;
 $('#empty').onclick = (e) => {
-  if (e.target.closest('#emptyClearQ')) { setQuery('', true); return; }
+  if (e.target.closest('#emptyClearQ')) { GLSound.play('select'); setQuery('', true); return; }
   if (e.target.closest('#emptyResetAll')) { resetAllFilters(); return; }
   const rm = e.target.closest('[data-rm]');
   if (!rm) return;
@@ -1090,6 +1097,8 @@ $('#empty').onclick = (e) => {
 };
 
 const searchEl = $('#search');
+// Звук «фокус перешёл»: только если стрелка действительно перенесла фокус.
+const moveSound = (before, repeat) => { if (document.activeElement !== before) GLSound.play('move', { repeat }); };
 searchEl.oninput = (e) => {
   const was = hasQuery();
   state.query = e.target.value;
@@ -1106,14 +1115,15 @@ searchEl.onkeydown = (e) => {
     if (first && hasQuery()) activate(first);
   } else if (e.key === 'ArrowDown') {
     flushPendingRender();
-    if ($('#grid')._list.length) { e.preventDefault(); focusCard(0); }
+    if ($('#grid')._list.length) { e.preventDefault(); focusCard(0); moveSound(searchEl, e.repeat); }
   }
 };
-$('#searchClear').onclick = () => setQuery('', true);
+$('#searchClear').onclick = () => { GLSound.play('select'); setQuery('', true); };
 
 $('#sort').value = state.sort;
 $('#sort').onchange = (e) => {
   const v = e.target.value;
+  GLSound.play('select');
   if (hasQuery()) {
     state.qSort = v;
     if (v === 'relevance') { render(); return; }
@@ -1122,8 +1132,9 @@ $('#sort').onchange = (e) => {
   localStorage.setItem('sort', v);
   render();
 };
-$('#viewGrid').onclick = () => { state.view = 'grid'; localStorage.setItem('view', 'grid'); render(); };
-$('#viewList').onclick = () => { state.view = 'list'; localStorage.setItem('view', 'list'); render(); };
+const viewSound = (v) => { if (state.view !== v) GLSound.play('select'); };
+$('#viewGrid').onclick = () => { viewSound('grid'); state.view = 'grid'; localStorage.setItem('view', 'grid'); render(); };
+$('#viewList').onclick = () => { viewSound('list'); state.view = 'list'; localStorage.setItem('view', 'list'); render(); };
 
 $('#grid').onclick = (e) => {
   const card = e.target.closest('.card');
@@ -1148,7 +1159,7 @@ $('#grid').onkeydown = (e) => {
     case 'ArrowLeft': if (!list) to = i - 1; break;
     case 'ArrowDown': to = i + cols; break;
     case 'ArrowUp':
-      if (i - cols < 0) { e.preventDefault(); searchEl.focus(); return; }
+      if (i - cols < 0) { e.preventDefault(); searchEl.focus(); moveSound(card, e.repeat); return; }
       to = i - cols; break;
     case 'Home': to = 0; break;
     case 'End': to = grid._list.length - 1; break;
@@ -1168,7 +1179,7 @@ $('#grid').onkeydown = (e) => {
       return;
   }
   e.preventDefault();
-  if (to !== null && to >= 0) focusCard(to);
+  if (to !== null && to >= 0) { focusCard(to); moveSound(card, e.repeat); }
 };
 $('#notes').onclick = (e) => {
   const b = e.target.closest('[data-dismiss]');
@@ -1179,8 +1190,9 @@ $('#notes').onclick = (e) => {
 };
 
 // Закрытие модалок: из карточки игры фокус возвращается на ту же карточку.
-function closeModal(m) {
+function closeModal(m, quiet) { // quiet: закрытие не по действию пользователя
   if (m.classList.contains('hidden')) return;
+  if (!quiet) GLSound.play('back');
   m.classList.add('hidden');
   let back = null;
   if (m.id === 'detail' && detailOpener) {
@@ -1205,6 +1217,7 @@ function showModal(m, focusEl) {
   if (!m.getAttribute('role')) { m.setAttribute('role', 'dialog'); m.setAttribute('aria-modal', 'true'); }
   const a = document.activeElement;
   m._returnTo = a && a !== document.body && !m.contains(a) ? a : (m._returnTo || null);
+  if (m.classList.contains('hidden')) GLSound.play('open');
   m.classList.remove('hidden');
   const t = focusEl || modalFocusables(m)[0] || m.querySelector('.modal-card');
   if (t) { if (!t.matches(FOCUSABLE)) t.tabIndex = -1; t.focus({ preventScroll: true }); }
@@ -1255,10 +1268,13 @@ window.addEventListener('resize', () => { clearTimeout(resizeT); resizeT = setTi
 $('#btnScan').onclick = () => scan();
 function openSettings(focusEl) {
   if (typeof pcRenderSettings === 'function') { pcRenderSettings(); pcLoadFolders(); }
+  $('#sSound').value = GLSound.level();
   showModal($('#settings'), focusEl);
   loadAutostart(); loadPadHotkey(); loadAppInfo(); loadUnblock(); loadGenres();
 }
 $('#btnSettings').onclick = () => openSettings();
+$('#sSound').value = GLSound.level();
+$('#sSound').onchange = (e) => GLSound.setLevel(e.target.value); // действует сразу, без «Сохранить»
 $('#btnSaveSettings').onclick = async () => {
   const patch = { steamId: $('#sSteamId').value, extraGameDirs: $('#sGameDirs').value.split(/\r?\n/) };
   if ($('#sApiKey').value.trim()) patch.steamApiKey = $('#sApiKey').value;

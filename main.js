@@ -324,6 +324,8 @@ function createWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      // кнопки геймпада Chromium не считает жестом пользователя: без этого не было бы звуков интерфейса
+      autoplayPolicy: 'no-user-gesture-required',
     },
   });
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));

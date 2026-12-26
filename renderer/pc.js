@@ -201,6 +201,7 @@ function pcOpenHide(g) {
     if (e.target.closest('[data-no]')) { closeModal($('#pcDialog')); return; }
     if (!e.target.closest('[data-yes]')) return;
     if (!(await pcCall('hidePcGame', { key: keyOf(g) }))) return;
+    GLSound.play('back'); // окна могло уже закрыть обновление библиотеки
     if (pcDialogOpen(token)) closeModal($('#pcDialog'));
     closeModal($('#detail'));
     pcLoadFolders();
@@ -234,8 +235,8 @@ function pcAfterLibrary() {
   if (d.classList.contains('hidden') || !key.startsWith('pc:')) return;
   const g = state.games.find((x) => keyOf(x) === key);
   if (g) { openDetail(g, true); return; }
-  if (!$('#pcDialog').classList.contains('hidden')) closeModal($('#pcDialog'));
-  closeModal(d);
+  if (!$('#pcDialog').classList.contains('hidden')) closeModal($('#pcDialog'), true);
+  closeModal(d, true);
 }
 
 // Значки приходят позже библиотеки: обновляем заглушки на месте, без перерисовки списков.
