@@ -72,8 +72,8 @@ function bpList(tab) {
 
 /* ---------- rendering ---------- */
 
-// Метка на обложке: «Не установлена» видна всегда (без обложки статус иначе не узнать), «Установлена» - только в фокусе.
-const bpInstBadge = (g) => (g.installed ? '<span class="bp-inst">● Установлена</span>' : '<span class="bp-inst bp-inst-no">Не установлена</span>');
+// Метка на обложке: «Не установлена» и «Скачивается» видны всегда (без обложки статус иначе не узнать), «Установлена» - только в фокусе.
+const bpInstBadge = (g) => (g.installed ? '<span class="bp-inst">● Установлена</span>' : g.downloading ? '<span class="bp-inst bp-dl">Скачивается</span>' : '<span class="bp-inst bp-inst-no">Не установлена</span>');
 // X сразу запускает игру; иначе X лишь открывает карточку, и подсказка «Играть» не показывается.
 const bpCanPlay = (g) => !!(g && g.installed && g.launch);
 
@@ -128,20 +128,30 @@ function bpSnapshot() {
   const t = bpTabs()[bp.tab];
   const g = bp.list[bp.focus];
   const onDetail = bp.screen === 'detail' || (bp.screen === 'menu' && bp.prevScreen === 'detail'); // меню поверх карточки: тоже обновляем её
-  return { tabId: t && t.id, key: g ? keyOf(g) : null, detailKey: onDetail && bp.game ? keyOf(bp.game) : null };
+  return {
+    tabId: t && t.id, key: g ? keyOf(g) : null, detailKey: onDetail && bp.game ? keyOf(bp.game) : null,
+    title: awaitedKey(g), detailTitle: onDetail ? awaitedKey(bp.game) : null,
+    action: onDetail ? bpActionId(bp.detailActions[bp.detailFocus]) : null,
+  };
 }
+const bpActionId = (a) => (a ? a.kind || a.mark || a.pc || (a.back ? 'back' : null) : null);
 function bpAfterLibrary(snap) {
   const tabs = bpTabs();
   const ti = tabs.findIndex((t) => t.id === snap.tabId);
   bp.tab = ti >= 0 ? ti : 0;
   if (ti < 0) bp.focus = 0;
   bp.list = bpList(tabs[bp.tab]);
-  const gi = snap.key ? bp.list.findIndex((g) => keyOf(g) === snap.key) : -1;
+  const gi = snap.key ? bp.list.indexOf(sameGame(bp.list, snap.key, snap.title)) : -1;
   if (gi >= 0) bp.focus = gi;
   const underMenu = bp.screen === 'menu' && bp.prevScreen === 'detail';
   if (bp.screen === 'detail' || underMenu) {
-    const g = state.games.find((x) => keyOf(x) === snap.detailKey);
-    if (g) { const f = bp.detailFocus; bpBuildDetail(g); bp.detailFocus = Math.min(f, bp.detailActions.length - 1); }
+    const g = sameGame(state.games, snap.detailKey, snap.detailTitle);
+    if (g) {
+      const f = bp.detailFocus;
+      bpBuildDetail(g);
+      const same = bp.detailActions.findIndex((a) => bpActionId(a) === snap.action); // то же действие, а не тот же номер
+      bp.detailFocus = same >= 0 ? same : Math.min(f, bp.detailActions.length - 1);
+    }
     else if (underMenu) bp.prevScreen = bp.search.open ? 'search' : 'library';
     else bp.screen = bp.search.open ? 'search' : 'library';
   }
@@ -162,7 +172,7 @@ function bpUpdateFocus(smooth = true) {
   $('#bpInfo').innerHTML = g
     ? `<div class="bp-info-title">${esc(g.title)}</div>
        <div class="bp-info-sub"><span style="color: var(--${esc(g.platform)})">${esc(pinfo(g.platform).name)}</span>
-       · ${g.installed ? 'установлена' : 'не установлена'}${g.playtime ? ` · ${esc(fmtTime(g.playtime))}` : ''}${g.size ? ` · ${esc(fmtSize(g.size))}` : ''}</div>`
+       · ${statusText(g).toLowerCase()}${g.playtime ? ` · ${esc(fmtTime(g.playtime))}` : ''}${g.size ? ` · ${esc(fmtSize(g.size))}` : ''}</div>`
     : '';
   bpHints(); // «Играть» зависит от игры в фокусе
 }
@@ -174,7 +184,7 @@ function bpBuildDetail(g) {
   const acts = [];
   if (g.installed && g.launch) acts.push({ label: '▶ Играть', cls: 'play', kind: 'launch' });
   if (hasExeFallback(g)) acts.push({ label: 'Запустить напрямую (exe)', kind: 'launchExe' });
-  if (!g.installed && g.install) acts.push({ label: `Установить в ${p.name}`, cls: 'primary', kind: 'install' });
+  if (!g.installed && g.install) acts.push({ label: installLabel(g), cls: 'primary', kind: 'install' });
   if (g.installPath) acts.push({ label: 'Открыть папку', kind: 'folder' });
   if (g.store) acts.push({ label: 'Страница в магазине', kind: 'store' });
   for (const x of pcActions(g)) if (!x.normalOnly) acts.push({ label: x.label, pc: x.act }); // переименование - только в обычном режиме
@@ -189,7 +199,7 @@ function bpBuildDetail(g) {
   d.querySelector('.bp-d-cover').innerHTML = coverHtml(g);
   const meta = [
     [p.name, ''],
-    [g.installed ? 'Установлена' : 'Не установлена', ''],
+    [statusText(g), ''],
     [fmtTime(g.playtime), 'в игре'],
     [fmtSize(g.size), ''],
     [lastPlayedOf(g) ? new Date(lastPlayedOf(g)).toLocaleDateString('ru-RU') : null, 'последний запуск'],
@@ -960,10 +970,10 @@ function bpSCompute() {
 // Полное обновление: пересчёт выдачи и перерисовка всех частей. reset — фокус результатов в начало.
 function bpSUpdate(reset) {
   const s = bp.search;
-  const keep = !reset && s.zone === 'results' && s.list[s.resFocus] ? keyOf(s.list[s.resFocus]) : null;
+  const keep = (!reset && s.zone === 'results' && s.list[s.resFocus]) || null;
   bpSCompute();
   if (s.zone === 'results') {
-    const i = keep ? s.list.findIndex((g) => keyOf(g) === keep) : -1;
+    const i = keep ? s.list.indexOf(sameGame(s.list, keyOf(keep), awaitedKey(keep))) : -1;
     s.resFocus = i >= 0 ? i : 0;
     if (!s.list.length) s.zone = 'keys';
   } else {
@@ -1234,7 +1244,7 @@ function bpSRenderInfo() {
   $('#bpSInfo').innerHTML = g
     ? `<div class="bp-info-title">${esc(g.title)}</div>
        <div class="bp-info-sub">${best ? 'Лучшее совпадение · ' : ''}<span style="color: var(--${esc(g.platform)})">${esc(pinfo(g.platform).name)}</span>
-       · ${g.installed ? 'установлена' : 'не установлена'}${g.playtime ? ` · ${esc(fmtTime(g.playtime))}` : ''}</div>`
+       · ${statusText(g).toLowerCase()}${g.playtime ? ` · ${esc(fmtTime(g.playtime))}` : ''}</div>`
     : '';
   $('#bpBg').style.backgroundImage = g && g.cover ? `url("${g.cover.replace(/"/g, '%22')}")` : 'none';
 }

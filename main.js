@@ -14,6 +14,8 @@ const { createPolicy, FOCUS_CHECK_MS } = require('./src/window-policy');
 const { createForeground } = require('./src/win/foreground');
 const { createPadHotkey, validatePadHotkeyRequest } = require('./src/pad-hotkey');
 const messengers = require('./src/messengers');
+const { createInstallWatch } = require('./src/install-watch');
+const { CLIENTS } = require('./src/clients');
 const { createStartupLog, sanitizeRendererEvent } = require('./src/startup-log');
 const genresSteam = require('./src/genres/steam');
 const { GenreCache, writeFileAtomic, cleanStaleTmp } = require('./src/genres/cache');
@@ -339,6 +341,7 @@ function createWindow() {
     logFocus('focus'); // до страховки ниже: видно, был ли webContents в фокусе
     if (!win.webContents.isFocused()) win.webContents.focus(); // страховка (ADR 0003 5.3): окно активно, а страница без фокуса - геймпад молчал бы
     win.flashFrame(false); windowEvent('focus');
+    installWatch.focus(); // вернулись из магазина: проверяем, не установилась ли игра
   });
   win.on('blur', () => { logFocus('blur'); windowEvent('blur'); });
   win.on('minimize', () => windowEvent('osMinimize'));
@@ -436,12 +439,22 @@ const pc = createPcService({
   log: (...a) => console.error(...a),
 });
 
+// Ожидающие установки: пока они есть, библиотека обновляется в фоне (ошибки таких сканов - только в журнал).
+const installWatch = createInstallWatch({
+  scan: () => rescanPlatforms(), // во время другого скана поставит один повтор: тот мог прочитать диск до конца установки
+  isVisible: () => !!win && !win.isDestroyed() && win.isVisible() && !win.isMinimized(),
+  onInstalled: (titles) => send('game-installed', { titles }),
+});
+
 let scanning = null;
 let rescanWanted = false; // папки Epic изменились во время скана: повторить после него
 // Фоновый платформенный скан после обхода папок «ПК». Сами папки заново не обходим - иначе был бы цикл.
 function rescanPlatforms() {
   if (scanning) { rescanWanted = true; return; }
-  runScan({ background: true }).then((lib) => send('library-updated', lib)).catch((e) => console.error('Обновление библиотеки:', e));
+  const content = (lib) => JSON.stringify(lib && [lib.games, lib.notes]);
+  const before = content(library);
+  runScan({ background: true }).then((lib) => { if (content(lib) !== before) send('library-updated', lib); }) // без изменений экран не перерисовываем
+    .catch((e) => console.error('Обновление библиотеки:', e));
 }
 let pcRescanWanted = false; // «Обновить библиотеку»: после скана обойти и папки «ПК»
 async function runScan({ background = false } = {}) {
@@ -451,6 +464,7 @@ async function runScan({ background = false } = {}) {
     const settings = loadSettings();
     const catalogCache = readJson('epic-catalog.json', {});
     const result = await scanAll(settings, {
+      previous: platformLib,
       catalogCache,
       pcEpicDirs: pc.epicDirs(), // установки Epic (.egstore), найденные обходом папок «игр без лаунчера»
       steamCache: genresCache ? genresCache.asFile() : undefined,
@@ -466,6 +480,7 @@ async function runScan({ background = false } = {}) {
     sanitizeCovers(result.games);
     platformLib = result;
     library = pc.compose(result);
+    installWatch.update(library);
     try { saveLibraryNow(); } catch (e) { libraryDirty = true; console.error('Кеш библиотеки:', e); } // скан удался, даже если кеш не записался
     return library;
   })();
@@ -685,7 +700,8 @@ function spawnChecked(file, args, opts, onTimeout) {
 handle('run', async (_e, req) => {
   const key = req && typeof req.key === 'string' ? req.key : '';
   let action;
-  try { action = actions.validateAction(actions.pickAction(library && library.games, req), undefined, { galaxyClient: library && library.galaxyClient, pc: pc.ctxForValidate() }); } catch (e) { return actions.describeActionError(e); }
+  try { action = actions.validateAction(actions.pickAction(library && library.games, req), undefined, { galaxyClient: library && library.galaxyClient, clients: library && library.clients, pc: pc.ctxForValidate() }); } catch (e) { return actions.describeActionError(e); }
+  const installing = req.kind === 'install' ? actions.findGame(library.games, key) : null; // до await: библиотека может обновиться
   const isGame = GAME_KINDS.includes(req.kind);
   const guarded = isGame || req.kind === 'install'; // от двойного нажатия «пока идёт запрос» защищаем и установку
   if (guarded) {
@@ -698,7 +714,12 @@ handle('run', async (_e, req) => {
     if (isGame) send('game-state', { key, state: 'launching' });
     windowEvent('externalAction', { kind, key: isGame ? key : undefined }); // topmost снимаем до самого действия
     const r = await performAction(action, key, isGame);
-    if (!r.ok) { windowEvent('externalCancel'); return r; }
+    if (!r.ok) {
+      windowEvent('externalCancel');
+      // описания ошибок spawn говорят об игре, а здесь не открылся клиент магазина
+      return installing && action.type === 'client' ? { ...r, message: `Не удалось открыть ${CLIENTS[installing.platform].name}. Откройте его сами и попробуйте снова.` } : r;
+    }
+    if (installing) installWatch.expect(installing);
     if (isGame) { if (!r.exited) recentLaunch.set(key, Date.now()); send('game-state', { key, state: 'started' }); } // exited: процесс уже завершился, повтор не блокируем
     return { ok: true };
   } catch (e) {
@@ -844,6 +865,7 @@ app.on('second-instance', (_e, argv) => {
 app.on('before-quit', () => {
   quitting = true;
   padHotkey.setEnabled(false);
+  installWatch.stop();
   try { genresQueue.cancel(); } catch (e) { console.error('Очередь жанров:', e); }
   try { if (genresCache) genresCache.flush(); } catch (e) { console.error('Кеш жанров:', e); }
   pc.abortAll();
@@ -881,6 +903,6 @@ function loadPcGames() {
 }
 
 if (gotLock) {
-  app.whenReady().then(() => { startupLog.log('start'); cleanStaleTmp(dataDir()); try { require('./src/scanners/gog').preloadWasm(); } catch (e) { console.error('sql-wasm:', e && e.message); } library = readJson('library-cache.json', null); if (library) sanitizeCovers(library.games); denyPermissions(); loadPcGames(); syncAutostart(); genresCache = new GenreCache(file('genres-cache.json')).load(); createWindow(); watchSystemEvents(); padHotkey.setEnabled(readPadHotkey()); scheduleTmpCleanup(); });
+  app.whenReady().then(() => { startupLog.log('start'); cleanStaleTmp(dataDir()); try { require('./src/scanners/gog').preloadWasm(); } catch (e) { console.error('sql-wasm:', e && e.message); } library = readJson('library-cache.json', null); if (library) sanitizeCovers(library.games); denyPermissions(); loadPcGames(); if (library) installWatch.update(library); syncAutostart(); genresCache = new GenreCache(file('genres-cache.json')).load(); createWindow(); watchSystemEvents(); padHotkey.setEnabled(readPadHotkey()); scheduleTmpCleanup(); });
   app.on('window-all-closed', () => app.quit());
 }

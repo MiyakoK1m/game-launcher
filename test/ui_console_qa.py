@@ -110,7 +110,9 @@ async def t_contract_names(b, errs):
     used = set()
     for root, _, files in os.walk(os.path.join(ROOT, 'renderer')):
         for f in files:
-            if f.endswith('.js'): used |= set(re.findall(r'\bapi\.(\w+)', open(os.path.join(root, f), encoding='utf8').read()))
+            if not f.endswith('.js'): continue
+            src = open(os.path.join(root, f), encoding='utf8').read()
+            if 'window.api' in src: used |= set(re.findall(r'\bapi\.(\w+)', src))  # в lib/sound.js своя переменная api, не мост preload
     check(used <= pre, f'renderer использует отсутствующие в preload методы: {sorted(used - pre)}')
 
 async def t_contract_shapes(b, errs):

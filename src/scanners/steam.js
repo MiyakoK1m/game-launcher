@@ -7,6 +7,8 @@ const CDN = 'https://cdn.cloudflare.steamstatic.com/steam/apps';
 // Tools and runtimes that Steam installs alongside games.
 const NOT_GAMES = new Set(['228980', '1070560', '1391110', '1628350', '1493710', '1826330', '250820', '1161040', '2180100']);
 
+const DOWNLOADS_URL = 'steam://open/downloads';
+
 function readText(p) {
   try { return fs.readFileSync(p, 'utf8'); } catch { return null; }
 }
@@ -54,6 +56,11 @@ function launchInfo(appid) {
   };
 }
 
+// StateFlags: бит 4 - FullyInstalled. Нет значения или оно не число - считаем установленной.
+function isDownloading(flags) {
+  return typeof flags === 'string' && /^\d+$/.test(flags.trim()) && (Number(flags) & 4) === 0;
+}
+
 function scanInstalled(steamPath) {
   const games = [];
   if (!steamPath) return games;
@@ -68,6 +75,21 @@ function scanInstalled(steamPath) {
       if (NOT_GAMES.has(appid)) continue;
       const name = vdf.get(st, 'name') || `Steam ${appid}`;
       if (/^(Steamworks|Proton|Steam Linux Runtime)/i.test(name)) continue;
+      if (isDownloading(vdf.get(st, 'StateFlags'))) {
+        games.push({
+          platform: 'steam',
+          id: appid,
+          title: name,
+          installed: false,
+          downloading: true,
+          owned: true,
+          ...(vdf.get(st, 'installdir') ? { downloadPath: path.join(dir, 'common', vdf.get(st, 'installdir')) } : {}), // только для дедупликации с играми «ПК»
+          ...cover(appid),
+          ...launchInfo(appid),
+          install: { type: 'url', url: DOWNLOADS_URL },
+        });
+        continue;
+      }
       games.push({
         platform: 'steam',
         id: appid,
@@ -119,6 +141,7 @@ async function scan({ regSteamPath, apiKey, steamId }) {
     if (owned.note) result.notes.push(owned.note);
   } catch (e) {
     result.notes.push(String(e.message || e));
+    result.ownedFailed = true; // библиотека аккаунта не получена: scanAll оставит прежние неустановленные игры
   }
   return result;
 }

@@ -77,13 +77,27 @@ function fmtTime(min) {
   if (!min) return null;
   return min < 60 ? `${min} мин` : `${(min / 60).toFixed(min < 600 ? 1 : 0)} ч`;
 }
-function toast(msg, err = false, quiet = false) { // quiet: фоновая ошибка, без звука
+// Подписи состояния и кнопки установки: общие для обычного режима и Big Picture.
+const statusText = (g) => (g.installed ? 'Установлена' : g.downloading ? 'Скачивается' : 'Не установлена');
+const opensClient = (g) => !!(g.install && g.install.type === 'openClient');
+function installLabel(g) {
+  const { name } = pinfo(g.platform);
+  if (g.downloading) return 'Открыть загрузки Steam';
+  return opensClient(g) ? `Открыть ${name} для установки` : `Установить в ${name}`;
+}
+// Игра та же после обновления библиотеки: по ключу. При установке номер записи Galaxy меняется - тогда по платформе и названию
+// (только для пары «не была установлена -> установлена»).
+const titleKey = (g) => `${g.platform}:${String(g.title).toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim()}`;
+const awaitedKey = (g) => (g && !g.installed ? titleKey(g) : null);
+const sameGame = (list, key, tkey) => list.find((g) => keyOf(g) === key) || (tkey ? list.find((g) => g.installed && titleKey(g) === tkey) : null);
+
+function toast(msg, err = false, quiet = false, ms = 4000) { // quiet: фоновая ошибка, без звука
   if (err && !quiet) GLSound.play('error');
   const t = $('#toast');
   t.textContent = msg;
   t.className = `toast${err ? ' err' : ''}`;
   clearTimeout(toast.t);
-  toast.t = setTimeout(() => t.classList.add('hidden'), 4000);
+  toast.t = setTimeout(() => t.classList.add('hidden'), ms);
 }
 
 const ipcMsg = (e) => String((e && e.message) || e).replace(/^Error invoking remote method '[\w-]+': (Error: )?/, '');
@@ -375,12 +389,13 @@ function nameHtml(title, ranges) {
 
 function cardHtml(g, i, rg) { // i и rg задают начальные значения; при повторном использовании карточки обновляются в appendCards
   const p = pinfo(g.platform);
-  const sub = [p.name, g.installed ? 'установлена' : 'не установлена', fmtSize(g.size), fmtTime(g.playtime)].filter(Boolean).join(' · ');
-  const aria = `${g.title}, ${p.name}, ${g.installed ? 'установлена' : 'не установлена'}`;
+  const sub = [p.name, statusText(g).toLowerCase(), fmtSize(g.size), fmtTime(g.playtime)].filter(Boolean).join(' · ');
+  const aria = `${g.title}, ${p.name}, ${statusText(g).toLowerCase()}`;
   return `<div class="card${g.installed ? '' : ' not-installed'}" data-i="${i}" data-key="${esc(keyOf(g))}" role="button" tabindex="${i === 0 ? 0 : -1}" aria-label="${esc(aria)}" style="--c: var(--${esc(g.platform)}, #999)">
       <div class="cover">${coverHtml(g)}
         <span class="pbadge">${esc(p.short)}</span>
         ${g.installed ? '<span class="ibadge" title="Установлена"></span>' : ''}
+        ${g.downloading ? '<span class="dbadge" aria-hidden="true">Скачивается</span>' : ''}
         ${g.installed && g.launch ? '<div class="play-overlay"><button class="btn play" data-play tabindex="-1">▶ Играть</button></div>' : ''}
       </div>
       <div class="name" title="${esc(g.title)}">${nameHtml(g.title, rg && rg.get(g))}</div>
@@ -446,7 +461,10 @@ function renderGrid(c) {
   const list = c.list;
   // Сначала все чтения геометрии: после смены класса они вызвали бы пересчёт стилей и раскладки по всем карточкам старой выдачи.
   const act = document.activeElement;
-  const keepKey = act && grid.contains(act) && act.closest('.card') ? act.closest('.card').dataset.key : null;
+  const keepCard = act && grid.contains(act) ? act.closest('.card') : null;
+  const keepKey = keepCard ? keepCard.dataset.key : null;
+  const keepAt = keepCard ? Number(keepCard.dataset.i) : 0;
+  const keepGame = keepCard && grid._list ? grid._list[keepAt] : null;
   const scroll = grid.scrollTop;
   // Сколько карточек нужно сразу: первая порция, при прокрутке - чтобы покрыть прежнее положение, при фокусе - до сфокусированной.
   let need = FIRST_CHUNK;
@@ -462,7 +480,12 @@ function renderGrid(c) {
   $('#viewGrid').classList.toggle('active', state.view === 'grid');
   $('#viewList').classList.toggle('active', state.view === 'list');
   let keepIdx = -1;
-  if (keepKey) { keepIdx = list.findIndex((g) => keyOf(g) === keepKey); if (keepIdx >= 0) need = Math.max(need, keepIdx + 1); }
+  if (keepKey) {
+    const same = sameGame(list, keepKey, awaitedKey(keepGame));
+    // игра ушла из выдачи (например, установилась при фильтре «Не установленные»): фокус достаётся соседней
+    keepIdx = same ? list.indexOf(same) : Math.min(keepAt, list.length - 1);
+    if (keepIdx >= 0) need = Math.max(need, keepIdx + 1);
+  }
   appendCards(grid, need);
   if (grid._n < list.length) {
     const more = () => {
@@ -620,6 +643,8 @@ async function run(g, kind) {
     localStorage.setItem('recent', JSON.stringify(recent));
     if (!inBp) toast(`Запускаю «${g.title}»…`);
   }
+  // Клиент открыт без указания игры: подсказываем, что сделать в нём.
+  if (kind === 'install' && opensClient(g) && !(res && res.duplicate)) toast(`Найдите «${g.title}» в ${pinfo(g.platform).name} и нажмите «Установить»`, false, false, 10000);
 }
 
 let detailOpener = null; // ключ карточки, с которой открыли подробности (для возврата фокуса)
@@ -637,7 +662,7 @@ function openDetail(g, refresh = false) { // refresh: перерисовать �
   $('#dCover').innerHTML = coverHtml(g);
   $('#dTitle').textContent = g.title;
   $('#dBadges').innerHTML = `<span class="tag" style="--c: var(--${esc(g.platform)})">${esc(p.name)}</span>
-    <span class="tag ${g.installed ? 'ok' : ''}">${g.installed ? 'Установлена' : 'Не установлена'}</span>`;
+    <span class="tag ${g.installed ? 'ok' : g.downloading ? 'busy' : ''}">${statusText(g)}</span>`;
   const meta = [
     ['Размер', fmtSize(g.size)],
     ['Время в игре', fmtTime(g.playtime)],
@@ -650,7 +675,7 @@ function openDetail(g, refresh = false) { // refresh: перерисовать �
   const acts = [];
   if (g.installed && g.launch) acts.push(['▶ Играть', 'btn play', 'launch']);
   if (hasExeFallback(g)) acts.push(['Запустить напрямую (exe)', 'btn', 'launchExe']);
-  if (!g.installed && g.install) acts.push([`Установить в ${p.name}`, 'btn primary', 'install']);
+  if (!g.installed && g.install) acts.push([installLabel(g), 'btn primary', 'install']);
   if (g.installPath) acts.push(['Открыть папку', 'btn', 'folder']);
   if (g.store) acts.push(['Страница в магазине', 'btn', 'store']);
   const box = $('#dActions');
@@ -684,7 +709,7 @@ function openDetail(g, refresh = false) { // refresh: перерисовать �
     box.appendChild(b);
   }
   if (refresh) {
-    const b = keepAct && box.querySelector(`[data-act="${keepAct}"]`);
+    const b = keepAct && (box.querySelector(`[data-act="${keepAct}"]`) || box.querySelector('button')); // кнопки могло не стать
     if (b) b.focus();
     return;
   }
@@ -701,14 +726,24 @@ function markFromDetail(kind, g) {
   if (r.saved) toast(r.on ? HIDDEN_TOAST : UNHIDDEN_TOAST);
 }
 
+let installedSeq = 0; // пришло «Игра установлена»: итог сканирования не должен затереть это сообщение
+function onGamesInstalled(p) {
+  const titles = p && Array.isArray(p.titles) ? p.titles.filter((t) => typeof t === 'string') : [];
+  if (!titles.length) return;
+  installedSeq++;
+  toast(titles.map((t) => `Игра «${t}» установлена`).join('\n'), false, false, 6000);
+}
+if (window.api.onGameInstalled) window.api.onGameInstalled(onGamesInstalled);
+
 async function scan(silent = false) { // silent: фоновый скан при старте без тоста с итогом
+  const seq = installedSeq;
   $('#btnScan').disabled = true;
   $('#progress').classList.remove('hidden');
   $('#progressText').textContent = 'Сканирую…';
   try {
     applyLibrary(await window.api.scan());
     if (!silent) GLSound.play('done');
-    if (!silent) toast(`Найдено игр: ${visibleGames().length}, установлено: ${visibleGames().filter((g) => g.installed).length}`);
+    if (!silent && seq === installedSeq) toast(`Найдено игр: ${visibleGames().length}, установлено: ${visibleGames().filter((g) => g.installed).length}`);
   } catch (e) {
     toast(`Ошибка сканирования: ${e.message || e}`, true, silent);
   } finally {
@@ -720,6 +755,8 @@ async function scan(silent = false) { // silent: фоновый скан при 
 function applyLibrary(lib) {
   if (!lib) return;
   const snap = typeof bp !== 'undefined' && bp.active ? bpSnapshot() : null; // вкладка и фокус до пересканирования
+  const openKey = $('#detail').classList.contains('hidden') ? null : $('#detail').dataset.key;
+  const openGame = openKey && state.games.find((g) => keyOf(g) === openKey);
   state.games = lib.games || [];
   state.notes = lib.notes || [];
   state.scannedAt = lib.scannedAt;
@@ -728,7 +765,16 @@ function applyLibrary(lib) {
   renderAll();
   if (snap) bpAfterLibrary(snap);
   if (typeof pcAfterLibrary === 'function') pcAfterLibrary();
+  if (openGame && openGame.platform !== 'pc') refreshDetail(openGame); // игры «ПК» обновляет pcAfterLibrary
   warmSearchIndex();
+}
+// Открытая карточка после обновления библиотеки: новые кнопки и статус, фокус остаётся в ней.
+function refreshDetail(old) {
+  if ($('#detail').classList.contains('hidden')) return;
+  const g = sameGame(state.games, keyOf(old), awaitedKey(old));
+  if (!g) return; // игры больше нет в библиотеке: карточка остаётся как есть
+  if (detailOpener === keyOf(old)) detailOpener = keyOf(g);
+  openDetail(g, true);
 }
 // Индекс поиска строим в простое: первый символ запроса не платит за его построение.
 let warmT = 0;
