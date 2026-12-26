@@ -19,7 +19,7 @@ on:
         type: boolean
         default: false
 
-# По умолчанию — только чтение; запись выдаётся лишь job'у release.
+# По умолчанию — только чтение; запись выдаётся лишь job'ам release и test-release.
 permissions:
   contents: read
 
@@ -180,6 +180,49 @@ jobs:
           name: ${{ steps.variant.outputs.artifact }}
           path: dist/*.exe
           if-no-files-found: error
+
+  # Тестовая сборка в Releases после каждого push в main: предварительный релиз (Pre-release), не Latest, без подписи.
+  # Тег test-<номер запуска> не начинается с «v», поэтому стабильный выпуск vX.Y.Z им не задевается.
+  # Код репозитория в этом job не выполняется: только публикация файла, собранного и проверенного в job build.
+  test-release:
+    needs: [build]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.build.outputs.publish != 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+        with:
+          name: GameLauncher-windows
+          path: dist
+
+      - name: Publish test build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: test-${{ github.run_number }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          shopt -s nullglob
+          files=(dist/*)
+          [ "${#files[@]}" = "1" ] && [[ "${files[0]}" =~ ^dist/GameLauncher-Portable-[0-9]+\.[0-9]+\.[0-9]+\.exe$ ]] \
+            || { echo "::error::ожидался один GameLauncher-Portable-X.Y.Z.exe: ${files[*]}"; exit 1; }
+          exe="${files[0]%.exe}-$TAG.exe"
+          mv "${files[0]}" "$exe"
+          {
+            echo "**Тестовая сборка** из main, автоматические тесты пройдены. На реальных компьютерах с Windows могла не проверяться, возможны ошибки."
+            echo
+            echo "Скачайте .exe, положите в постоянную папку (не в «Загрузки») и запустите. Установка не нужна."
+            echo "Сборка не подписана. Если Windows блокирует запуск, см. раздел «Если Windows блокирует запуск»: $REPO_URL/blob/$GITHUB_SHA/README.md"
+            echo
+            echo "Что нового: $REPO_URL/blob/$GITHUB_SHA/CHANGELOG.md"
+          } > notes.md
+          # Повторный запуск того же номера: черновик от сбоя убираем, опубликованную сборку не трогаем.
+          state="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null || true)"
+          if [ "$state" = "false" ]; then echo "$TAG уже опубликован"; exit 0; fi
+          if [ "$state" = "true" ]; then gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes; fi
+          gh release create "$TAG" "$exe" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --prerelease --latest=false --title "Тестовая сборка $GITHUB_RUN_NUMBER" --notes-file notes.md
+          echo "$REPO_URL/releases/download/$TAG/$(basename "$exe")" | tee -a "$GITHUB_STEP_SUMMARY"
 
   # Проверка, настроена ли подпись. Токен сюда не передаётся: проверяются только
   # переменные (vars). Если токена нет, шаг action в job sign упадёт, и релиз не выйдет.
