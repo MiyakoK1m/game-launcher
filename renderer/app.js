@@ -16,8 +16,8 @@ const pinfo = (p) => PLATFORMS[p] || { name: p, short: p.toUpperCase() };
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 
-const FILTER_STATUSES = ['all', 'installed', 'notinstalled'];
-const STATUS_LABEL = { installed: 'Установленные', notinstalled: 'Не установленные' };
+const FILTER_STATUSES = ['all', 'installed', 'notinstalled', 'fav', 'hidden'];
+const STATUS_LABEL = { installed: 'Установленные', notinstalled: 'Не установленные', fav: 'Избранное', hidden: 'Скрытые' };
 function loadFilters() {
   const f = { status: 'all', platforms: [], genres: [], features: [] };
   try {
@@ -36,8 +36,11 @@ function loadFilters() {
 }
 const saveFilters = () => { try { localStorage.setItem('filters', JSON.stringify(state.filters)); } catch { /* ignore */ } };
 
+const loadMarks = () => { try { return GLMarks.parse(localStorage.getItem('marks')); } catch { return GLMarks.empty(); } };
+
 const state = {
   games: [],
+  marks: loadMarks(), // «Избранное» и «Скрытые» (lib/marks.js), общие для обоих режимов
   gver: 0, // растёт при обновлении жанров на месте (сбрасывает кеш статистики)
   notes: [],
   scannedAt: null,
@@ -122,12 +125,45 @@ const activeCount = () => {
   return f.platforms.length + f.genres.length + f.features.length + (f.status !== 'all' ? 1 : 0) + (hasQuery() ? 1 : 0);
 };
 
-// Статистика по всей библиотеке (для показа чипов и платформ); пересчитывается при смене игр/жанров.
+// ---------- Избранное и скрытые ----------
+// state.games - всё, что есть (поиск игры по ключу); списки, вкладки, поиск и счётчики берут видимые.
+// Массивы запоминаются: GLSearch.indexFor и libStats кешируют по ссылке на массив.
+let splitMemo = null;
+function splitGames() {
+  if (!splitMemo || splitMemo.games !== state.games || splitMemo.hid !== state.marks.hid) {
+    splitMemo = { games: state.games, hid: state.marks.hid, ...GLMarks.split(state.games, state.marks) };
+  }
+  return splitMemo;
+}
+const visibleGames = () => splitGames().visible;
+const hiddenGames = () => splitGames().hidden;
+const isFav = (g) => GLMarks.has(state.marks, 'fav', g);
+const isHidden = (g) => GLMarks.has(state.marks, 'hid', g);
+
+const favLabel = (g) => (isFav(g) ? '★ Убрать из избранного' : '☆ В избранное');
+const hideLabel = (g) => (isHidden(g) ? 'Вернуть в библиотеку' : 'Скрыть');
+const HIDDEN_TOAST = 'Игра скрыта. Вернуть: раздел „Скрытые“';
+const UNHIDDEN_TOAST = 'Игра возвращена в библиотеку';
+
+// kind: 'fav' | 'hid'. null - отметка не изменилась; saved: false - не записалась (действует до закрытия).
+function toggleMark(kind, g) {
+  const r = GLMarks.toggle(state.marks, kind, g);
+  if (r.full) toast(`Список заполнен: не больше ${GLMarks.LIMIT} игр`, true);
+  if (!r.changed) return null;
+  state.marks = r.marks;
+  let saved = true;
+  try { localStorage.setItem('marks', GLMarks.serialize(state.marks)); } catch { saved = false; }
+  if (!saved) toast('Не удалось сохранить отметку: она действует только до закрытия лаунчера', true);
+  return { on: r.on, saved };
+}
+
+// Статистика по показываемому набору игр (для чипов и платформ); пересчитывается при смене набора/жанров.
 let statsMemo = null;
 function libStats() {
-  if (statsMemo && statsMemo.games === state.games && statsMemo.gver === state.gver) return statsMemo;
-  const st = { games: state.games, gver: state.gver, platform: {}, genre: {}, feature: {}, hasGenreData: false, hasFeatures: false };
-  for (const g of state.games) {
+  const games = state.filters.status === 'hidden' ? hiddenGames() : visibleGames();
+  if (statsMemo && statsMemo.games === games && statsMemo.gver === state.gver) return statsMemo;
+  const st = { games, gver: state.gver, platform: {}, genre: {}, feature: {}, hasGenreData: false, hasFeatures: false };
+  for (const g of games) {
     st.platform[g.platform] = (st.platform[g.platform] || 0) + 1;
     const gg = Array.isArray(g.genres) ? g.genres : [];
     if (gg.length) st.hasGenreData = true; else st.genre.none = (st.genre.none || 0) + 1;
@@ -141,29 +177,49 @@ function libStats() {
 }
 
 // Результат + фасетные счётчики: сколько игр останется при добавлении значения (своя группа не учитывается).
+// «Скрытые» - отдельный набор: список и счётчики платформ/жанров берутся из него, остальные статусы - из видимых.
 function compute() {
   const f = state.filters;
   const q = state.query.trim();
-  let base = state.games;
+  const inHidden = f.status === 'hidden';
   let ranges = null;
-  if (q) {
-    const hits = GLSearch.search(state.games, q, { tiebreak });
-    base = hits.map((h) => h.game);
-    ranges = new Map(hits.map((h) => [h.game, h.ranges]));
-  }
+  const found = (games) => {
+    if (!q) return games;
+    const hits = GLSearch.search(games, q, { tiebreak });
+    if (!ranges) ranges = new Map();
+    for (const h of hits) ranges.set(h.game, h.ranges);
+    return hits.map((h) => h.game);
+  };
+  const visible = found(visibleGames());
+  const hidden = found(hiddenGames());
   const pl = f.platforms.length ? new Set(f.platforms) : null;
   const fg = f.genres.length ? new Set(f.genres) : null;
-  const facets = { status: { all: 0, installed: 0, notinstalled: 0 }, platform: {}, genre: {}, feature: {} };
+  const okPlatform = (g) => !pl || pl.has(g.platform);
+  const okGenre = (g) => {
+    const gg = Array.isArray(g.genres) ? g.genres : [];
+    return !fg || (gg.length ? gg.some((x) => fg.has(x)) : fg.has('none'));
+  };
+  const okFeature = (g) => !f.features.length || f.features.every((x) => (Array.isArray(g.features) ? g.features : []).includes(x));
+  const okStatus = (g) => {
+    if (f.status === 'fav') return isFav(g);
+    return f.status === 'all' || inHidden || (f.status === 'installed') === !!g.installed;
+  };
+  const okOther = (g) => okPlatform(g) && okGenre(g) && okFeature(g);
+  const facets = { status: { all: 0, installed: 0, notinstalled: 0, fav: 0, hidden: hidden.filter(okOther).length }, platform: {}, genre: {}, feature: {} };
+  for (const g of visible) {
+    if (!okOther(g)) continue;
+    facets.status.all++;
+    facets.status[g.installed ? 'installed' : 'notinstalled']++;
+    if (isFav(g)) facets.status.fav++;
+  }
   const list = [];
-  for (const g of base) {
-    const inst = !!g.installed;
+  for (const g of inHidden ? hidden : visible) {
     const gg = Array.isArray(g.genres) ? g.genres : [];
     const ff = Array.isArray(g.features) ? g.features : [];
-    const okS = f.status === 'all' || (f.status === 'installed') === inst;
-    const okP = !pl || pl.has(g.platform);
-    const okG = !fg || (gg.length ? gg.some((x) => fg.has(x)) : fg.has('none'));
-    const okF = !f.features.length || f.features.every((x) => ff.includes(x));
-    if (okP && okG && okF) { facets.status.all++; facets.status[inst ? 'installed' : 'notinstalled']++; }
+    const okS = okStatus(g);
+    const okP = okPlatform(g);
+    const okG = okGenre(g);
+    const okF = okFeature(g);
     if (okS && okG && okF) facets.platform[g.platform] = (facets.platform[g.platform] || 0) + 1;
     if (okS && okP && okF) {
       if (!gg.length) facets.genre.none = (facets.genre.none || 0) + 1;
@@ -184,20 +240,24 @@ function renderSidebar(c) {
   $('#cAll').textContent = fs.all;
   $('#cInstalled').textContent = fs.installed;
   $('#cNot').textContent = fs.notinstalled;
+  $('#cFav').textContent = fs.fav;
+  $('#cHid').textContent = fs.hidden;
+  $('#navHid').classList.toggle('hidden', !hiddenGames().length && state.filters.status !== 'hidden');
   document.querySelectorAll('#statusFilters .nav-item').forEach((b) => {
     const on = b.dataset.status === state.filters.status;
     b.classList.toggle('active', on);
     b.dataset.fk = `status:${b.dataset.status}`;
   });
   const lib = libStats();
-  const order = Object.keys(PLATFORMS).filter((p) => lib.platform[p]).concat(Object.keys(lib.platform).filter((p) => !PLATFORMS[p]));
   const sel = new Set(state.filters.platforms);
+  // выбранная платформа остаётся в списке, даже если её игр в наборе нет: иначе фильтр нечем снять
+  const order = Object.keys(PLATFORMS).filter((p) => lib.platform[p] || sel.has(p)).concat(Object.keys(lib.platform).filter((p) => !PLATFORMS[p]));
   $('#platformFilters').innerHTML = order.map((p) =>
     `<button class="nav-item check-item${sel.has(p) ? ' active' : ''}" role="checkbox" aria-checked="${sel.has(p)}" data-platform="${esc(p)}" data-fk="platform:${esc(p)}">
        <span class="box" aria-hidden="true"></span>
        <span class="dot" style="--c: var(--${esc(p)}, #999)"></span>${esc(pinfo(p).name)}
        <span class="count">${c.facets.platform[p] || 0}</span>
-     </button>`).join('') || '<div class="scan-info">Пока ничего не найдено</div>';
+     </button>`).join('') || (state.games.length ? '' : '<div class="scan-info">Пока ничего не найдено</div>');
   $('#scanInfo').textContent = state.scannedAt ? `Обновлено ${new Date(state.scannedAt).toLocaleString('ru-RU')}` : '';
 }
 
@@ -234,7 +294,7 @@ function renderFilterbar(c) {
   for (const g of genreState.canon) {
     if ((lib.genre[g.id] || 0) > 0 || selG.has(g.id)) gChips.push(chipHtml('genre', g.id, g.label, c.facets.genre[g.id] || 0, selG.has(g.id)));
   }
-  if (lib.hasGenreData && ((lib.genre.none || 0) > 0 || selG.has('none'))) gChips.push(chipHtml('genre', 'none', 'Без жанра', c.facets.genre.none || 0, selG.has('none'), ' none'));
+  if (selG.has('none') || (lib.hasGenreData && (lib.genre.none || 0) > 0)) gChips.push(chipHtml('genre', 'none', 'Без жанра', c.facets.genre.none || 0, selG.has('none'), ' none'));
   const selF = new Set(f.features);
   const fChips = [];
   for (const g of genreState.features) {
@@ -286,7 +346,7 @@ function renderResultbar(c) {
   const n = activeCount();
   const active = n > 0;
   $('#resultBar').classList.toggle('idle', !active);
-  const total = state.games.length;
+  const total = libStats().games.length;
   $('#resultCount').innerHTML = active ? `Найдено: <b>${c.list.length}</b> из ${total}` : '';
   if (active) announce(`Найдено: ${c.list.length} из ${total}`);
   const first = c.list[0];
@@ -341,6 +401,19 @@ function cardEls(games) {
   }
   return games.map((g) => cardCache.get(g));
 }
+// Значок ★ и aria-label на переиспользуемой карточке: отметка могла измениться после её создания.
+function syncFav(el, g) {
+  const fav = isFav(g);
+  if (!!el._fav === fav) return;
+  el._fav = fav;
+  if (fav) {
+    el.querySelector('.cover').insertAdjacentHTML('beforeend', '<span class="fbadge" title="В избранном" aria-hidden="true">★</span>');
+    el.setAttribute('aria-label', `${el.getAttribute('aria-label')}, в избранном`);
+  } else {
+    el.querySelector('.fbadge').remove();
+    el.setAttribute('aria-label', el.getAttribute('aria-label').replace(/, в избранном$/, ''));
+  }
+}
 function appendCards(grid, n) {
   const list = grid._list;
   const from = grid._n;
@@ -354,6 +427,7 @@ function appendCards(grid, n) {
     el.tabIndex = i === 0 ? 0 : -1;
     const html = nameHtml(g.title, grid._rg && grid._rg.get(g));
     if (el._nh !== html) { el.querySelector('.name').innerHTML = html; el._nh = html; }
+    syncFav(el, g);
     frag.appendChild(el);
   }
   grid.appendChild(frag);
@@ -425,7 +499,13 @@ function renderEmpty(c) {
   const hasF = f.status !== 'all' || f.platforms.length || f.genres.length || f.features.length;
   const layout = 'Проверьте раскладку или попробуйте часть названия.';
   let title; let hint; let actions = '';
-  if (c.q && !hasF) {
+  if (f.status === 'fav' && !visibleGames().some(isFav)) {
+    title = 'В избранном пока пусто'; hint = 'Откройте карточку игры и нажмите «☆ В избранное».';
+  } else if (f.status === 'hidden' && !hiddenGames().length) {
+    title = 'Скрытых игр нет'; hint = 'Скрыть игру можно в её карточке.';
+  } else if (f.status !== 'hidden' && !visibleGames().length) {
+    title = 'Все игры скрыты'; hint = 'Вернуть игру можно в разделе «Скрытые».';
+  } else if (c.q && !hasF) {
     title = `Ничего не найдено по запросу «${c.q}»`; hint = layout;
     actions = '<button type="button" class="btn" id="emptyClearQ">Очистить поиск</button>';
   } else if (!c.q) {
@@ -540,12 +620,14 @@ async function run(g, kind) {
 }
 
 let detailOpener = null; // ключ карточки, с которой открыли подробности (для возврата фокуса)
+let detailIndex = 0; // её место в сетке: если карточка ушла из списка, фокус достаётся соседней
 function openDetail(g, refresh = false) { // refresh: перерисовать уже открытую карточку, сохранив фокус
   const act = document.activeElement;
   const keepAct = refresh && act && $('#dActions').contains(act) ? act.dataset.act : null;
   if (!refresh) {
     const op = act && act.closest ? act.closest('.card') : null;
     detailOpener = op ? op.dataset.key : null;
+    detailIndex = op ? Number(op.dataset.i) : 0;
   }
   $('#detail').dataset.key = keyOf(g);
   const p = pinfo(g.platform);
@@ -588,6 +670,16 @@ function openDetail(g, refresh = false) { // refresh: перерисовать �
     box.appendChild(b);
   }
   if (!acts.length && !extra.length) box.innerHTML = `<span class="muted">Откройте ${esc(p.name)}, чтобы установить игру.</span>`;
+  const marks = [['fav', favLabel(g)]];
+  if (g.platform !== 'pc') marks.push(['mark-hide', hideLabel(g)]);
+  for (const [act, label] of marks) {
+    const b = document.createElement('button');
+    b.className = 'btn';
+    b.textContent = label;
+    b.dataset.act = act;
+    b.onclick = () => markFromDetail(act === 'fav' ? 'fav' : 'hid', g);
+    box.appendChild(b);
+  }
   if (refresh) {
     const b = keepAct && box.querySelector(`[data-act="${keepAct}"]`);
     if (b) b.focus();
@@ -596,13 +688,23 @@ function openDetail(g, refresh = false) { // refresh: перерисовать �
   showModal($('#detail'), box.querySelector('button') || $('#detail .close'));
 }
 
+// «Избранное» оставляет карточку открытой (фокус на той же кнопке), «Скрыть»/«Вернуть» закрывают её.
+function markFromDetail(kind, g) {
+  const r = toggleMark(kind, g);
+  if (!r) return;
+  render();
+  if (kind === 'fav') { openDetail(g, true); return; }
+  closeModal($('#detail'));
+  if (r.saved) toast(r.on ? HIDDEN_TOAST : UNHIDDEN_TOAST);
+}
+
 async function scan(silent = false) { // silent: фоновый скан при старте без тоста с итогом
   $('#btnScan').disabled = true;
   $('#progress').classList.remove('hidden');
   $('#progressText').textContent = 'Сканирую…';
   try {
     applyLibrary(await window.api.scan());
-    if (!silent) toast(`Найдено игр: ${state.games.length}, установлено: ${state.games.filter((g) => g.installed).length}`);
+    if (!silent) toast(`Найдено игр: ${visibleGames().length}, установлено: ${visibleGames().filter((g) => g.installed).length}`);
   } catch (e) {
     toast(`Ошибка сканирования: ${e.message || e}`, true);
   } finally {
@@ -627,8 +729,8 @@ function applyLibrary(lib) {
 // Индекс поиска строим в простое: первый символ запроса не платит за его построение.
 let warmT = 0;
 function warmSearchIndex() {
-  const games = state.games;
-  const run = () => { try { if (games === state.games && games.length) GLSearch.indexFor(games); } catch { /* индекс построится при первом запросе */ } };
+  const games = visibleGames();
+  const run = () => { try { if (games === visibleGames() && games.length) GLSearch.indexFor(games); } catch { /* индекс построится при первом запросе */ } };
   clearTimeout(warmT);
   if (typeof requestIdleCallback === 'function') requestIdleCallback(run, { timeout: 1500 });
   else warmT = setTimeout(run, 50);
@@ -1052,7 +1154,9 @@ function closeModal(m) {
   if (m.id === 'detail' && detailOpener) {
     const key = detailOpener; detailOpener = null;
     const i = $('#grid')._list.findIndex((g) => keyOf(g) === key);
-    if (i >= 0) { focusCard(i, false); back = document.activeElement; }
+    const n = $('#grid')._list.length;
+    if (i >= 0 || n) { focusCard(i >= 0 ? i : Math.min(detailIndex, n - 1), false); back = document.activeElement; }
+    else { $('#search').focus(); back = document.activeElement; }
   }
   if (!back || back === document.body) {
     const r = m._returnTo; // иначе - туда, где был фокус до открытия (поле поиска, кнопка «Настройки»)

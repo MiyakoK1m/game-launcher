@@ -201,6 +201,8 @@ mark.hl { background: var(--hl-bg); color: inherit; font-weight: 700; border-bot
 .card.not-installed .cover img { filter: grayscale(.85) brightness(.65); }
 .card .pbadge { position: absolute; top: 8px; left: 8px; font-size: 10px; font-weight: 700; padding: 3px 7px; border-radius: 6px; background: rgba(0, 0, 0, .72); color: var(--c); letter-spacing: .3px; }
 .card .ibadge { position: absolute; top: 8px; right: 8px; width: 10px; height: 10px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 2px rgba(0, 0, 0, .6); }
+.card .fbadge { position: absolute; top: 6px; right: 6px; font-size: 13px; line-height: 1; padding: 4px 5px; border-radius: 6px; background: rgba(0, 0, 0, .72); color: #ffd24d; }
+.card .ibadge ~ .fbadge { right: 24px; }
 .card .play-overlay { position: absolute; inset: auto 0 0 0; padding: 10px; display: none; }
 .card:hover .play-overlay { display: block; }
 .card .play-overlay button { width: 100%; }
@@ -218,6 +220,8 @@ mark.hl { background: var(--hl-bg); color: inherit; font-weight: 700; border-bot
 .grid.list .card:hover .cover { transform: none; outline: none; }
 .grid.list .cover .ph-plat { font-size: 8px; letter-spacing: 0; }
 .grid.list .pbadge, .grid.list .ibadge, .grid.list .play-overlay { display: none !important; }
+.grid.list .fbadge { top: 2px; right: 2px; font-size: 10px; padding: 1px 2px; }
+.grid.list .ibadge ~ .fbadge { right: 2px; }
 .grid.list .name { margin: 0; flex: 1; font-size: 14px; }
 .grid.list .sub { width: 260px; text-align: right; }
 

@@ -1,5 +1,6 @@
 // Big Picture mode: full-screen, gamepad-first UI (also works with the keyboard).
 // Uses globals from app.js: state, pinfo, esc, coverHtml, fmtSize, fmtTime, recent, keyOf, run, scan, toast; GLSearch from lib/search.js.
+// Избранное и скрытые - тоже из app.js: visibleGames, hiddenGames, isFav, toggleMark, favLabel, hideLabel.
 'use strict';
 
 const BTN = { A: 0, B: 1, X: 2, Y: 3, LB: 4, RB: 5, LT: 6, RT: 7, BACK: 8, START: 9, UP: 12, DOWN: 13, LEFT: 14, RIGHT: 15, HOME: 16 };
@@ -10,6 +11,8 @@ const bp = {
   active: false,
   screen: 'library', // library | detail | menu | search
   tab: 0,
+  tabId: null, // id показанной вкладки: набор вкладок меняется (избранное, скрытые), номер - нет
+  detailFrom: null, // откуда открыт экран игры: вкладка и соседи в списке и в выдаче поиска
   focus: 0,
   list: [],
   detailFocus: 0,
@@ -36,12 +39,14 @@ const bp = {
 function bpTabs() {
   const tabs = [
     { id: 'recent', label: 'Недавние' },
+    ...(visibleGames().some(isFav) ? [{ id: 'fav', label: 'Избранное' }] : []),
     { id: 'installed', label: 'Установленные' },
     { id: 'all', label: 'Вся библиотека' },
     { id: 'notinstalled', label: 'Не установленные' },
   ];
-  const platforms = [...new Set(state.games.map((g) => g.platform))];
+  const platforms = [...new Set(visibleGames().map((g) => g.platform))];
   for (const p of Object.keys(PLATFORMS).filter((x) => platforms.includes(x))) tabs.push({ id: `p:${p}`, label: pinfo(p).name, platform: p });
+  if (hiddenGames().length) tabs.push({ id: 'hidden', label: 'Скрытые' });
   return tabs;
 }
 
@@ -49,8 +54,10 @@ const lastPlayedOf = (g) => Math.max(recent[keyOf(g)] || 0, g.lastPlayed || 0);
 
 function bpList(tab) {
   const byTitle = (a, b) => a.title.localeCompare(b.title, 'ru');
-  const g = state.games;
+  const g = visibleGames();
   switch (tab.id) {
+    case 'fav': return g.filter(isFav).sort(byTitle);
+    case 'hidden': return [...hiddenGames()].sort(byTitle);
     case 'recent': {
       const played = g.filter((x) => lastPlayedOf(x)).sort((a, b) => lastPlayedOf(b) - lastPlayedOf(a));
       const rest = g.filter((x) => x.installed && !lastPlayedOf(x)).sort(byTitle);
@@ -69,6 +76,7 @@ function bpRender() {
   const root = $('#bp');
   const tabs = bpTabs();
   bp.tab = Math.min(bp.tab, tabs.length - 1);
+  bp.tabId = tabs[bp.tab].id;
   bp.list = bpList(tabs[bp.tab]);
   bp.focus = Math.max(0, Math.min(bp.focus, bp.list.length - 1));
 
@@ -79,7 +87,8 @@ function bpRender() {
       <div class="bp-cover">${coverHtml(g)}${g.installed ? '<span class="bp-inst">● Установлена</span>' : ''}</div>
       <div class="bp-name">${esc(g.title)}</div>
     </div>`).join('') ||
-    (state.loaded ? '<div class="bp-empty">Здесь пока пусто. Откройте меню (<b>Start</b> или <b>M</b>) → «Обновить библиотеку».</div>' : '<div class="bp-empty">Загрузка библиотеки…</div>');
+    (state.games.length && !visibleGames().length ? '<div class="bp-empty">Все игры скрыты. Вернуть их можно на вкладке «Скрытые».</div>' :
+    state.loaded ? '<div class="bp-empty">Здесь пока пусто. Откройте меню (<b>Start</b> или <b>M</b>) → «Обновить библиотеку».</div>' : '<div class="bp-empty">Загрузка библиотеки…</div>');
   bpUpdateFocus(false);
   bpShowScreen();
   bpCenterTab(); // после bpShowScreen: при выходе из поиска панель вкладок до этого скрыта
@@ -120,6 +129,7 @@ function bpAfterLibrary(snap) {
   const tabs = bpTabs();
   const ti = tabs.findIndex((t) => t.id === snap.tabId);
   bp.tab = ti >= 0 ? ti : 0;
+  if (ti < 0) bp.focus = 0;
   bp.list = bpList(tabs[bp.tab]);
   const gi = snap.key ? bp.list.findIndex((g) => keyOf(g) === snap.key) : -1;
   if (gi >= 0) bp.focus = gi;
@@ -162,6 +172,8 @@ function bpBuildDetail(g) {
   if (g.installPath) acts.push({ label: 'Открыть папку', kind: 'folder' });
   if (g.store) acts.push({ label: 'Страница в магазине', kind: 'store' });
   for (const x of pcActions(g)) if (!x.normalOnly) acts.push({ label: x.label, pc: x.act }); // переименование - только в обычном режиме
+  acts.push({ label: favLabel(g), mark: 'fav' });
+  if (g.platform !== 'pc') acts.push({ label: hideLabel(g), mark: 'hid' });
   acts.push({ label: 'Назад', back: true });
   bp.detailActions = acts;
   bp.detailFocus = 0;
@@ -181,7 +193,50 @@ function bpBuildDetail(g) {
   d.querySelector('.bp-d-actions').innerHTML = acts.map((a, i) => `<button class="bp-btn ${a.cls || ''}" data-a="${i}">${esc(a.label)}</button>`).join('');
 }
 
+// Текущее место: вкладка и порядок игр вокруг фокуса (после «Скрыть» фокус достаётся соседней).
+function bpWhere() {
+  const s = bp.search;
+  const t = bpTabs()[bp.tab];
+  return { tabId: t && t.id, keys: bp.list.map(keyOf), at: bp.focus, sKeys: s.list.map(keyOf), sAt: s.resFocus };
+}
+// Номер в новом списке: игра на прежнем месте, иначе ближайшая следующая из старого порядка, иначе предыдущая.
+function bpNear(keys, at, list) {
+  const now = new Map(list.map((g, i) => [keyOf(g), i]));
+  for (let k = at; k < keys.length; k++) if (now.has(keys[k])) return now.get(keys[k]);
+  for (let k = Math.min(at, keys.length) - 1; k >= 0; k--) if (now.has(keys[k])) return now.get(keys[k]);
+  return 0;
+}
+
+// «Избранное» на экране игры оставляет его открытым, «Скрыть»/«Вернуть» возвращают к списку или результатам поиска.
+function bpToggleMark(kind) {
+  const g = bp.game;
+  const from = bp.detailFrom || bpWhere();
+  const r = toggleMark(kind, g);
+  if (!r) return;
+  const tabs = bpTabs();
+  const ti = tabs.findIndex((t) => t.id === from.tabId);
+  bp.tab = ti >= 0 ? ti : 0;
+  bp.list = bpList(tabs[bp.tab]);
+  bp.focus = ti >= 0 ? bpNear(from.keys, from.at, bp.list) : 0;
+  bpRender();
+  const s = bp.search;
+  if (s.open) {
+    bpSUpdate(false);
+    if (s.list.length) s.resFocus = bpNear(from.sKeys, from.sAt, s.list);
+    bpSResFocus(false);
+  }
+  if (kind === 'fav') {
+    bpBuildDetail(g);
+    bp.detailFocus = bp.detailActions.findIndex((a) => a.mark === 'fav');
+    bpDetailFocus();
+    return;
+  }
+  bpBackToLibrary();
+  if (r.saved) toast(r.on ? HIDDEN_TOAST : UNHIDDEN_TOAST);
+}
+
 function bpOpenDetail(g) {
+  bp.detailFrom = bpWhere();
   bpBuildDetail(g);
   bp.screen = 'detail';
   bpShowScreen();
@@ -340,7 +395,7 @@ function bpOnGameState(ev) {
         // «Недавние»: игра первая, фокус на ней (AC-19). Поиск закрываем (его запрос и фильтры не сохраняются, как при обычном закрытии);
         // карточка игры и меню остаются как были (AC-16).
         if (bp.search.open) { bpSearchClose(); }
-        bp.tab = 0; bp.focus = 0; bpRender();
+        bp.tab = 0; bp.focus = 0; bp.detailFrom = null; bpRender();
       }
     }
   }
@@ -538,6 +593,7 @@ function bpInput(cmd) {
     } else if (cmd === 'a') {
       const a = bp.detailActions[bp.detailFocus];
       if (a.back) return bpBackToLibrary();
+      if (a.mark) return bpToggleMark(a.mark);
       if (a.pc) return a.pc === 'exe' ? bpPcOpenCands(bp.game) : bpPcOpenConfirm(bp.game);
       return run(bp.game, a.kind);
     }
@@ -781,7 +837,7 @@ const BP_KEY_NAMES = { '-': 'Дефис', "'": 'Апостроф', ':': 'Дво�
 const bpTiebreak = (a, b) => ((b.installed ? 1 : 0) - (a.installed ? 1 : 0)) || (lastPlayedOf(b) - lastPlayedOf(a));
 const bpSByTitle = (a, b) => ((b.installed ? 1 : 0) - (a.installed ? 1 : 0)) || a.title.localeCompare(b.title, 'ru');
 const bpSFilterN = () => (bp.search.f.installed ? 1 : 0) + bp.search.f.platforms.length + bp.search.f.genres.length;
-const bpSHasGenres = () => state.games.some((g) => Array.isArray(g.genres) && g.genres.length);
+const bpSHasGenres = () => visibleGames().some((g) => Array.isArray(g.genres) && g.genres.length);
 
 function bpSReset() {
   const s = bp.search;
@@ -833,16 +889,16 @@ window.bpRefreshSearch = bpRefreshSearch;
 function bpSFilter(excl) {
   const s = bp.search;
   const f = { status: s.f.installed ? 'installed' : 'all', platforms: excl === 'platform' ? [] : s.f.platforms, genres: excl === 'genre' ? [] : s.f.genres };
-  return (s.queryGames || state.games).filter((g) => GLSearch.matchFilters(g, f));
+  return (s.queryGames || visibleGames()).filter((g) => GLSearch.matchFilters(g, f));
 }
 
 function bpSCompute() {
   const s = bp.search;
   const q = s.q.trim();
-  s.queryGames = q ? GLSearch.search(state.games, q, { tiebreak: bpTiebreak }).map((r) => r.game) : null;
+  s.queryGames = q ? GLSearch.search(visibleGames(), q, { tiebreak: bpTiebreak }).map((r) => r.game) : null;
   if (!q && !bpSFilterN()) {
     s.mode = 'recent';
-    s.list = state.games.filter((g) => lastPlayedOf(g)).sort((a, b) => lastPlayedOf(b) - lastPlayedOf(a)).slice(0, 12);
+    s.list = visibleGames().filter((g) => lastPlayedOf(g)).sort((a, b) => lastPlayedOf(b) - lastPlayedOf(a)).slice(0, 12);
   } else {
     s.mode = 'results';
     s.list = bpSFilter(null);
@@ -1003,7 +1059,7 @@ function bpSRenderInput() {
 
 function bpSCountText() {
   const s = bp.search;
-  return s.mode === 'results' ? `Найдено ${s.list.length} из ${state.games.length}` : '';
+  return s.mode === 'results' ? `Найдено ${s.list.length} из ${visibleGames().length}` : '';
 }
 function bpSRenderCount() {
   const el = $('#bpSCount');
@@ -1062,7 +1118,7 @@ function bpSRenderResults(keepScroll) {
   if (!s.list.length) {
     if (s.mode === 'recent') {
       grid.innerHTML = state.games.length
-        ? `<div class="bp-s-empty"><div class="bp-s-empty-t">Начните вводить название</div><div class="bp-s-empty-h">Всего игр: ${state.games.length}</div></div>`
+        ? `<div class="bp-s-empty"><div class="bp-s-empty-t">Начните вводить название</div><div class="bp-s-empty-h">Всего игр: ${visibleGames().length}</div></div>`
         : '<div class="bp-s-empty"><div class="bp-s-empty-t">Библиотека пока пуста</div><div class="bp-s-empty-h">Нажмите Start → «Обновить библиотеку».</div></div>';
     } else {
       const ft = bpSActiveFiltersText();
@@ -1296,7 +1352,7 @@ function bpSFmenuItems() {
   if (m.kind === 'platform') {
     const cnt = {};
     for (const g of rows) cnt[g.platform] = (cnt[g.platform] || 0) + 1;
-    items = Object.keys(PLATFORMS).filter((p) => state.games.some((g) => g.platform === p) || s.f.platforms.includes(p))
+    items = Object.keys(PLATFORMS).filter((p) => visibleGames().some((g) => g.platform === p) || s.f.platforms.includes(p))
       .map((p) => ({ id: p, label: pinfo(p).name, count: cnt[p] || 0, on: s.f.platforms.includes(p) }));
   } else {
     const cnt = {};
@@ -1306,7 +1362,7 @@ function bpSFmenuItems() {
       for (const id of gg) cnt[id] = (cnt[id] || 0) + 1;
     }
     const total = {};
-    for (const g of state.games) for (const id of Array.isArray(g.genres) ? g.genres : []) total[id] = 1;
+    for (const g of visibleGames()) for (const id of Array.isArray(g.genres) ? g.genres : []) total[id] = 1;
     items = bpGenreList().filter(([id]) => total[id] || s.f.genres.includes(id)).map(([id, label]) => ({ id, label, count: cnt[id] || 0, on: s.f.genres.includes(id) }));
     items.push({ id: 'none', label: 'Без жанра', count: cnt.none || 0, on: s.f.genres.includes('none') });
   }
@@ -1470,6 +1526,16 @@ function bpEnter() {
   bp.screen = 'library';
   bpSReset();
   bpPcClose();
+  // пока были в обычном режиме, отметки могли изменить набор вкладок и список: ищем прежние вкладку и игру
+  if (bp.tabId) {
+    const tabs = bpTabs();
+    const ti = tabs.findIndex((t) => t.id === bp.tabId);
+    const old = bp.list.map(keyOf);
+    bp.tab = ti >= 0 ? ti : 0;
+    // первая в «Недавних» остаётся первой: там игра, запущенная последней
+    const top = bp.tabId === 'recent' && bp.focus === 0;
+    bp.focus = ti >= 0 && !top ? bpNear(old, bp.focus, bpList(tabs[bp.tab])) : 0;
+  }
   document.body.classList.add('bp-on');
   $('#bp').classList.remove('hidden');
   window.api.setFullScreen && window.api.setFullScreen(true);

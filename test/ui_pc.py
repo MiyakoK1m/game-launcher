@@ -175,7 +175,7 @@ async def t_settings(b, errs):  # FS-1, FS-2, FS-4, FS-5, FS-8, FS-28, FS-50, FS
 async def t_card(b, errs):  # FS-18, FS-24, FS-27, FS-29, FS-53
     pg = await page(b, errs)
     await pg.click(card(HK))
-    check(await texts(pg, '#dActions button') == ['▶ Играть', 'Открыть папку', 'Выбрать файл запуска', 'Переименовать', 'Это не игра'], f"{await texts(pg, '#dActions button')}")
+    check(await texts(pg, '#dActions button') == ['▶ Играть', 'Открыть папку', 'Выбрать файл запуска', 'Переименовать', 'Это не игра', '☆ В избранное'], f"{await texts(pg, '#dActions button')}")
     check('ID' not in await texts(pg, '#dMeta dt'), 'внутренний id не показываем')
     await pg.click('#dActions [data-act=exe]'); await pg.wait_for_timeout(80)
     c = await texts(pg, '.pc-cands button')
@@ -203,14 +203,14 @@ async def t_card(b, errs):  # FS-18, FS-24, FS-27, FS-29, FS-53
     await pg.click('#dActions [data-act=hide]'); await pg.click('#pcDialog [data-yes]'); await pg.wait_for_timeout(100)
     check(await calls(pg, 'hidePcGame') == [{'key': HK}] and await pg.is_hidden('#detail') and await pg.query_selector(card(HK)) is None, 'скрытие')
     await pg.click(card(OLD))
-    check(await texts(pg, '#dActions button') == ['▶ Играть', 'Открыть папку', 'Переименовать', 'Убрать из библиотеки'], 'ручная игра')
+    check(await texts(pg, '#dActions button') == ['▶ Играть', 'Открыть папку', 'Переименовать', 'Убрать из библиотеки', '☆ В избранное'], 'ручная игра')
     await pg.evaluate("window.__lib=window.__lib.filter(g=>g.platform!=='pc'); window.__cb.lib({games:window.__lib,notes:[],scannedAt:1})")
     check(await pg.is_hidden('#detail'), 'игра пропала из библиотеки: карточка закрыта')
 
 async def t_bp_exe(b, errs):  # FS-18 (BP): только геймпад
     pg = await page(b, errs, bp=True)
     await pg.evaluate(f"bpOpenDetail(state.games.find(g=>keyOf(g)==='{HK}'))")
-    check(await texts(pg, '.bp-d-actions button') == ['▶ Играть', 'Открыть папку', 'Выбрать файл запуска', 'Это не игра', 'Назад'], f"{await texts(pg, '.bp-d-actions button')}")
+    check(await texts(pg, '.bp-d-actions button') == ['▶ Играть', 'Открыть папку', 'Выбрать файл запуска', 'Это не игра', '☆ В избранное', 'Назад'], f"{await texts(pg, '.bp-d-actions button')}")
     await pad(pg, DOWN); await pad(pg, DOWN); await pad(pg, A); await pg.wait_for_timeout(100)
     check(await pg.is_visible('#bpPc') and await bpfocus(pg) == 'hk.exe', 'список, фокус на текущем')
     await pad(pg, DOWN); await pad(pg, A); await pg.wait_for_timeout(100)
@@ -240,7 +240,7 @@ async def t_bp_hide(b, errs):  # FS-27, FS-53 (BP)
     r = await pg.evaluate("[bp.screen, bpTabs()[bp.tab].id, bp.list.map(g=>g.title)]")
     check(r == ['library', 'p:pc', ['Old Game']], f'после скрытия: {r}')
     await pad(pg, A)
-    check(await texts(pg, '.bp-d-actions button') == ['▶ Играть', 'Открыть папку', 'Убрать из библиотеки', 'Назад'], 'ручная в BP')
+    check(await texts(pg, '.bp-d-actions button') == ['▶ Играть', 'Открыть папку', 'Убрать из библиотеки', '☆ В избранное', 'Назад'], 'ручная в BP')
 
 async def t_bp_folders(b, errs):  # FS-6, FS-7, FS-8, FS-55
     for target, label in (('btnPcAddFolder', 'Добавить папку (нужна мышь)'), ('btnPcAddExe', 'Добавить игру (нужна мышь)')):
@@ -295,7 +295,7 @@ async def t_no_api(b, errs):  # preload без новых методов
     await pg.click('#btnSettings')
     check(await pg.is_hidden('#pcBlock'), 'блок скрыт')
     await pg.keyboard.press('Escape'); await pg.click(card(HK))
-    check(await texts(pg, '#dActions button') == ['▶ Играть', 'Открыть папку'], 'без лишних кнопок')
+    check(await texts(pg, '#dActions button') == ['▶ Играть', 'Открыть папку', '☆ В избранное'], 'без лишних кнопок')
     await pg.evaluate('bpEnter(); bpOpenMenu()')
     check('Игры без лаунчера' not in await texts(pg, '.bp-menu-list button'), 'нет пункта меню')
 
