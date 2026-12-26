@@ -72,6 +72,11 @@ function bpList(tab) {
 
 /* ---------- rendering ---------- */
 
+// Метка на обложке: «Не установлена» видна всегда (без обложки статус иначе не узнать), «Установлена» - только в фокусе.
+const bpInstBadge = (g) => (g.installed ? '<span class="bp-inst">● Установлена</span>' : '<span class="bp-inst bp-inst-no">Не установлена</span>');
+// X сразу запускает игру; иначе X лишь открывает карточку, и подсказка «Играть» не показывается.
+const bpCanPlay = (g) => !!(g && g.installed && g.launch);
+
 function bpRender() {
   const root = $('#bp');
   const tabs = bpTabs();
@@ -84,7 +89,7 @@ function bpRender() {
   const grid = $('#bpGrid');
   grid.innerHTML = bp.list.map((g, i) => `
     <div class="bp-card${g.installed ? '' : ' not-installed'}" data-i="${i}" style="--c: var(--${esc(g.platform)}, #999)">
-      <div class="bp-cover">${coverHtml(g)}${g.installed ? '<span class="bp-inst">● Установлена</span>' : ''}</div>
+      <div class="bp-cover">${coverHtml(g)}${bpInstBadge(g)}</div>
       <div class="bp-name">${esc(g.title)}</div>
     </div>`).join('') ||
     (state.games.length && !visibleGames().length ? '<div class="bp-empty">Все игры скрыты. Вернуть их можно на вкладке «Скрытые».</div>' :
@@ -159,6 +164,7 @@ function bpUpdateFocus(smooth = true) {
        <div class="bp-info-sub"><span style="color: var(--${esc(g.platform)})">${esc(pinfo(g.platform).name)}</span>
        · ${g.installed ? 'установлена' : 'не установлена'}${g.playtime ? ` · ${esc(fmtTime(g.playtime))}` : ''}${g.size ? ` · ${esc(fmtSize(g.size))}` : ''}</div>`
     : '';
+  bpHints(); // «Играть» зависит от игры в фокусе
 }
 
 // Заполняет экран игры (без показа). kind — действие для window.api.run.
@@ -300,13 +306,15 @@ function bpHints() {
     menu: [['A', 'Выбрать'], ['B', 'Закрыть']],
   }[bp.screen];
   let list = !pad && bp.screen !== 'search' ? BP_KEY_HINTS[bp.screen] : h;
+  if (bp.screen === 'library' && !bpCanPlay(bp.list[bp.focus])) list = list.filter(([, t]) => t !== 'Играть');
   if (bp.pc) list = pad ? [['A', 'Выбрать'], ['B', 'Назад']] : [['Enter', 'Выбрать'], ['Esc', 'Назад']];
   const notice = bpNoticeText();
   let html = notice ? `<span class="bp-notice" role="status">${esc(notice)}</span>` : '';
   html += list.map(([k, t]) => `<span class="bp-hint"><kbd class="k-${k.replace(/\W/g, '')}">${esc(k)}</kbd>${t ? ` ${esc(t)}` : ''}</span>`).join('');
   // Без геймпада на экране поиска показываем подсказку для клавиатуры вторым рядом.
   if (bp.screen === 'search' && !pad) html += '<span class="bp-hint-kb">Клавиатура: печатайте, Enter — к результатам, Esc — закрыть</span>';
-  $('#bpHints').innerHTML = html;
+  // Вызывается на каждый шаг фокуса: DOM меняем, только если подсказки стали другими.
+  if (html !== bp.hintsHtml) { bp.hintsHtml = html; $('#bpHints').innerHTML = html; }
   $('#bpPad').textContent = pad ? '🎮' : '';
 }
 
@@ -327,9 +335,9 @@ function bpLaunchRender() {
   $('#bpLaunchMsg').textContent = l.msg || '';
   $('#bpLaunchMsg').classList.toggle('hidden', !l.msg);
   const pad = getPads().length > 0;
-  const hint = err ? `${pad ? 'A или B' : 'Enter или Esc'} — закрыть` : l.hint ? `Игра не появилась? ${pad ? 'A' : 'Enter'} — свернуть лаунчер` : '';
-  $('#bpLaunchHint').textContent = hint;
-  $('#bpLaunchHint').classList.toggle('hidden', !hint);
+  const hide = `${pad ? 'B' : 'Esc'} — скрыть это окно`; // запуск не отменяется, поэтому не «Отмена»
+  $('#bpLaunchHint').textContent = err ? `${pad ? 'A или B' : 'Enter или Esc'} — закрыть`
+    : l.hint ? `Игра не появилась? ${pad ? 'A' : 'Enter'} — свернуть лаунчер, ${hide}` : hide;
 }
 
 function bpLaunchHide() {
@@ -623,7 +631,7 @@ function bpInput(cmd) {
     case 'a': return bp.list[bp.focus] && bpOpenDetail(bp.list[bp.focus]);
     case 'x': {
       const g = bp.list[bp.focus];
-      if (g && g.installed && g.launch) return run(g, 'launch');
+      if (bpCanPlay(g)) return run(g, 'launch');
       if (g) return bpOpenDetail(g);
       return null;
     }
@@ -739,10 +747,10 @@ window.addEventListener('gamepadconnected', (e) => {
     pollStart();
     if (!bp.active) toast('Геймпад подключён — нажмите Start, чтобы открыть режим Big Picture');
   }
-  if (bp.active) bpHints();
+  if (bp.active) { bpHints(); bpLaunchRender(); }
 });
 window.addEventListener('gamepaddisconnected', () => {
-  if (bp.active) bpHints();
+  if (bp.active) { bpHints(); bpLaunchRender(); }
 });
 
 const KEY_BY_CODE = { KeyQ: 'lb', KeyE: 'rb', KeyM: 'start' }; // физические клавиши: работает в любой раскладке, с Caps Lock и Shift
@@ -1153,7 +1161,7 @@ function bpSAppendCards(to) {
   for (let i = s.nRender || 0; i < to; i++) {
     const g = s.list[i];
     html += `<div class="bp-card${g.installed ? '' : ' not-installed'}" data-i="${i}" style="--c: var(--${esc(g.platform)}, #999)">
-        <div class="bp-cover">${coverHtml(g)}${g.installed ? '<span class="bp-inst">● Установлена</span>' : ''}</div>
+        <div class="bp-cover">${coverHtml(g)}${bpInstBadge(g)}</div>
         <div class="bp-name">${esc(g.title)}</div></div>`;
   }
   $('#bpSGrid').insertAdjacentHTML('beforeend', html);
@@ -1172,6 +1180,7 @@ function bpSResFocus(smooth) {
   cards.forEach((c, i) => c.classList.toggle('focused', s.zone === 'results' && i === s.resFocus));
   if (s.zone === 'results' && cards[s.resFocus]) cards[s.resFocus].scrollIntoView({ block: 'center', inline: 'nearest', behavior: smooth ? 'smooth' : 'auto' });
   bpSRenderInfo();
+  bpHints(); // «Играть» зависит от игры в фокусе
 }
 
 // Информация: игра под фокусом, а при фокусе на клавиатуре/чипах — лучшее совпадение.
@@ -1193,7 +1202,7 @@ function bpSearchHints() {
   const s = bp.search;
   if (s.fmenu) return [['A', 'Отметить'], ['X', 'Сбросить'], ['B', 'Готово']];
   if (s.zone === 'chips') return [['A', 'Выбрать'], ['X', 'Сбросить'], ['RT', 'Результаты'], ['B', 'Клавиатура'], ['Start', 'Меню']];
-  if (s.zone === 'results') return [['A', 'Подробнее'], ['X', 'Играть'], ['LT', ''], ['RT', 'Листать'], ['Y', 'Клавиатура'], ['B', 'Закрыть'], ['Start', 'Меню']];
+  if (s.zone === 'results') return [['A', 'Подробнее'], ...(bpCanPlay(s.list[s.resFocus]) ? [['X', 'Играть']] : []), ['LT', ''], ['RT', 'Листать'], ['Y', 'Клавиатура'], ['B', 'Закрыть'], ['Start', 'Меню']];
   return [['A', 'Ввод'], ['X', 'Стереть'], ['Y', 'Пробел'], ['LB', ''], ['RB', 'Язык'], ...(s.q ? [['RT', 'Результаты']] : []), ['B', s.q ? 'Очистить' : 'Закрыть'], ['Start', 'Меню']];
 }
 
@@ -1324,7 +1333,7 @@ function bpSResultsInput(cmd) {
     case 'a': return s.list[s.resFocus] && bpOpenDetail(s.list[s.resFocus]);
     case 'x': {
       const g = s.list[s.resFocus];
-      if (g && g.installed && g.launch) return run(g, 'launch'); // поиск остаётся открытым
+      if (bpCanPlay(g)) return run(g, 'launch'); // поиск остаётся открытым
       return g ? bpOpenDetail(g) : null;
     }
     case 'y': return bpSToKeys();
