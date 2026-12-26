@@ -162,11 +162,13 @@ body.bp-on > aside, body.bp-on > main { display: none; }
 @media (prefers-reduced-motion: reduce) { .bp-launch-spin { animation: none; border-top-color: #2a3140; border-left-color: #7ef0ad; } }
 
 /* Menu */
-.bp-menu { position: absolute !important; inset: 0; z-index: 20 !important; background: rgba(3, 4, 7, .78); display: flex; align-items: center; justify-content: center; }
-.bp-menu-card { width: 520px; background: #141821; border: 1px solid #2a3140; border-radius: 18px; padding: 28px; }
-.bp-menu-card h2 { margin: 0 0 18px; font-size: 26px; }
-.bp-menu-list { display: flex; flex-direction: column; gap: 10px; }
-.bp-menu-list .bp-btn { width: 100%; }
+.bp-menu { position: absolute !important; inset: 0; z-index: 20 !important; background: rgba(3, 4, 7, .78); display: flex; align-items: center; justify-content: center; padding: 16px 0 76px; box-sizing: border-box; }
+.bp-menu-card { width: 520px; max-height: 100%; box-sizing: border-box; display: flex; flex-direction: column; background: #141821; border: 1px solid #2a3140; border-radius: 18px; padding: 28px; }
+.bp-menu-card h2 { margin: 0 0 12px; font-size: 26px; }
+/* поля внутри списка: увеличенный выбранный пункт не обрезается прокруткой */
+.bp-menu-list { display: flex; flex-direction: column; gap: 10px; min-height: 0; overflow-y: auto; margin: 0 -14px; padding: 6px 14px; scroll-padding: 6px 0; scrollbar-width: none; }
+.bp-menu-list .bp-btn { flex: none; width: 100%; }
+.bp-menu-list .m-icon { width: 1.1em; height: 1.1em; margin-right: 10px; vertical-align: -.18em; }
 
 /* Игры «ПК»: выбор файла запуска, подтверждение, папки. Ниже подсказок (z-index 15), выше карточки игры */
 .bp-pc { position: absolute !important; inset: 0; z-index: 12 !important; background: rgba(3, 4, 7, .86); display: flex; align-items: center; justify-content: center; padding: 20px 0 76px; box-sizing: border-box; }
@@ -185,6 +187,12 @@ body.bp-on > aside, body.bp-on > main { display: none; }
   .bp-d-meta { margin-bottom: 18px; }
   .bp-d-actions { gap: 8px; }
   .bp-d-actions .bp-btn { padding: 11px 22px; font-size: 19px; }
+}
+@media (max-height: 860px) {
+  .bp-menu-card { padding: 16px 28px; }
+  .bp-menu-card h2 { margin-bottom: 4px; font-size: 22px; }
+  .bp-menu-list { gap: 6px; }
+  .bp-menu-list .bp-btn { padding-top: 9px; padding-bottom: 9px; font-size: 18px; }
 }
 @media (max-height: 720px) {
   .bp-d-title { font-size: 24px; -webkit-line-clamp: 2; line-clamp: 2; }

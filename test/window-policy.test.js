@@ -43,7 +43,7 @@ test('Внешнее действие (игра): topmost снимается д�
   assert.strictEqual(p.activeKey, 'steam:1');
 });
 test('Внешнее не игровое действие: за 3 с фокус не ушёл - minimize', () => {
-  for (const kind of ['store', 'folder', 'releases', 'help', 'install']) {
+  for (const kind of ['store', 'folder', 'releases', 'help', 'install', 'messenger']) {
     const { p, h } = home();
     assert.deepStrictEqual(names(h('externalAction', { kind })), ['topmost:false', 'timer:minimize-check'], kind);
     assert.strictEqual(h('externalAction', { kind }).find((c) => c.cmd === 'timer' && c.id === 'minimize-check').ms, MINIMIZE_CHECK_MS);

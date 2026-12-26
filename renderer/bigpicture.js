@@ -254,6 +254,7 @@ const MENU_BASE = [
   { label: 'Обновить библиотеку', fn: () => { bpCloseMenu(); toast('Сканирую…'); scan(); } },
   { label: 'Обычный режим', fn: () => bpExit() },
   { label: 'Игры без лаунчера', need: 'getPcFolders', fn: () => { bpCloseMenu(); bpPcOpenFolders(); } },
+  ...MESSENGERS.map((m) => ({ label: m.name, need: 'openMessenger', icon: messengerIcon(m), fn: () => { bpCloseMenu(); openMessenger(m.id); } })),
   { label: 'Запуск с Windows', need: 'setAutostart', state: bpAutostartText, fn: () => {
     if (!autostartState.loaded) return toast('Состояние ещё загружается…');
     if (!autostartState.supported) return toast('Автозапуск доступен только в Windows', true);
@@ -271,10 +272,11 @@ function bpMenuRender() {
   if (bp.menuFocus >= items.length) bp.menuFocus = items.length - 1;
   $('#bp .bp-menu-list').innerHTML = items.map((m, i) => {
     const on = m.state ? `: ${m.state()}` : '';
-    return `<button class="bp-btn${i === bp.menuFocus ? ' focused' : ''}" data-m="${i}">${esc(m.label)}${on}</button>`;
+    return `<button class="bp-btn${i === bp.menuFocus ? ' focused' : ''}" data-m="${i}">${m.icon || ''}${esc(m.label)}${on}</button>`;
   }).join('');
+  $('#bp .bp-menu-list .focused')?.scrollIntoView({ block: 'nearest' });
 }
-function bpOpenMenu() { bp.prevScreen = bp.screen; bp.search.fmenu = null; bp.screen = 'menu'; bp.menuFocus = 0; bpMenuRender(); bpShowScreen(); }
+function bpOpenMenu() { bp.prevScreen = bp.screen; bp.search.fmenu = null; bp.screen = 'menu'; bp.menuFocus = 0; bpShowScreen(); bpMenuRender(); }
 function bpCloseMenu() { bp.screen = bp.prevScreen === 'detail' ? 'detail' : bp.prevScreen === 'search' && bp.search.open ? 'search' : 'library'; bpShowScreen(); }
 
 // Подсказки внизу: кнопки геймпада, если он есть; иначе клавиши. Слева - уведомление про геймпад (bpNoticeText).
