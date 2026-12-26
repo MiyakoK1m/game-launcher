@@ -56,5 +56,5 @@ docs/
 - Модули: `main.js` (окно, IPC, настройки, запуск игр), `preload.js` (мост `window.api`), `src/library.js` (объединение), `src/scanners/*` (по платформам), `src/util/*` (VDF, реестр через PowerShell), `src/genres/*` (жанры: канон, загрузка из Steam Store, кеш, очередь), `renderer/bigpicture.*` (режим для геймпада), `renderer/lib/search.js` (поиск и фильтры, `GLSearch`).
 - Android, сервер, общий код: нет. Агенты `android-developer`, `backend-developer`, `shared-core-developer` для этого проекта не используются.
 - Тесты: `npm test` (Node, без Electron, `test/run.js`); UI проверяется в Playwright с заглушкой `window.api`.
-- Сборка: GitHub Actions `.github/workflows/build.yml` на `windows-latest` → артефакт `GameLauncher-windows` (установщик NSIS + portable .exe). Тег `v*` создаёт релиз.
+- Сборка: GitHub Actions `.github/workflows/build.yml` на `windows-latest` → артефакт `GameLauncher-windows` (установщик NSIS + portable .exe). Тег `v*` создаёт релиз. Каждый push в `main` публикует тестовую сборку в Releases (Pre-release `test-<номер>`).
 - Ограничения: секреты (Steam API key, Epic refresh token) хранятся только через `safeStorage`; приложение не подписано; данные пользователя в `%APPDATA%\Game Launcher`.

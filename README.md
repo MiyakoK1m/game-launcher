@@ -32,7 +32,7 @@
 
 Поставляется один файл: `GameLauncher-Portable-1.0.0.exe` (в именах следующих версий меняется номер). Установка не нужна.
 
-1. Скачайте файл со [страницы релизов](https://github.com/MiyakoK1m/game-launcher/releases).
+1. Скачайте файл со [страницы релизов](https://github.com/MiyakoK1m/game-launcher/releases). Релиз с пометкой Latest стабильный; «Тестовая сборка N» (Pre-release) содержит самые новые изменения и может работать с ошибками.
 2. Положите его в постоянную папку (см. [Куда положить файл](#куда-положить-файл)).
 3. Запустите. Если Windows показывает предупреждение, см. [Если Windows блокирует запуск](#если-windows-блокирует-запуск).
 
@@ -409,13 +409,9 @@ npm run dist   # собрать portable .exe локально (на Windows)
 
 ## Как получить .exe
 
-Сборку делает GitHub Actions при каждом пуше в `main`:
+Сборку делает GitHub Actions при каждом пуше в `main`. Готовый файл появляется на [странице релизов](https://github.com/MiyakoK1m/game-launcher/releases) как «Тестовая сборка N» (Pre-release).
 
-1. Откройте вкладку **Actions** в репозитории, выберите последний запуск «Build Windows app».
-2. Внизу в **Artifacts** скачайте `GameLauncher-windows`.
-3. Внутри один файл `GameLauncher-Portable-1.0.0.exe` (номер в имени совпадает с версией в `package.json`).
-
-Релизы со страницей загрузки выпускает владелец кнопкой Run workflow с отметкой «release» в Actions (или по тегу `v*`), см. [docs/release.md](docs/release.md). Теги с дефисом вроде `v1.0.0-beta.1` CI отвергает: пререлизы не поддерживаются.
+Стабильные релизы выпускает владелец кнопкой Run workflow с отметкой «release» в Actions (или по тегу `v*`), см. [docs/release.md](docs/release.md). Теги с дефисом вроде `v1.0.0-beta.1` CI отвергает.
 
 ## Известные ограничения
 
