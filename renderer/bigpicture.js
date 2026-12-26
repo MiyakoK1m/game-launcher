@@ -134,7 +134,7 @@ function bpSnapshot() {
     action: onDetail ? bpActionId(bp.detailActions[bp.detailFocus]) : null,
   };
 }
-const bpActionId = (a) => (a ? a.kind || a.mark || a.pc || (a.back ? 'back' : null) : null);
+const bpActionId = (a) => (a ? a.kind || a.mark || a.pc || (a.uninstall ? 'uninstall' : a.back ? 'back' : null) : null);
 function bpAfterLibrary(snap) {
   const tabs = bpTabs();
   const ti = tabs.findIndex((t) => t.id === snap.tabId);
@@ -150,13 +150,17 @@ function bpAfterLibrary(snap) {
       const f = bp.detailFocus;
       bpBuildDetail(g);
       const same = bp.detailActions.findIndex((a) => bpActionId(a) === snap.action); // то же действие, а не тот же номер
-      bp.detailFocus = same >= 0 ? same : Math.min(f, bp.detailActions.length - 1);
+      bp.detailFocus = same >= 0 ? same : snap.action === 'uninstall' ? 0 : Math.min(f, bp.detailActions.length - 1); // игру удалили: на первую кнопку
     }
     else if (underMenu) bp.prevScreen = bp.search.open ? 'search' : 'library';
     else bp.screen = bp.search.open ? 'search' : 'library';
   }
   // выбор файла / подтверждение для игры, которой больше нет, закрываем
-  if (bp.pc && bp.pc.key && !state.games.some((x) => keyOf(x) === bp.pc.key)) bpPcClose();
+  if (bp.pc && bp.pc.key) {
+    const g = state.games.find((x) => keyOf(x) === bp.pc.key);
+    if (bp.pc.kind === 'uninstall' && !(g && g.installed)) bpPcBack(); // в «Память», если пришли оттуда
+    else if (!g) bpPcClose();
+  }
   bpRender();
   if (bp.screen === 'detail' || underMenu) bpDetailFocus();
   if (bp.search.open) bpRefreshSearch(true); // библиотека изменилась: пересчитываем выдачу, фокус по игре
@@ -190,6 +194,7 @@ function bpBuildDetail(g) {
   for (const x of pcActions(g)) if (!x.normalOnly) acts.push({ label: x.label, pc: x.act }); // переименование - только в обычном режиме
   acts.push({ label: favLabel(g), mark: 'fav' });
   if (g.platform !== 'pc') acts.push({ label: hideLabel(g), mark: 'hid' });
+  if (typeof stCanUninstall === 'function' && stCanUninstall(g)) acts.push({ label: 'Удалить игру', uninstall: true });
   acts.push({ label: 'Назад', back: true });
   bp.detailActions = acts;
   bp.detailFocus = 0;
@@ -269,6 +274,7 @@ const bpAutostartText = () => (autostartState.blockedBySystem ? 'отключё�
 const MENU_BASE = [
   { label: 'Обновить библиотеку', fn: () => { bpCloseMenu(); toast('Сканирую…'); scan(); } },
   { label: 'Обычный режим', fn: () => bpExit() },
+  { label: 'Память', need: 'getStorage', fn: () => { bpCloseMenu(); stBpOpen(); } },
   { label: 'Игры без лаунчера', need: 'getPcFolders', fn: () => { bpCloseMenu(); bpPcOpenFolders(); } },
   ...MESSENGERS.map((m) => ({ label: m.name, need: 'openMessenger', icon: messengerIcon(m), fn: () => { bpCloseMenu(); openMessenger(m.id); } })),
   { label: 'Запуск с Windows', need: 'setAutostart', state: bpAutostartText, fn: () => {
@@ -320,6 +326,7 @@ function bpHints() {
   let list = !pad && bp.screen !== 'search' ? BP_KEY_HINTS[bp.screen] : h;
   if (bp.screen === 'library' && !bpCanPlay(bp.list[bp.focus])) list = list.filter(([, t]) => t !== 'Играть');
   if (bp.pc) list = pad ? [['A', 'Выбрать'], ['B', 'Назад']] : [['Enter', 'Выбрать'], ['Esc', 'Назад']];
+  if (bp.pc && bp.pc.kind === 'storage') list = stBpHints(pad);
   const notice = bpNoticeText();
   let html = notice ? `<span class="bp-notice" role="status">${esc(notice)}</span>` : '';
   html += list.map(([k, t]) => `<span class="bp-hint"><kbd class="k-${k.replace(/\W/g, '')}">${esc(k)}</kbd>${t ? ` ${esc(t)}` : ''}</span>`).join('');
@@ -433,6 +440,8 @@ function bpPcRender() {
   const root = $('#bpPc');
   root.classList.toggle('hidden', !m);
   if (!m) return;
+  root.dataset.kind = m.kind;
+  if (m.kind === 'storage') { stBpRender(m); return; }
   $('#bpPcTitle').textContent = m.title;
   $('#bpPcText').textContent = m.text || '';
   $('#bpPcText').classList.toggle('hidden', !m.text);
@@ -459,6 +468,8 @@ function bpPcClose() {
 
 // B: из списка папок - назад в меню, из остального - на карточку игры.
 function bpPcBack() {
+  if (bp.pc.kind === 'storage') { stBpLeave(); return; }
+  if (bp.pc.kind === 'uninstall' && bp.pc.from === 'storage') { stBpOpen(bp.pc.ret); return; }
   const folders = bp.pc.kind === 'folders';
   bpPcClose();
   if (!folders) return;
@@ -472,6 +483,10 @@ function bpPcInput(cmd) {
   const n = m.items.length;
   if (cmd === 'b' || cmd === 'start') return bpPcBack();
   if (!n) return null;
+  if (m.kind === 'storage') {
+    if (cmd === 'pageup' || cmd === 'pagedown') return stBpPage(m, cmd);
+    if (cmd !== 'a') m.moved = true;
+  }
   if (cmd === 'up' || cmd === 'left') { m.focus = (m.focus + n - 1) % n; return bpPcRender(); }
   if (cmd === 'down' || cmd === 'right') { m.focus = (m.focus + 1) % n; return bpPcRender(); }
   const it = m.items[m.focus];
@@ -593,7 +608,12 @@ function bpSoundState() {
     else if (menu) st.focus = bp.menuFocus;
     else if (s.fmenu) Object.assign(st, { screen: 'fmenu', depth: st.depth + 1, section: s.fmenu.kind, focus: s.fmenu.focus });
     else { st.section = `${s.lang}|${s.zone}`; st.focus = s.zone === 'keys' ? s.kf : s.zone === 'chips' ? s.chip : s.resFocus; }
-    if (bp.pc) Object.assign(st, { screen: `pc:${bp.pc.kind}`, depth: st.depth + (bp.pc.kind === 'folders' ? 2 : 1), /* папки открываются из меню и возвращают в него */ section: '', focus: bp.pc.focus });
+    if (bp.pc) {
+      // «Папки» и «Память» открываются из меню и возвращают в него; подтверждение из «Памяти» ещё глубже
+      const { kind, from, focus } = bp.pc;
+      const extra = kind === 'folders' || kind === 'storage' ? 2 : kind === 'uninstall' && from === 'storage' ? 3 : 1;
+      Object.assign(st, { screen: `pc:${kind}`, depth: st.depth + extra, section: '', focus });
+    }
     if (bp.launch) Object.assign(st, { screen: 'launch', depth: st.depth + 1, section: '', focus: 0 });
     return st;
   } catch { return null; }
@@ -652,6 +672,7 @@ function bpInput(cmd) {
       const a = bp.detailActions[bp.detailFocus];
       if (a.back) return bpBackToLibrary();
       if (a.mark) return bpToggleMark(a.mark);
+      if (a.uninstall) return stBpConfirm(bp.game, 'detail');
       if (a.pc) return a.pc === 'exe' ? bpPcOpenCands(bp.game) : bpPcOpenConfirm(bp.game);
       return run(bp.game, a.kind);
     }
@@ -856,6 +877,8 @@ document.addEventListener('keydown', bpSounded((e) => {
 // Mouse support inside Big Picture.
 document.addEventListener('click', bpSounded((e) => {
   if (!bp.active) return;
+  // второй щелчок двойного клика не подтверждает удаление
+  if (bp.pc && bp.pc.kind === 'uninstall' && e.detail > 1) return;
   bpDismissNotice();
   const t = e.target;
   const tab = t.closest('.bp-tab');
@@ -1583,6 +1606,7 @@ function bpClock() {
 function bpEnter(auto) { // auto === true: автоматический вход при старте, без звука (из кнопки сюда приходит событие)
   if (bp.active) return;
   if (auto !== true) GLSound.play('open');
+  if (typeof stClosed === 'function') stClosed(); // «Память» обычного режима закрывается вместе с остальными окнами
   document.querySelectorAll('.modal').forEach((m) => m.classList.add('hidden'));
   if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
   bp.active = true;
@@ -1612,6 +1636,7 @@ function bpExit() {
   bp.active = false;
   bpLaunchHide();
   bpPcClose();
+  if (typeof stClosed === 'function') stClosed();
   bpSReset();
   clearTimeout(bp.clock);
   document.body.classList.remove('bp-on');

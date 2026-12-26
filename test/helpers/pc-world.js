@@ -52,7 +52,7 @@ function patchFs(fake) {
   };
 }
 
-function createWorld({ tree, roots = [], steamGames, userFiles = {}, onScan } = {}) {
+function createWorld({ tree, roots = [], steamGames, userFiles = {}, onScan, execFile, trashItem } = {}) {
   const fake = createFakeFs(tree);
   const world = { fake, tree, chosen: null, spawnError: null, spawns: [], children: [] };
   const restore = patchFs(fake);
@@ -67,7 +67,7 @@ function createWorld({ tree, roots = [], steamGames, userFiles = {}, onScan } = 
     return child;
   };
   world.h = createHarness({
-    platform: 'win32', spawn, onScan, userFiles: { 'pc-games.json': { roots }, ...userFiles },
+    platform: 'win32', spawn, onScan, execFile, trashItem, userFiles: { 'pc-games.json': { roots }, ...userFiles },
     steamGames: steamGames || [{ platform: 'steam', id: '1', title: 'Alpha Steam', installed: true, launch: { type: 'url', url: 'steam://rungameid/1' } }],
     dialog: async () => (world.chosen ? { canceled: false, filePaths: [world.chosen] } : { canceled: true, filePaths: [] }),
     getFileIcon: async (p) => ({ isEmpty: () => false, toPNG: () => Buffer.concat([PNG, Buffer.from(p)]) }), // настоящий PNG 1x1, у каждого exe свой

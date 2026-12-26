@@ -1,6 +1,6 @@
 'use strict';
 const { app, BrowserWindow, ipcMain, shell, dialog, safeStorage, session, Tray, Menu, Notification, nativeImage, screen, powerMonitor } = require('electron');
-const { spawn } = require('child_process');
+const { spawn, execFile } = require('child_process');
 const os = require('os');
 const fs = require('fs');
 const path = require('path');
@@ -24,6 +24,9 @@ const { annotate } = require('./src/genres');
 const canon = require('./src/genres/canon');
 const { createPcService } = require('./src/pc/service');
 const { sysDirsFromEnv } = require('./src/pc/store');
+const { createUninstaller, createPendingRefresh } = require('./src/uninstall');
+const { createStorage } = require('./src/storage');
+const { POWERSHELL } = require('./src/util/registry');
 
 // Один экземпляр: второй запуск только показывает уже открытое окно.
 const gotLock = app.requestSingleInstanceLock();
@@ -342,6 +345,7 @@ function createWindow() {
     if (!win.webContents.isFocused()) win.webContents.focus(); // страховка (ADR 0003 5.3): окно активно, а страница без фокуса - геймпад молчал бы
     win.flashFrame(false); windowEvent('focus');
     installWatch.focus(); // вернулись из магазина: проверяем, не установилась ли игра
+    pendingUninstall.onFocus();
   });
   win.on('blur', () => { logFocus('blur'); windowEvent('blur'); });
   win.on('minimize', () => windowEvent('osMinimize'));
@@ -422,16 +426,17 @@ function handle(channel, fn) {
 // Копия библиотеки в памяти: действия над играми берём отсюда, а не из renderer.
 let library = null; // загружается из library-cache.json при старте приложения
 let platformLib = null; // то же без игр «ПК»: последний результат сканирования платформ
+const SYS_DIRS = sysDirsFromEnv(process.env, { tmpdir: os.tmpdir(), self: [PORTABLE_FILE, process.execPath], realpath: fs.realpathSync });
 // Игры без лаунчера в выбранных папках (ADR 0004).
 const pc = createPcService({
   fsApi: cleanupFs(), // original-fs: app.asar в папках игр - файл, а не каталог
   file, readJson, writeAtomic: writeFileAtomic, dialog: trackedDialog, autostart: IS_AUTOSTART,
-  sysDirs: sysDirsFromEnv(process.env, { tmpdir: os.tmpdir(), self: [PORTABLE_FILE, process.execPath], realpath: fs.realpathSync }),
+  sysDirs: SYS_DIRS,
   getPlatformLib: () => platformLib,
   getWindow: () => win,
   beforeDialog: () => windowEvent('externalAction', { kind: 'modal' }),
   isBigPicture: () => policy.bigPicture,
-  onLibraryChanged: (lib) => { library = lib; saveLibrarySoon(); send('library-updated', lib); },
+  onLibraryChanged: (lib) => { library = lib; storage.prune(); saveLibrarySoon(); send('library-updated', lib); },
   onFoldersChanged: (s) => send('pc-folders', s),
   onEpicDirsChanged: () => rescanPlatforms(),
   getFileIcon: (p, o) => app.getFileIcon(p, o),
@@ -481,6 +486,7 @@ async function runScan({ background = false } = {}) {
     platformLib = result;
     library = pc.compose(result);
     installWatch.update(library);
+    storage.prune();
     try { saveLibraryNow(); } catch (e) { libraryDirty = true; console.error('Кеш библиотеки:', e); } // скан удался, даже если кеш не записался
     return library;
   })();
@@ -847,6 +853,60 @@ handle('clear-genre-cache', () => {
   return genresState();
 });
 pc.registerIpc(handle); // папки и игры «ПК»
+
+// ---- Удаление игр и место на дисках (ADR 0006) ----
+function runPowershell(script, { timeout = 15000 } = {}) {
+  return new Promise((resolve, reject) => {
+    const args = ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')];
+    execFile(POWERSHELL, args, { encoding: 'utf8', windowsHide: true, timeout, maxBuffer: 16 * 1024 * 1024, env: portableLib.cleanEnv() },
+      (err, stdout, stderr) => {
+        if (stderr) console.error('PowerShell:', String(stderr).trim()); // только в журнал, пользователю не показываем
+        if (err) reject(err); else resolve(String(stdout));
+      });
+  });
+}
+// Личные папки нельзя отправить в Корзину вместе с игрой.
+function personalDirs() {
+  const list = ['documents', 'downloads', 'desktop', 'pictures', 'music', 'videos'].map((name) => {
+    try { return app.getPath(name); } catch { return null; }
+  });
+  return [...list, process.env.OneDrive, process.env.OneDriveConsumer, process.env.OneDriveCommercial].filter(Boolean);
+}
+const storage = createStorage({
+  fsApi: cleanupFs(), runPowershell, now: () => Date.now(),
+  getGames: () => library && library.games,
+  onUpdate: (s) => send('storage-updated', s),
+});
+const pendingUninstall = createPendingRefresh({
+  isInstalled: (key) => { const g = actions.findGame(library && library.games, key); return !!g && !!g.installed; },
+  rescan: (keys) => { rescanPlatforms(); if (keys.some((k) => k.startsWith('pc:'))) pc.rescanAll(); },
+});
+const uninstaller = createUninstaller({
+  fsApi: cleanupFs(), runPowershell, shell,
+  getGames: () => library && library.games,
+  getPcCtx: () => pc.ctxForValidate(),
+  getExtraDirs: () => safeDirs((readJson('settings.json', {}) || {}).extraGameDirs),
+  sysDirs: SYS_DIRS,
+  getOwnDirs: () => [path.dirname(process.execPath), dataDir()],
+  getPersonalDirs: personalDirs,
+  isRunning: (key) => runningExe.has(key) || inflightLaunch.has(key),
+  hasProtocol: (url) => { try { return app.getApplicationNameForProtocol(url) !== ''; } catch { return true; } },
+  // Деинсталлятор может не стартовать (отказ UAC): сначала только снимаем topmost, сворачиваемся после успешного запуска.
+  beforeExternal: (method) => windowEvent('externalAction', { kind: method === 'installer' ? 'uninstall' : 'install' }),
+  externalStarted: (method) => { if (method === 'installer') windowEvent('externalAction', { kind: 'install' }); },
+  externalFailed: () => windowEvent('externalCancel'),
+  onExternal: (key) => pendingUninstall.add(key),
+  onTrashed: (game) => {
+    recentLaunch.delete(keyOfGame(game));
+    storage.forget(game.installPath);
+    if (game.platform !== 'pc') rescanPlatforms();
+    pc.rescanAll();
+  },
+});
+handle('get-uninstall-plan', (_e, req) => uninstaller.getPlan(req));
+handle('uninstall-game', (_e, req) => uninstaller.uninstall(req));
+handle('get-storage', () => storage.get());
+handle('stop-storage', () => storage.stop());
 handle('quit-app', () => { quitting = true; app.quit(); return true; });
 
 handle('minimize-window', () => { windowEvent('minimize'); return true; });
@@ -869,6 +929,8 @@ app.on('before-quit', () => {
   try { genresQueue.cancel(); } catch (e) { console.error('Очередь жанров:', e); }
   try { if (genresCache) genresCache.flush(); } catch (e) { console.error('Кеш жанров:', e); }
   pc.abortAll();
+  storage.stop();
+  pendingUninstall.stop();
   flushLibrarySave();
 });
 // Через 60 с после старта убираем папки распаковки прежних версий portable в %TEMP% (ADR 6.2); в фоне, ошибки в журнал.

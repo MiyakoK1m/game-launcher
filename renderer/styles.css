@@ -302,7 +302,20 @@ body.bp-on .toast { z-index: 100; bottom: 90px; font-size: 22px; padding: 16px 3
 .pc-cands .btn { width: 100%; text-align: left; display: flex; flex-direction: column; }
 .pc-cands .btn.current { border-color: var(--accent); background: #24304a; }
 
-#btnClearGenres.confirm { background: #3a1d22; border-color: #6b2b35; }
+#btnClearGenres.confirm, .btn.danger, .btn.danger:hover { background: #3a1d22; border-color: #6b2b35; }
+
+/* Удаление игр и «Память» */
+.act-sep { flex-basis: 100%; height: 1px; background: var(--line); margin: 4px 0; }
+#pcDBody .hint { overflow-wrap: anywhere; }
+.storage-card { width: min(720px, 92vw); padding: 24px 26px; }
+.storage-card h2 { margin: 0 0 6px; font-size: 20px; padding-right: 24px; }
+.storage-card .set-block .hint:last-child { margin-bottom: 0; }
+.st-size { flex: none; font-variant-numeric: tabular-nums; }
+.st-bar { display: flex; gap: 2px; height: 10px; margin: 2px 1px 8px; outline: 1px solid var(--muted); background: var(--bg); }
+.st-bar i { flex-basis: 0; min-width: 2px; }
+.st-bar .st-g { background: var(--accent); }
+.st-bar .st-o { background: var(--muted); }
+.st-bar .st-f { background: var(--gp-track); }
 #genreBlock .row { margin-bottom: 6px; }
 
 /* Узкое окно */

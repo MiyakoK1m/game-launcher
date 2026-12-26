@@ -60,4 +60,4 @@ function readRegistry() {
   });
 }
 
-module.exports = { readRegistry };
+module.exports = { readRegistry, POWERSHELL };

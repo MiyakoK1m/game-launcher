@@ -708,6 +708,7 @@ function openDetail(g, refresh = false) { // refresh: перерисовать �
     b.onclick = () => markFromDetail(act === 'fav' ? 'fav' : 'hid', g);
     box.appendChild(b);
   }
+  if (typeof stDetailButton === 'function') stDetailButton(g, box);
   if (refresh) {
     const b = keepAct && (box.querySelector(`[data-act="${keepAct}"]`) || box.querySelector('button')); // кнопки могло не стать
     if (b) b.focus();
@@ -764,15 +765,15 @@ function applyLibrary(lib) {
   if (lib.detectedSteamId) $('#sSteamId').placeholder = lib.detectedSteamId;
   renderAll();
   if (snap) bpAfterLibrary(snap);
-  if (typeof pcAfterLibrary === 'function') pcAfterLibrary();
   if (openGame && openGame.platform !== 'pc') refreshDetail(openGame); // игры «ПК» обновляет pcAfterLibrary
+  if (typeof pcAfterLibrary === 'function') pcAfterLibrary();
   warmSearchIndex();
 }
 // Открытая карточка после обновления библиотеки: новые кнопки и статус, фокус остаётся в ней.
 function refreshDetail(old) {
   if ($('#detail').classList.contains('hidden')) return;
   const g = sameGame(state.games, keyOf(old), awaitedKey(old));
-  if (!g) return; // игры больше нет в библиотеке: карточка остаётся как есть
+  if (!g) return; // игры больше нет в библиотеке: решит pcAfterLibrary
   if (detailOpener === keyOf(old)) detailOpener = keyOf(g);
   openDetail(g, true);
 }
@@ -1254,6 +1255,7 @@ function closeModal(m, quiet) { // quiet: закрытие не по дейст�
   }
   m._returnTo = null;
   if (m.id === 'settings') disarmClear();
+  if (m.id === 'storage' && typeof stClosed === 'function') stClosed();
   if (m.id === 'pcDialog' && typeof pcDialogClosed === 'function') pcDialogClosed(m);
 }
 // Модальное окно: фокус внутрь, role=dialog, Tab не уходит за окно (ловушка фокуса в keydown/focusin ниже).

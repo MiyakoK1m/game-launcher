@@ -184,6 +184,12 @@ body.bp-on > aside, body.bp-on > main { display: none; }
 .bp-pc-list .bp-btn small { font-size: 16px; opacity: .75; }
 .bp-pc-list .bp-btn.info { background: transparent; border: 1px solid #2a3140; font-size: 19px; }
 .bp-pc-list .bp-btn.current { border: 2px solid #3ccf7a; }
+/* «Память»: диски и подписи строк; scroll-padding - увеличенная выбранная строка не обрезается */
+#bpPc[data-kind="storage"] .bp-pc-list { scroll-padding: 6px 0; position: relative; }
+#bpPc[data-kind="storage"] .bp-btn small { font-size: 18px; }
+#bpPc[data-kind="storage"] .st-slot:empty, #bpPc[data-kind="storage"] small:empty { display: none; }
+.bp-pc-list .st-slot { display: block; }
+.bp-pc-list .st-bar { height: 12px; margin: 6px 1px; }
 .bp-pc-list .bp-btn.focused { background: #fff; color: #0b0d12; transform: scale(1.02); }
 
 @media (max-height: 860px) {

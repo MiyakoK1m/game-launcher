@@ -31,6 +31,7 @@
     <div class="sidebar-bottom">
       <button class="btn ghost" id="btnScan">⟳ Обновить</button>
       <button class="btn ghost" id="btnBigPicture" title="Также: Start на геймпаде или F11">🎮 Режим Big Picture</button>
+      <button class="btn ghost hidden" id="btnStorage">▤ Память</button>
       <button class="btn ghost" id="btnSettings">⚙ Настройки</button>
       <div id="genreProgress" class="genre-progress hidden">
         <div class="gp-text"></div>
@@ -199,6 +200,22 @@
     </div>
   </div>
 
+  <!-- Место на дисках; стоит перед #pcDialog: по порядку в DOM работают наложение, Esc и ловушка фокуса -->
+  <div id="storage" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="stTitle">
+    <div class="modal-card storage-card">
+      <button class="close" data-close aria-label="Закрыть">✕</button>
+      <h2 id="stTitle">Память: место на дисках</h2>
+      <div id="stDrives"></div>
+      <div class="set-block">
+        <h3>Установленные игры</h3>
+        <p class="hint" id="stTotal"></p>
+        <p class="hint hidden" id="stNote"></p>
+        <ul id="stList" class="pc-list" aria-label="Установленные игры по размеру"></ul>
+      </div>
+      <span id="stLive" class="sr-only" role="status"></span>
+    </div>
+  </div>
+
   <!-- Окно поверх карточки игры «ПК»: выбор файла запуска, переименование, подтверждение -->
   <div id="pcDialog" class="modal hidden" aria-labelledby="pcDTitle">
     <div class="modal-card pc-dialog-card">
@@ -256,6 +273,7 @@
         <h2 id="bpPcTitle"></h2>
         <p id="bpPcText" class="bp-pc-text"></p>
         <div id="bpPcList" class="bp-pc-list"></div>
+        <span id="bpPcLive" class="bp-sr" role="status"></span>
       </div>
     </div>
 
@@ -290,6 +308,7 @@
   <script src="lib/sound.js"></script>
   <script src="app.js"></script>
   <script src="pc.js"></script>
+  <script src="storage.js"></script>
   <script src="bigpicture.js"></script>
 </body>
 </html>

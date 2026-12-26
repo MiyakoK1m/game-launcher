@@ -31,7 +31,7 @@ test('IPC: каждое событие, которое слушает preload.js
 });
 
 test('IPC: preload не экспортирует методов обновлений и «свёрнутым»', () => {
-  assert.ok(!/update|hidden|updater/i.test(preload.replace(/onGenresUpdated|genres-updated|onLibraryUpdated|library-updated/g, '')), 'в preload остались следы обновлений');
+  assert.ok(!/update|hidden|updater/i.test(preload.replace(/onGenresUpdated|genres-updated|onLibraryUpdated|library-updated|storage-updated/g, '')), 'в preload остались следы обновлений');
 });
 
 test('game-state: все состояния, которые шлёт main, обрабатывает renderer', () => {
