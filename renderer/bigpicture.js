@@ -224,7 +224,7 @@ function bpCloseMenu() { bp.screen = bp.prevScreen === 'detail' ? 'detail' : bp.
 
 // Подсказки внизу: кнопки геймпада, если он есть; иначе клавиши. Слева - уведомление про геймпад (bpNoticeText).
 const BP_KEY_HINTS = {
-  library: [['Enter', 'Открыть'], ['Пробел', 'Играть'], ['/', 'Поиск'], ['Tab', 'Раздел'], ['M', 'Меню'], ['F11', 'Обычный режим']],
+  library: [['Enter', 'Открыть'], ['Пробел', 'Играть'], ['/', 'Поиск'], ['Tab', 'Раздел'], ['Esc', 'Меню'], ['F11', 'Обычный режим']],
   detail: [['Enter', 'Выбрать'], ['Esc', 'Назад'], ['M', 'Меню']],
   menu: [['Enter', 'Выбрать'], ['Esc', 'Закрыть']],
 };
@@ -570,7 +570,7 @@ function bpInput(cmd) {
       return null;
     }
     case 'y': return bpSearchOpen();
-    case 'b': return null; // с главного экрана Esc/B ничего не закрывают: выход — меню «Обычный режим», F11 или кнопка ✕ (AC-22)
+    case 'b': return null; // с главного экрана B/Backspace ничего не закрывают (Esc открывает меню, см. keydown): выход — меню «Обычный режим», F11 или кнопка ✕ (AC-22)
     default: return null;
   }
 }
@@ -727,7 +727,8 @@ document.addEventListener('keydown', (e) => {
   }
   if (bp.screen === 'search' && !bp.pc) return bpSearchKey(e);
   if (e.ctrlKey || e.altKey || e.metaKey) return; // системные сочетания не трогаем
-  const cmd = KEY_BY_CODE[e.code] || (e.key === 'Tab' ? (e.shiftKey ? 'lb' : 'rb') : KEY_BY_KEY[e.key]);
+  let cmd = KEY_BY_CODE[e.code] || (e.key === 'Tab' ? (e.shiftKey ? 'lb' : 'rb') : KEY_BY_KEY[e.key]);
+  if (e.key === 'Escape' && bp.screen === 'library' && !bp.pc) cmd = 'start'; // с главного экрана возвращаться некуда: Esc открывает меню (второй Esc закроет)
   if (!cmd) return;
   e.preventDefault();
   e.stopImmediatePropagation();

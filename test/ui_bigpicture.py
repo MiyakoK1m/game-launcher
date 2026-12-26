@@ -283,7 +283,7 @@ async def t_pad_notice(b, errs):  # AC-7, AC-9, AC-35, AC-37
     check(await notice(pg) == 'Нажмите любую кнопку геймпада', f'подсказка: {await notice(pg)!r}')
     check(await ev(pg, "document.getElementById('bpPad').textContent") == '', 'значка геймпада нет')
     hints = await ev(pg, "document.getElementById('bpHints').textContent")
-    check('Enter' in hints and 'Esc' not in hints.split('Меню')[0] and 'F11' in hints and 'Start' not in hints, f'подсказки клавиатуры без геймпада: {hints!r}')
+    check('Enter' in hints and 'Esc Меню' in hints and 'F11' in hints and 'Start' not in hints, f'подсказки клавиатуры без геймпада: {hints!r}')
     # первое нажатие: геймпад виден
     await ev(pg, "window.__nopad=false; window.dispatchEvent(Object.assign(new Event('gamepadconnected'),{gamepad:window.__pad}))"); await pg.wait_for_timeout(120)
     check(await notice(pg) == '', 'подсказка исчезла')
@@ -316,10 +316,17 @@ async def t_pad_notice(b, errs):  # AC-7, AC-9, AC-35, AC-37
     check('Клавиатура' in await ev(pg, "document.getElementById('bpHints').textContent"), 'подсказка клавиатуры в поиске')
     await pg.close()
 
-async def t_exit(b, errs):  # AC-20, AC-22: с главного экрана B/Esc/Back не выходят; выход - меню, F11, ✕
+async def t_exit(b, errs):  # AC-20, AC-22: с главного экрана B/Back/Backspace не выходят, Esc открывает меню; выход - меню, F11, ✕
     pg = await new_page(b, lib_default(), errs); await pad(pg, START)
-    for name, act in (('Back', lambda: pad(pg, BACK)), ('B', lambda: pad(pg, B)), ('Esc', lambda: key(pg, 'Escape')), ('Backspace', lambda: key(pg, 'Backspace'))):
+    for name, act in (('Back', lambda: pad(pg, BACK)), ('B', lambda: pad(pg, B)), ('Backspace', lambda: key(pg, 'Backspace'))):
         await act(); check(await active(pg) and await screen(pg) == 'library', f'{name} на главном экране не должен выходить')
+    # Esc: меню открывается и закрывается, из Big Picture не выходит; автоповтор удержания меню не переключает
+    await key(pg, 'Escape'); check(await active(pg) and await screen(pg) == 'menu', 'Esc на главном экране открывает меню')
+    await key(pg, 'Escape'); check(await active(pg) and await screen(pg) == 'library', 'второй Esc закрывает меню')
+    await pg.keyboard.down('Escape'); await pg.keyboard.down('Escape'); await pg.keyboard.down('Escape')
+    check(await screen(pg) == 'menu', 'удержание Esc не закрывает меню'); await pg.keyboard.up('Escape'); await key(pg, 'Escape')
+    # из карточки игры Esc по-прежнему возвращает в библиотеку, меню не открывает
+    await ev(pg, "bpOpenDetail(bp.list[bp.focus]||state.games[0])"); await key(pg, 'Escape'); check(await screen(pg) == 'library', 'Esc из карточки - библиотека')
     check(await fsl(pg) == [True], f'setFullScreen: {await fsl(pg)}')
     await key(pg, 'F11'); check(not await active(pg) and (await fsl(pg)) == [True, False], 'F11 выход')
     check(await ev(pg, "document.getElementById('bp').classList.contains('hidden')"), 'bp скрыт')
@@ -1272,7 +1279,7 @@ TESTS = [
  ('6c', 'Старт всегда в Big Picture, bpOnStart не влияет (AC-3, AC-5, AC-21)', t_start_in_bp),
  ('6d', 'Фокус на последней играной во вкладке «Недавние» (AC-8)', t_focus_recent),
  ('6e', 'Геймпад: «Нажмите любую кнопку», нестандартная раскладка, клавиатура (AC-7, AC-9, AC-35-37)', t_pad_notice),
- ('7', 'Выход только через меню/F11/✕; B/Esc/Back на библиотеке не выходят (AC-20, AC-22)', t_exit),
+ ('7', 'Выход только через меню/F11/✕; B/Back на библиотеке не выходят, Esc открывает меню (AC-20, AC-22)', t_exit),
  ('8', 'Игнор ввода без фокуса окна', t_focus),
  ('9', 'Краевые: пусто, длинные/кириллица/XSS/без обложки, 2000 игр', t_edge),
  ('+', 'Мышь в режиме', t_mouse),
