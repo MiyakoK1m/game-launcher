@@ -25,6 +25,7 @@ contextBridge.exposeInMainWorld('api', {
   onPadHotkey: (cb) => ipcRenderer.on('pad-hotkey', () => cb()), // лаунчер вызван удержанием Start; без данных
   getAppInfo: () => ipcRenderer.invoke('get-app-info'),
   openReleases: () => ipcRenderer.invoke('open-releases'),
+  openMessenger: (id) => ipcRenderer.invoke('open-messenger', id), // 'discord' | 'telegram' | 'whatsapp' -> { ok, target?, appFailed?, duplicate?, message? }
   getGenresState: () => ipcRenderer.invoke('get-genres-state'),
   setGenreFetch: (req) => {
     if (!req || typeof req !== 'object') throw new Error('setGenreFetch: ожидается объект { enabled: boolean }');

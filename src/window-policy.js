@@ -27,7 +27,7 @@ const LAUNCH_WAIT_MS = 20 * 1000;           // игра так и не забр�
 const REFULLSCREEN_MS = 1500;               // повторный вход в fullscreen после «чужого» выхода из него (ТВ, смена дисплея)
 const FOCUS_CHECK_MS = 700;                 // через сколько после bringToFront проверить, пришёл ли фокус
 
-const NON_GAME_KINDS = ['store', 'folder', 'releases', 'help', 'install']; // открылись под нами без фокуса (install: клиент платформы)
+const NON_GAME_KINDS = ['store', 'folder', 'releases', 'help', 'install', 'messenger']; // открылись под нами без фокуса (install: клиент платформы)
 const GAME_KINDS = ['game'];                                    // launch/launchExe
 const MODAL_KINDS = ['modal'];                                  // вход Epic: дочернее окно, ничего не сворачиваем
 
@@ -123,7 +123,7 @@ function createPolicy({ now = () => Date.now(), autostart = false } = {}) {
         if (bigPicture && visible && !minimized && !gameOnScreen()) emit({ cmd: 'fullscreen' });
       }
     },
-    // Внешнее действие из лаунчера. kind: 'game' | 'store' | 'folder' | 'releases' | 'help' | 'modal'.
+    // Внешнее действие из лаунчера. kind: 'game' | 'store' | 'folder' | 'releases' | 'help' | 'messenger' | 'modal'.
     externalAction({ kind, key } = {}) {
       endGuard();
       cancel('focus-check');

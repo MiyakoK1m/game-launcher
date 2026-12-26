@@ -28,6 +28,7 @@ window.api = { getState: async()=>({library:{games,notes:[],scannedAt:Date.now()
  getAppInfo: async()=>({version:'0.2.0',portable:true}), openReleases: async()=>{ window.__rel++; if(window.__relFail) throw new Error("Error invoking remote method 'open-releases': Error: нет браузера"); return true; },
  getUnblockState: async()=>({...window.__ub}),
  unblockSelf: async()=>{ window.__unblockCalls++; if(window.__unblockThrow) throw new Error("Error invoking remote method 'unblock-self': Error: сбой"); if(window.__unblockRes) return window.__unblockRes; window.__ub={...window.__ub,marked:false,zoneId:null}; return {ok:true}; },
+ openMessenger: async id=>{ (window.__msg=window.__msg||[]).push(id); return window.__msgRes||{ok:true,target:'app'}; },
  epicLogin:async()=>({}), epicLogout:async()=>({}), run: async(a)=>{window.__ran=(window.__ran||[]).concat([a]);return {ok:true}}, openHelp:async()=>true,
  onLeaveFullScreen:()=>{}, setFullScreen:async()=>true, onProgress:()=>{} };
 """
@@ -231,7 +232,7 @@ async def t_about(b, errs):
     t = await pg.text_content('#toast'); check('нет браузера' in t and 'Error invoking' not in t, f'тост: {t!r}')
 
 async def t_about_without_ipc(b, errs):  # реального preload с новыми методами может ещё не быть
-    pg = await page(b, errs, [], pre="""Object.defineProperty(window,'api',{configurable:true,set(v){ delete v.getAppInfo; delete v.openReleases; delete v.getUnblockState; delete v.unblockSelf; Object.defineProperty(window,'api',{value:v,writable:true,configurable:true}); }});""")
+    pg = await page(b, errs, [], pre="""Object.defineProperty(window,'api',{configurable:true,set(v){ delete v.openMessenger; delete v.getAppInfo; delete v.openReleases; delete v.getUnblockState; delete v.unblockSelf; Object.defineProperty(window,'api',{value:v,writable:true,configurable:true}); }});""")
     await pg.click('#btnSettings'); await pg.wait_for_timeout(150)
     check(await pg.text_content('#aVersion') == '—', 'версия — прочерк')
     check(await pg.is_hidden('#btnReleases') and await pg.is_hidden('#unblockBlock'), 'без IPC кнопка релизов и блок пометки скрыты')
@@ -363,7 +364,28 @@ async def t_pad_hotkey_toast_and_get_fail(b, errs):
     await pg.click('#btnSettings'); await pg.wait_for_timeout(120)
     check(await pg.is_disabled('#sPadHotkey') and not await pg.is_checked('#sPadHotkey'), 'ошибка get: неактивен')
 
-TESTS = [('23', 'Start на геймпаде: available=null, «Сохранить» не сбрасывает', t_pad_hotkey_null_and_save),
+async def t_messengers(b, errs):
+    plats = ['steam', 'gog', 'ubisoft', 'ea', 'battlenet', 'xbox', 'amazon', 'rockstar', 'pc']
+    extra = [{'platform': p, 'id': 'm', 'title': p, 'installed': True, 'owned': True} for p in plats]
+    for vp in [(1280, 820), (860, 560)]:
+        pg = await page(b, errs, [], vp, extra=extra)
+        names = await pg.evaluate("[...document.querySelectorAll('#messengers button')].map(b=>b.textContent)")
+        check(names == ['Discord', 'Telegram', 'WhatsApp'], f'кнопки: {names}')
+        for i, mid in enumerate(['discord', 'telegram', 'whatsapp']):
+            await pg.focus(f'[data-messenger={mid}]'); await pg.keyboard.press('Enter'); await pg.wait_for_timeout(50)
+            check(await pg.evaluate('window.__msg.at(-1)') == mid, f'клавиатура: {mid}')
+        await pg.click('#btnSettings', trial=True)  # нижние кнопки достижимы (прокруткой)
+        check(await pg.evaluate("[...document.querySelectorAll('.sidebar button')].filter(b=>b.offsetParent).every(b=>{b.scrollIntoView({block:'nearest'}); const r=b.getBoundingClientRect(); return r.height>20 && r.top>=0 && r.bottom<=innerHeight+1})"), f'{vp}: кнопка боковой панели недоступна')
+        await pg.evaluate("window.__msgRes={ok:true,target:'web'}")
+        await pg.click('[data-messenger=telegram]'); await pg.wait_for_timeout(100)
+        check(await pg.text_content('#toast') == 'Telegram не установлен, открываю в браузере', await pg.text_content('#toast'))
+        await pg.close()
+    pg = await page(b, errs, [], (1280, 820))  # короткий список платформ: без пустоты и прокрутки
+    check(await pg.evaluate("(()=>{const n=document.querySelector('#platformFilters'); return n.children.length<4 && getComputedStyle(n).overflowY==='visible' && getComputedStyle(n).minHeight!=='118px'})()"), 'короткий список платформ')
+    await pg.close()
+
+TESTS = [('24', 'Связь: три кнопки, клавиатура, сообщение о веб-версии, низкое окно', t_messengers),
+ ('23', 'Start на геймпаде: available=null, «Сохранить» не сбрасывает', t_pad_hotkey_null_and_save),
  ('23b', 'Start на геймпаде: стал недоступен при включении', t_pad_hotkey_becomes_unavailable),
  ('23c', 'Start на геймпаде: тост виден поверх диалога, сбой get', t_pad_hotkey_toast_and_get_fail),
  ('22', 'Start на геймпаде: состояние, переключение, ошибка', t_pad_hotkey),

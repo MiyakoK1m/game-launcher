@@ -13,6 +13,7 @@ const portableLib = require('./src/portable');
 const { createPolicy, FOCUS_CHECK_MS } = require('./src/window-policy');
 const { createForeground } = require('./src/win/foreground');
 const { createPadHotkey, validatePadHotkeyRequest } = require('./src/pad-hotkey');
+const messengers = require('./src/messengers');
 const { createStartupLog, sanitizeRendererEvent } = require('./src/startup-log');
 const genresSteam = require('./src/genres/steam');
 const { GenreCache, writeFileAtomic, cleanStaleTmp } = require('./src/genres/cache');
@@ -771,6 +772,32 @@ handle('open-releases', async () => {
   windowEvent('externalAction', { kind: 'releases' });
   try { await shell.openExternal(RELEASES_URL); } catch (e) { windowEvent('externalCancel'); throw e; }
   return true;
+});
+// Кнопки связи: renderer передаёт только id, адреса зафиксированы в src/messengers.js.
+const MESSENGER_REPEAT_MS = 2000;  // повторное нажатие в это время игнорируем
+const messengerOpening = new Set();  // id, которые ещё открываются
+const messengerOpenedAt = new Map(); // id -> время открытия
+handle('open-messenger', async (_e, id) => {
+  const m = messengers.findMessenger(id);
+  if (!m) return { ok: false, message: 'Неизвестное приложение.' };
+  const sinceMs = Date.now() - (messengerOpenedAt.get(id) || 0); // < 0: часы перевели назад, не блокируем
+  if (messengerOpening.has(id) || (sinceMs >= 0 && sinceMs < MESSENGER_REPEAT_MS)) return { ok: true, duplicate: true };
+  messengerOpening.add(id);
+  try {
+    windowEvent('externalAction', { kind: 'messenger' });
+    const installed = messengers.isInstalled(m, { protocolHandler: (u) => app.getApplicationNameForProtocol(u), existsSync: fs.existsSync, env: process.env });
+    for (const t of messengers.openTargets(m, installed)) {
+      try {
+        await shell.openExternal(t.url);
+        messengerOpenedAt.set(id, Date.now());
+        return { ok: true, target: t.target, ...(installed && t.target === 'web' ? { appFailed: true } : {}) };
+      } catch (e) { console.error('openExternal:', e && e.message); }
+    }
+    windowEvent('externalCancel');
+    return { ok: false, message: `Не удалось открыть ${m.name}.` };
+  } finally {
+    messengerOpening.delete(id);
+  }
 });
 handle('get-genres-state', () => genresState());
 handle('log-startup', (_e, code, data) => {

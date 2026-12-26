@@ -33,6 +33,7 @@ window.api = { getState: async()=>({library:{games,notes:[],scannedAt:Date.now()
  scan: async()=>{window.__scans=(window.__scans||0)+1; return {games,notes:[],scannedAt:Date.now()}}, saveSettings:async s=>s, epicLogin:async()=>({}), epicLogout:async()=>({}),
  run: async(a)=>{window.__ran.push(a); if(window.__runDelay) await new Promise(f=>setTimeout(f,window.__runDelay)); if(window.__runThrow) throw new Error("Error invoking remote method 'run': Error: плохой запрос"); const r=window.__runRes||{ok:true}; if(window.__autoAway!==false && window.__gsCb && r.ok!==false) setTimeout(()=>window.__gsCb({key:a.key,state:'away'}),0); return r}, openHelp: async(k)=>{window.__helps.push(k);return true}, onLeaveFullScreen:(cb)=>{window.__leaveFs=cb}, setFullScreen: async(v)=>{window.__fs.push(v);return true},
  getAutostart: async()=>({...window.__auto}), setAutostart: async r=>{window.__autoCalls.push(r); window.__auto={...window.__auto,enabled:r.enabled}; return {...window.__auto}}, onProgress:()=>{},
+ openMessenger: async id=>{(window.__msg=window.__msg||[]).push(id); await new Promise(r=>setTimeout(r,window.__msgDelay||0)); if(window.__msgThrow) throw new Error("Error invoking remote method 'open-messenger': Error: сбой"); return window.__msgRes||{ok:true,target:'app'}},
  getAppInfo: async()=>({version:'0.2.0',portable:true}), openReleases: async()=>{window.__rel++; return true}, minimizeWindow: async()=>{window.__min++; return true}, quitApp: async()=>{window.__quit++; return true},
  onGameState: cb=>{window.__gsCb=cb}, onPadHotkey: cb=>{window.__padHotkey=cb}, getUnblockState: async()=>({supported:false,marked:false,zoneId:null}), unblockSelf: async()=>({ok:true}) };
 """
@@ -194,7 +195,7 @@ async def t_tabs(b, errs):
     await ev(pg, "bp.focus=3"); await pad(pg, RB); check(await focus(pg) == 0, 'при смене раздела фокус сброшен')
     await pg.close()
 
-MENU_ITEMS = ['Обновить библиотеку', 'Обычный режим', 'Запуск с Windows: выкл', 'Страница релизов', 'Свернуть лаунчер', 'Закрыть лаунчер']
+MENU_ITEMS = ['Обновить библиотеку', 'Обычный режим', 'Discord', 'Telegram', 'WhatsApp', 'Запуск с Windows: выкл', 'Страница релизов', 'Свернуть лаунчер', 'Закрыть лаунчер']
 menu_items = lambda pg: ev(pg, "[...document.querySelectorAll('.bp-menu-list .bp-btn')].map(b=>b.textContent)")
 
 async def t_menu(b, errs):
@@ -211,9 +212,9 @@ async def t_menu(b, errs):
     check(await ev(pg, "window.__scans") == n0 + 1 and await screen(pg) == 'library', 'Обновить библиотеку')
     check('Найдено' in await ev(pg, "document.getElementById('toast').textContent"), 'тост результата сканирования')
     # Запуск с Windows: только enabled
-    await key(pg, 'm'); await pad(pg, DOWN); await pad(pg, DOWN); await pad(pg, A); await pg.wait_for_timeout(150)
+    await key(pg, 'm'); await ev(pg, "bp.menuFocus=5; bpMenuRender()"); await pad(pg, A); await pg.wait_for_timeout(150)
     check(await ev(pg, "window.__autoCalls.at(-1)") == {'enabled': True}, 'Запуск с Windows: вкл')
-    check('Запуск с Windows: вкл' == await ev(pg, "document.querySelectorAll('.bp-menu-list .bp-btn')[2].textContent"), 'надпись автозапуска вкл')
+    check('Запуск с Windows: вкл' == await ev(pg, "document.querySelectorAll('.bp-menu-list .bp-btn')[5].textContent"), 'надпись автозапуска вкл')
     await pad(pg, A); await pg.wait_for_timeout(150)
     check(await ev(pg, "window.__autoCalls.at(-1)") == {'enabled': False}, 'Запуск с Windows: выкл')
     check(await screen(pg) == 'menu', 'переключение автозапуска не закрывает меню')
@@ -222,10 +223,10 @@ async def t_menu(b, errs):
     check(await ev(pg, "window.__rel") == 1 and await screen(pg) == 'library', 'Страница релизов')
     # Свернуть лаунчер
     await key(pg, 'm'); await pad(pg, UP); await pad(pg, UP); await pad(pg, UP)  # цикл: с 0 вверх на «Закрыть», затем «Свернуть»
-    await ev(pg, "bp.menuFocus=4; bpMenuRender()"); await pad(pg, A); await pg.wait_for_timeout(100)
+    await ev(pg, "bp.menuFocus=7; bpMenuRender()"); await pad(pg, A); await pg.wait_for_timeout(100)
     check(await ev(pg, "window.__min") == 1 and await screen(pg) == 'library', 'Свернуть лаунчер → minimizeWindow')
     # Закрыть лаунчер
-    await key(pg, 'm'); await ev(pg, "bp.menuFocus=5; bpMenuRender()"); await pad(pg, A); await pg.wait_for_timeout(100)
+    await key(pg, 'm'); await ev(pg, "bp.menuFocus=8; bpMenuRender()"); await pad(pg, A); await pg.wait_for_timeout(100)
     check(await ev(pg, "window.__quit") == 1, 'Закрыть лаунчер → quitApp')
     await pg.close()
     # Обычный режим
@@ -233,12 +234,45 @@ async def t_menu(b, errs):
     check(not await active(pg) and (await fsl(pg))[-1] is False, 'Обычный режим')
     await pg.close()
 
+async def t_messengers(b, errs):
+    pg = await new_page(b, lib_default(), errs, start_bp=True)
+    toast = lambda: ev(pg, "document.getElementById('toast').textContent")
+    await pad(pg, START); await pad(pg, DOWN); await pad(pg, DOWN); await pad(pg, A); await pg.wait_for_timeout(100)
+    check(await ev(pg, "window.__msg") == ['discord'] and await screen(pg) == 'library', 'Discord с геймпада, меню закрыто')
+    await key(pg, 'm'); await pg.click('.bp-menu-list >> text=Telegram'); await pg.wait_for_timeout(100)
+    check(await ev(pg, "window.__msg.at(-1)") == 'telegram' and await screen(pg) == 'library', 'Telegram мышью')
+    await ev(pg, "window.__msgRes={ok:true,target:'web'}")
+    await key(pg, 'm'); await ev(pg, "bp.menuFocus=4; bpMenuRender()"); await key(pg, 'Enter'); await pg.wait_for_timeout(100)
+    check(await ev(pg, "window.__msg.at(-1)") == 'whatsapp' and await toast() == 'WhatsApp не установлен, открываю в браузере', await toast())
+    await ev(pg, "window.__msgRes={ok:false,message:'Не удалось открыть Discord.'}; openMessenger('discord')"); await pg.wait_for_timeout(100)
+    check(await toast() == 'Не удалось открыть Discord.' and await ev(pg, "document.getElementById('toast').classList.contains('err')"), await toast())
+    await ev(pg, "window.__msgThrow=true; openMessenger('discord')"); await pg.wait_for_timeout(100)
+    check(await toast() == 'сбой', await toast())
+    await ev(pg, "window.__msgThrow=false; window.__msgRes=null; window.__msgDelay=200; window.__msg=[]; openMessenger('discord'); openMessenger('discord')"); await pg.wait_for_timeout(300)
+    check(await ev(pg, "window.__msg") == ['discord'], 'двойное нажатие')
+    await pg.close()
+    # низкий экран: выбранный пункт всегда виден, увеличенный не обрезается, место под подсказки свободно
+    for vp in ((1280, 720), (960, 540)):
+        pg = await new_page(b, lib_default(), errs, start_bp=True, vp=vp)
+        await key(pg, 'm')
+        for i in [*range(len(await menu_items(pg))), 0]:
+            await ev(pg, f"bp.menuFocus={i}; bpMenuRender()"); await pg.wait_for_timeout(150)
+            r = await ev(pg, """(()=>{const q=s=>document.querySelector(s).getBoundingClientRect(); const f=q('.bp-menu-list .focused'),l=q('.bp-menu-list'),c=q('.bp-menu-card');
+              return {ok: f.top>=l.top-1 && f.bottom<=l.bottom+1 && f.left>=l.left && f.right<=l.right && c.top>=0 && c.bottom<=innerHeight-70}})()""")
+            check(r['ok'], f'{vp}: пункт {i} не виден целиком')
+        await pg.close()
+    # старый preload: пунктов и кнопок нет
+    pg = await new_page(b, lib_default(), errs, "delete window.api.openMessenger;", start_bp=True)
+    await key(pg, 'm'); check(not set(await menu_items(pg)) & {'Discord', 'Telegram', 'WhatsApp'}, 'пункты без openMessenger')
+    check(await ev(pg, "document.getElementById('messengerBlock').classList.contains('hidden')"), 'раздел «Связь» без openMessenger')
+    await pg.close()
+
 async def t_menu_autostart_blocked(b, errs):  # AC-67 в меню BP
     pg = await new_page(b, lib_default(), errs, "window.__auto.blockedBySystem=true;", start_bp=True)
     await key(pg, 'm')
-    check((await menu_items(pg))[2] == 'Запуск с Windows: отключён Windows', f'{await menu_items(pg)}')
+    check((await menu_items(pg))[5] == 'Запуск с Windows: отключён Windows', f'{await menu_items(pg)}')
     await ev(pg, "window.api.setAutostart=async r=>{window.__autoCalls.push(r); return {...window.__auto,enabled:false,blockedBySystem:true}}")
-    await ev(pg, "bp.menuFocus=2; bpMenuRender()"); await pad(pg, A); await pg.wait_for_timeout(150)
+    await ev(pg, "bp.menuFocus=5; bpMenuRender()"); await pad(pg, A); await pg.wait_for_timeout(150)
     t = await ev(pg, "document.getElementById('toast').textContent")
     check('Windows отключила автозапуск' in t and 'Диспетчере задач' in t, f'тост: {t!r}')
     await pg.close()
@@ -1275,6 +1309,7 @@ TESTS = [
  ('4', 'X / Пробел — запуск', t_x),
  ('5', 'Разделы LB/RB, Q/E, Tab/Shift+Tab', t_tabs),
  ('6', 'Меню Start/M: пункты, автозапуск, релизы, свернуть, закрыть, обычный режим (AC-20, AC-23, AC-33, AC-34)', t_menu),
+ ('6m', 'Меню: кнопки связи, прокрутка, старый preload', t_messengers),
  ('6b', 'Меню: автозапуск отключён Windows, тост перенастройки (AC-67)', t_menu_autostart_blocked),
  ('6c', 'Старт всегда в Big Picture, bpOnStart не влияет (AC-3, AC-5, AC-21)', t_start_in_bp),
  ('6d', 'Фокус на последней играной во вкладке «Недавние» (AC-8)', t_focus_recent),
