@@ -90,7 +90,7 @@ function createHarness(opts = {}) {
     BrowserWindow: Object.assign(function BrowserWindow() { return win; }, { getFocusedWindow: () => (opts.focusedWindow ? opts.focusedWindow() : null) }),
     ipcMain: { handle: (ch, fn) => handlers.set(ch, fn) },
     dialog: { showOpenDialog: async (w, o) => { dialogCalls.push(o); return opts.dialog ? opts.dialog(o) : { canceled: true, filePaths: [] }; } },
-    shell: { openExternal: async (u) => { shellCalls.push(['openExternal', u]); if (opts.openExternal) return opts.openExternal(u); }, openPath: async (p) => { shellCalls.push(['openPath', p]); return ''; } },
+    shell: { openExternal: async (u) => { shellCalls.push(['openExternal', u]); if (opts.openExternal) return opts.openExternal(u); }, openPath: async (p) => { shellCalls.push(['openPath', p]); return ''; }, trashItem: async (p) => { shellCalls.push(['trashItem', p]); if (opts.trashItem) return opts.trashItem(p); } },
     safeStorage: { isEncryptionAvailable: () => true, encryptString: (s) => Buffer.from('ENC:' + s), decryptString: (b) => String(b).replace(/^ENC:/, '') },
     session: { get defaultSession() { return fakeSession(''); }, fromPartition: (p) => fakeSession(p) },
     Tray: function Tray() {}, Menu: { buildFromTemplate: () => ({}) }, Notification: Object.assign(function Notification() {}, { isSupported: () => false }),
@@ -124,7 +124,9 @@ function createHarness(opts = {}) {
   const libPath = require.resolve('../../src/library');
   Module._load = function (request, parent, isMain) {
     if (request === 'electron') return electron;
-    if (request === 'child_process' && parent && parent.filename === MAIN && opts.spawn) return { ...origLoad.apply(this, arguments), spawn: opts.spawn };
+    if (request === 'child_process' && parent && parent.filename === MAIN && (opts.spawn || opts.execFile)) {
+      return { ...origLoad.apply(this, arguments), ...(opts.spawn ? { spawn: opts.spawn } : {}), ...(opts.execFile ? { execFile: opts.execFile } : {}) };
+    }
     if (parent && parent.filename === MAIN && request === './src/library') return fakeLibrary;
     if (request === libPath) return fakeLibrary;
     return origLoad.apply(this, arguments);

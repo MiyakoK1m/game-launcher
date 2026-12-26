@@ -57,6 +57,12 @@ contextBridge.exposeInMainWorld('api', {
   unhidePcGame: (req) => ipcRenderer.invoke('unhide-pc-game', object('unhidePcGame', req)), // { id }
   renamePcGame: (req) => ipcRenderer.invoke('rename-pc-game', object('renamePcGame', req)), // { key, title }
   onPcFolders: (cb) => ipcRenderer.on('pc-folders', (_e, s) => cb(s)),
+  // Удаление игр и место на дисках (ADR 0006).
+  getUninstallPlan: (req) => ipcRenderer.invoke('get-uninstall-plan', object('getUninstallPlan', req)), // { key }
+  uninstallGame: (req) => ipcRenderer.invoke('uninstall-game', object('uninstallGame', req)), // { key, token } из getUninstallPlan
+  getStorage: () => ipcRenderer.invoke('get-storage'),
+  stopStorage: () => ipcRenderer.invoke('stop-storage'),
+  onStorage: (cb) => ipcRenderer.on('storage-updated', (_e, s) => cb(s)),
   onLibraryUpdated: (cb) => ipcRenderer.on('library-updated', (_e, lib) => cb(lib)),
   onGameIcons: (cb) => ipcRenderer.on('game-icons', (_e, list) => cb(list)),
 });

@@ -161,6 +161,7 @@ function pcDialog(act, title, bodyHtml) {
 const pcDialogOpen = (token) => token === pcDialogToken && !$('#pcDialog').classList.contains('hidden');
 // Вызывается из closeModal: если кнопка, открывшая окно, перерисована, фокус возвращается на такое же действие.
 function pcDialogClosed(m) {
+  if (m._act === 'uninstall' && typeof stDialogClosed === 'function') { stDialogClosed(); return; }
   if ($('#pcDialog').contains(document.activeElement) || !document.activeElement || document.activeElement === document.body) {
     const b = $(`#dActions [data-act="${m._act}"]`);
     if (b) b.focus();
@@ -228,12 +229,19 @@ function pcOpenRename(g) {
 
 const PC_DIALOGS = { exe: pcOpenExeDialog, hide: pcOpenHide, rename: pcOpenRename };
 
-// Библиотека обновилась: открытая карточка игры «ПК» перерисовывается по новым данным или закрывается, если игры больше нет.
+// Библиотека обновилась: открытая карточка игры перерисовывается по новым данным или закрывается, если игры больше нет.
 function pcAfterLibrary() {
+  if (typeof stAfterLibrary === 'function') stAfterLibrary();
   const d = $('#detail');
   const key = d.dataset.key || '';
-  if (d.classList.contains('hidden') || !key.startsWith('pc:')) return;
-  const g = state.games.find((x) => keyOf(x) === key);
+  if (d.classList.contains('hidden') || !key) return;
+  // смена id при пересканировании: та же игра находится по платформе и названию, только если совпадение одно.
+  // Для «ПК» не ищем: там названия повторяются, и «Удалить» досталось бы другой папке.
+  let g = state.games.find((x) => keyOf(x) === key);
+  if (!g && !key.startsWith('pc:')) {
+    const same = state.games.filter((x) => key.startsWith(`${x.platform}:`) && x.title === $('#dTitle').textContent);
+    if (same.length === 1) g = same[0];
+  }
   if (g) { openDetail(g, true); return; }
   if (!$('#pcDialog').classList.contains('hidden')) closeModal($('#pcDialog'), true);
   closeModal(d, true);
